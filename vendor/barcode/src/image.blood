@@ -1,0 +1,114 @@
+namespace barcode
+
+/// One byte per pixel: 1 is dark, 0 is light.
+pub struct Bitmap { pub w: i64, pub h: i64, pub bits: Vec<u8> }
+
+/// A point in pixels. (0, 0) is the outer corner of the first pixel, (0.5, 0.5) its centre.
+@derive(Copy)
+pub struct Point { pub x: f64, pub y: f64 }
+
+const BLOCK: u64 = 8
+
+/// Pixels outside the image are light.
+@inline
+pub fn Bitmap.dark(b: Bitmap, x: i64, y: i64) -> bool {
+    x >= 0 && y >= 0 && x < b.w && y < b.h && b.bits[(y * b.w + x).to_u64()] == 1
+}
+
+@inline
+pub fn Bitmap.dark_at(b: Bitmap, p: Point) -> bool {
+    b.dark(p.x.floor().to_i64(), p.y.floor().to_i64())
+}
+
+/// Grey copies through; RGBA is weighted and blended onto white.
+pub fn to_luma(px: [u8], w: u64, h: u64, stride: u64, channels: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(w * h)
+    for y in 0..h {
+        let row = px[y * stride..y * stride + w * channels]
+        let dst = out.items.slice_mut(y * w, y * w + w)
+        if channels == 1 {
+            for x in 0..w { dst[x] = row[x] }
+        } else {
+            for x in 0..w {
+                let i = x * 4
+                let l = (row[i].to_u32() * 77 + row[i + 1].to_u32() * 150 + row[i + 2].to_u32() * 29) >> 8
+                let a = row[i + 3].to_u32()
+                dst[x] = if a == 255 { l.to_u8() } else { ((l * a + 255 * (255 - a)) / 255).to_u8() }
+            }
+        }
+    }
+    out
+}
+
+/// Thresholds each 8x8 block against the mean of its 5x5 block neighbourhood, so shadows and
+/// gradients do not matter. Blocks without contrast follow their already-processed neighbours.
+pub fn binarize(luma: [u8], w: u64, h: u64) -> Bitmap {
+    let bw = (w + BLOCK - 1) / BLOCK
+    let bh = (h + BLOCK - 1) / BLOCK
+    let lows = Vec.zeroed_u8(bw * bh)
+    let highs = Vec.zeroed_u8(bw * bh)
+    let means = Vec.filled<u32>(bw * bh, 0)
+    let darkest: u8 = 255
+    let lightest: u8 = 0
+    for by in 0..bh {
+        for bx in 0..bw {
+            let x0 = bx * BLOCK
+            let x1 = std.num.min(x0 + BLOCK, w)
+            let y1 = std.num.min((by + 1) * BLOCK, h)
+            let lo: u8 = 255
+            let hi: u8 = 0
+            let sum: u32 = 0
+            for y in by * BLOCK..y1 {
+                for v in luma[y * w + x0..y * w + x1] {
+                    if v < lo { lo = v }
+                    if v > hi { hi = v }
+                    sum += v.to_u32()
+                }
+            }
+            let b = by * bw + bx
+            lows[b] = lo
+            highs[b] = hi
+            means[b] = sum / ((x1 - x0) * (y1 - by * BLOCK)).to_u32()
+            if lo < darkest { darkest = lo }
+            if hi > lightest { lightest = hi }
+        }
+    }
+    let range = lightest.to_u32() - darkest.to_u32()
+    let contrast = std.num.clamp(range / 6, 16, 42)
+    for by in 0..bh {
+        for bx in 0..bw {
+            let b = by * bw + bx
+            let lo = lows[b].to_u32()
+            if highs[b].to_u32() - lo > contrast { continue }
+            // Assume light: put the threshold half the image's contrast below it.
+            let mean = std.num.max(lo / 2, lo - std.num.min(range / 2, lo))
+            if bx > 0 && by > 0 {
+                let near = (means[b - bw] + 2 * means[b - 1] + means[b - bw - 1]) / 4
+                if lo < near { mean = near }
+            }
+            means[b] = mean
+        }
+    }
+    let bits = Vec.zeroed_u8(w * h)
+    for by in 0..bh {
+        let ya = by - std.num.min(by, 2)
+        let yb = std.num.min(by + 3, bh)
+        for bx in 0..bw {
+            let xa = bx - std.num.min(bx, 2)
+            let xb = std.num.min(bx + 3, bw)
+            let sum: u32 = 0
+            for j in ya..yb {
+                for m in means.view_of()[j * bw + xa..j * bw + xb] { sum += m }
+            }
+            let limit = (sum / ((yb - ya) * (xb - xa)).to_u32()).to_u8()
+            let x0 = bx * BLOCK
+            let x1 = std.num.min(x0 + BLOCK, w)
+            for y in by * BLOCK..std.num.min((by + 1) * BLOCK, h) {
+                let src = luma[y * w + x0..y * w + x1]
+                let dst = bits.items.slice_mut(y * w + x0, y * w + x1)
+                for i in 0..src.len() { dst[i] = if src[i] <= limit { 1 } else { 0 } }
+            }
+        }
+    }
+    Bitmap { w: w.to_i64(), h: h.to_i64(), bits }
+}

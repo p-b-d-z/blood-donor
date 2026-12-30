@@ -1,0 +1,25 @@
+/// Owner-only permissions for secret files: the ML-KEM device key, machine seed, vault and
+/// recovery kits. Linux/POSIX only; on other targets `restrict` is a no-op that returns false.
+namespace donor.secure
+
+/// Mode for secret files: read and write for the owner only.
+pub const PRIVATE: u32 = 0o600
+
+/// Restricts `path` to owner-only bits `mode` (default 0600). Opens the existing file read-only
+/// and applies `fchmod`, so it also repairs files created with looser permissions earlier.
+pub fn restrict(path: str, mode: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.os.fchmod(fd.borrow().raw_fd(), mode)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Restricts `path` to `PRIVATE` (0600).
+pub fn restrict_private(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    restrict(path, PRIVATE)
+}
+
+/// Current POSIX permission bits (`0o777` mask) of `path`, or `None` when unavailable.
+pub fn mode_bits(path: str) -> Option<u32> needs { std.os.Libc } {
+    let st = std.os.lstat(path) catch { std.os.Errno { .. } => return .None }
+    .Some((std.sys.stat_mode(st) & 0o777u16).to_u32())
+}

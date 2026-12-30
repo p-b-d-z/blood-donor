@@ -1,0 +1,323 @@
+namespace donor.backup_tests
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+/// Files under `dir` as relative keys (recursive).
+priv fn list_files(dir: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let here = if rel.is_empty() { dir.clone() } else { std.path.join(dir, rel) }
+    let entries = std.sys.Fs.list(here) catch { _ => return }
+    for e in entries {
+        let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        let st = std.sys.Fs.stat(std.path.join(dir, child)) catch { _ => continue }
+        if st.kind == .Dir {
+            list_files(dir, child.clone(), mut out)
+        } else {
+            out.push(child)
+        }
+    }
+}
+
+priv fn find_entry(entries: [donor.model.Entry], path: str) -> Option<donor.model.Entry> {
+    for e in entries {
+        if e.path == path {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn base_cfg(ident: donor.model.Identity, src: str) -> donor.model.MachineConfig {
+    let cfg = donor.model.MachineConfig {
+        machine_id: ident.machine_id.clone()
+        name: "test-machine"
+        mode: .Backup
+        onboarded: true
+    }
+    let _ = donor.config.add_source(mut cfg, src)
+    cfg.exclusions = [
+        donor.exclude.Rule { kind: .Folder, pattern: ".cache", enabled: true },
+        donor.exclude.Rule { kind: .Extension, pattern: ".iso", enabled: true },
+        donor.exclude.Rule { kind: .File, pattern: "*.log", enabled: true },
+    ]
+    cfg.destination = donor.model.Destination { name: "bucket", kind: .LocalFolder, prefix: "/bucket" }
+    cfg.backup = donor.model.BackupOptions {
+        chunking: .FastCdc
+        cdc_min: 4096
+        cdc_avg: 16384
+        cdc_max: 65536
+        compression: .Zstd
+    }
+    cfg
+}
+
+test "scan preview reports included and excluded files by rule" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-scan")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        let data = t.join("data")?
+        let ident = donor.identity.create(data, "m")?
+        let cfg = base_cfg(ident, src)
+        write_text("$src/Documents/notes.txt", "hello world")?
+        write_text("$src/Documents/big.iso", "iso-bytes")?
+        write_text("$src/Documents/debug.log", "log-bytes")?
+        write_text("$src/.cache/junk.bin", "junk")?
+        write_text("$src/Downloads/keep.txt", "keep me")?
+        std.sys.Fs.symlink("Documents/notes.txt", "$src/link.txt")?
+        // A folder under Donor's own data dir is never scanned.
+        write_text("$data/state.json", "{}")?
+
+        let res = donor.scan.scan(cfg, data, 10)
+        assert res.stats.files == 2
+        assert res.stats.dirs == 2
+        assert res.stats.symlinks == 1
+        assert res.stats.excluded_files == 2
+        assert res.stats.excluded_dirs == 1
+        assert res.stats.excluded_bytes == 18
+        let folders = donor.scan.folder_sizes(res)
+        assert folders.len() == 2
+        assert folders[0].label == "src/Documents" && folders[0].bytes == 11
+        assert folders[1].label == "src/Downloads" && folders[1].bytes == 7
+        let listings = donor.scan.folder_listings(res)
+        assert listings.len() == 4
+        assert listings[0].path == "" && listings[0].bytes == 18 && listings[0].items.len() == 2
+        assert listings[1].path == "src" && listings[1].bytes == 18
+        assert listings[2].path == "src/Documents" && listings[2].bytes == 11 && listings[2].file_bytes == 11 && listings[2].file_files == 1
+        assert listings[3].path == "src/Downloads" && listings[3].file_bytes == 7 && listings[3].file_files == 1
+        let hits = donor.scan.rule_hits(res, cfg.exclusions)
+        assert hits.len() == 3
+        let total_excluded: u64 = 0
+        for h in hits { total_excluded += h.count }
+        assert total_excluded == 3
+        assert res.excluded_samples.len() == 3
+        assert res.included_samples.len() > 0
+        assert res.errors.len() == 0
+        // Included set contains the symlink and the kept files, never the excluded ones.
+        let keys: Vec<str> = []
+        for f in res.files { keys.push(donor.scan.key_of(f)) }
+        assert keys.contains("src/Documents/notes.txt")
+        assert keys.contains("src/link.txt")
+        assert keys.contains("src/Documents")
+        assert !keys.contains("src/Documents/debug.log")
+        assert !keys.contains("src/.cache")
+    }
+}
+
+test "full backup and restore round trip on a directory store" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-backup")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        let restore_to = t.join("restored")?
+        let ident = donor.identity.create(data, "workstation")?
+        let cfg = base_cfg(ident, src)
+        // Make the source text big enough for several CDC chunks.
+        let big = ""
+        for i in 0..900u64 {
+            big.push("line $i of a fairly ordinary text file with some repeated words and numbers\n")
+        }
+        write_text("$src/Documents/notes.txt", "alpha beta gamma\n")?
+        write_text("$src/Documents/big.txt", big.clone())?
+        write_text("$src/empty.txt", "")?
+        write_text("$src/.cache/junk.bin", "junk")?
+        write_text("$src/Documents/debug.log", "log")?
+        std.sys.Fs.symlink("Documents/notes.txt", "$src/notes-link")?
+
+        provide { donor.store.Dir(bucket.clone()) } {
+            let report = donor.backup.run_backup(data, cfg, ident, "first")?
+            assert report.errors.len() == 0
+            assert report.files == 3 && report.symlinks == 1
+            assert report.dirs == 1
+            assert report.new_chunks > 0 && report.new_chunks == report.chunk_refs
+            assert report.new_bytes > 0
+            assert report.snapshot_id.starts_with("s_")
+
+            // The manifest and snapshot are signed and verifiable.
+            let m = donor.manifest.get_manifest("", ident.machine_id)?
+            assert donor.manifest.manifest_signature_ok(m)
+            assert donor.manifest.manifest_trusted(m, ident.machine_id, ident.ed25519_pub, [])
+            assert m.body.latest_snapshot == report.snapshot_id
+            assert m.body.snapshots.len() == 1
+            let snap = donor.restore.fetch_verified_snapshot(m, report.snapshot_id)?
+            assert snap.body.entries.len() == report.files + report.dirs + report.symlinks
+            let entry_big = find_entry(snap.body.entries, "Documents/big.txt") ?? donor.model.Entry {}
+            assert entry_big.chunks.len() > 1
+            assert entry_big.hash.len() == 64
+
+            // Second run with no changes: nothing read, nothing uploaded.
+            let r2 = donor.backup.run_backup(data, cfg, ident, "second")?
+            // Two non-empty files were served from the scan cache; the empty file never needs a read.
+            assert r2.reused_files == 2 && r2.new_chunks == 0 && r2.new_bytes == 0
+            assert r2.files == 3
+            assert r2.snapshot_id != report.snapshot_id
+            let m2 = donor.manifest.get_manifest("", ident.machine_id)?
+            assert m2.body.snapshots.len() == 2 && m2.body.seq == m.body.seq + 1
+
+            // Restore the first snapshot into a fresh directory and compare.
+            let opts = donor.restore.RestoreOptions { target: restore_to.clone() }
+            let rr = donor.restore.restore_snapshot(data, snap, ident.ed25519_pub, opts)?
+            assert rr.errors.len() == 0
+            assert rr.files == 3 && rr.symlinks == 1 && rr.dirs == 1
+            assert read_text("$restore_to/Documents/notes.txt")? == "alpha beta gamma\n"
+            assert read_text("$restore_to/Documents/big.txt")? == big
+            assert read_text("$restore_to/empty.txt")? == ""
+            assert std.sys.Fs.read_link("$restore_to/notes-link")? == "Documents/notes.txt"
+            assert !(std.sys.Fs.exists("$restore_to/Documents/debug.log")?)
+            assert !(std.sys.Fs.exists("$restore_to/.cache")?)
+        }
+    }
+}
+
+test "incremental backup uploads only changed chunks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-incr")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        let ident = donor.identity.create(data, "m")?
+        let cfg = base_cfg(ident, src)
+        // 3000 lines so the file is split into several content-defined chunks.
+        let v1 = ""
+        for i in 0..1500u64 { v1.push("row $i: the quick brown fox jumps over the lazy dog\n") }
+        write_text("$src/data.txt", v1.clone())?
+        write_text("$src/other.txt", "unchanged file content\n")?
+        provide { donor.store.Dir(bucket.clone()) } {
+            let r1 = donor.backup.run_backup(data, cfg, ident, "first")?
+            assert r1.files == 2
+            let chunks_after_first = r1.new_chunks
+            assert chunks_after_first > 1
+            // Change a small part of the file: insert 20 lines in the middle.
+            let v2 = ""
+            for i in 0..750u64 { v2.push("row $i: the quick brown fox jumps over the lazy dog\n") }
+            for i in 0..20u64 { v2.push("inserted $i: something entirely new here\n") }
+            for i in 750..1500u64 { v2.push("row $i: the quick brown fox jumps over the lazy dog\n") }
+            write_text("$src/data.txt", v2.clone())?
+            let r2 = donor.backup.run_backup(data, cfg, ident, "second")?
+            assert r2.reused_files == 1
+            // Most chunks are shared with the first snapshot; only the changed region is new.
+            assert r2.new_chunks >= 1
+            assert r2.new_chunks < chunks_after_first
+            assert r2.dedup_chunks >= 1
+            // Every referenced chunk exists in the bucket and decodes.
+            let m = donor.manifest.get_manifest("", ident.machine_id)?
+            let snap = donor.restore.fetch_verified_snapshot(m, r2.snapshot_id)?
+            let to = t.join("restored")?
+            let rr = donor.restore.restore_snapshot(data, snap, ident.ed25519_pub, donor.restore.RestoreOptions { target: to.clone() })?
+            assert rr.errors.len() == 0
+            assert read_text("$to/data.txt")? == v2
+            assert read_text("$to/other.txt")? == "unchanged file content\n"
+        }
+    }
+}
+
+test "tampered chunk, snapshot or foreign key is rejected" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-tamper")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        let ident = donor.identity.create(data, "m")?
+        let cfg = base_cfg(ident, src)
+        let text = ""
+        for i in 0..800u64 { text.push("tamper test line $i with enough text to chunk\n") }
+        write_text("$src/a.txt", text.clone())?
+        provide { donor.store.Dir(bucket.clone()) } {
+            let r = donor.backup.run_backup(data, cfg, ident, "first")?
+            let m = donor.manifest.get_manifest("", ident.machine_id)?
+            let snap = donor.restore.fetch_verified_snapshot(m, r.snapshot_id)?
+            // A wrong signer key is refused.
+            let other = donor.identity.create(t.join("other-data")?, "other")?
+            let bad_ok = try {
+                let _ = donor.restore.restore_snapshot(
+                    data, snap, other.ed25519_pub, donor.restore.RestoreOptions { target: t.join("r0")? })?
+                true
+            } catch { _ => false }
+            assert !bad_ok
+            // Tamper with a stored chunk: restore must fail with Corrupt.
+            let chunks: Vec<str> = []
+            list_files(std.path.join(bucket, "chunks"), "", mut chunks)
+            assert chunks.len() >= 1
+            let first = std.path.join(std.path.join(bucket, "chunks"), chunks[0])
+            let raw = std.sys.Fs.read(first)?
+            raw[20] = if raw[20] == 0 { 1 } else { 0 }
+            raw[21] = if raw[21] == 0 { 1 } else { 0 }
+            std.sys.Fs.write_atomic(first, raw)?
+            let rr_ok = try {
+                let _ = donor.restore.restore_snapshot(
+                    data, snap, ident.ed25519_pub, donor.restore.RestoreOptions { target: t.join("r1")? })?
+                true
+            } catch { _ => false }
+            assert !rr_ok
+            // Tamper with the manifest body: signature no longer verifies.
+            let badm = m.clone()
+            badm.body.seq += 1
+            assert !donor.manifest.manifest_signature_ok(badm)
+            assert !donor.manifest.manifest_trusted(badm, ident.machine_id, ident.ed25519_pub, [])
+            // A peer manifest needs a pinned key to be trusted.
+            let peer = donor.identity.create(t.join("peer-data")?, "peer")?
+            let pbody = donor.model.ManifestBody { machine_id: peer.machine_id.clone(), ed25519_pub: peer.ed25519_pub.clone() }
+            let pm = donor.manifest.sign_manifest(peer, move pbody)?
+            assert donor.manifest.manifest_signature_ok(pm)
+            assert !donor.manifest.manifest_trusted(pm, ident.machine_id, ident.ed25519_pub, [])
+            let pinned: Vec<str> = [donor.identity.trust_line(peer.machine_id, peer.ed25519_pub)]
+            assert donor.manifest.manifest_trusted(pm, ident.machine_id, ident.ed25519_pub, pinned)
+            let wrong_pin: Vec<str> = [donor.identity.trust_line(peer.machine_id, ident.ed25519_pub)]
+            assert !donor.manifest.manifest_trusted(pm, ident.machine_id, ident.ed25519_pub, wrong_pin)
+        }
+    }
+}
+
+test "restore options filter by root and prefix and respect overwrite=false" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-opts")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        let ident = donor.identity.create(data, "m")?
+        let cfg = base_cfg(ident, src)
+        write_text("$src/Documents/keep.txt", "keep")?
+        write_text("$src/Pictures/pic.txt", "pic")?
+        provide { donor.store.Dir(bucket.clone()) } {
+            let r = donor.backup.run_backup(data, cfg, ident, "first")?
+            let m = donor.manifest.get_manifest("", ident.machine_id)?
+            let snap = donor.restore.fetch_verified_snapshot(m, r.snapshot_id)?
+            let to = t.join("only-docs")?
+            let rr = donor.restore.restore_snapshot(data, snap, ident.ed25519_pub, donor.restore.RestoreOptions {
+                target: to.clone()
+                only_prefix: "Documents"
+            })?
+            assert rr.files == 1
+            assert read_text("$to/Documents/keep.txt")? == "keep"
+            assert !(std.sys.Fs.exists("$to/Pictures/pic.txt")?)
+            // overwrite=false leaves an existing file untouched.
+            write_text("$to/Documents/keep.txt", "local edit")?
+            let rr2 = donor.restore.restore_snapshot(data, snap, ident.ed25519_pub, donor.restore.RestoreOptions {
+                target: to.clone()
+                only_prefix: "Documents"
+                overwrite: false
+            })?
+            assert rr2.skipped == 1 && rr2.files == 0
+            assert read_text("$to/Documents/keep.txt")? == "local edit"
+            // strip_root=false keeps the root label directory.
+            let to2 = t.join("with-root")?
+            let rr3 = donor.restore.restore_snapshot(data, snap, ident.ed25519_pub, donor.restore.RestoreOptions {
+                target: to2.clone()
+                strip_root: false
+            })?
+            assert rr3.files == 2
+            assert read_text("$to2/home/Documents/keep.txt")? == "keep"
+        }
+    }
+}

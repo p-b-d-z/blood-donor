@@ -1,0 +1,111 @@
+namespace barcode
+
+/// Log and power tables for GF(256) under one reducing polynomial.
+pub struct Field { exp: Vec<u8>, log: Vec<u64> }
+
+pub fn Field.new(poly: u32) -> Field {
+    let exp: Vec<u8> = Vec.zeroed_u8(510)
+    let log = Vec.filled<u64>(256, 0)
+    let x: u32 = 1
+    for i in 0..255u64 {
+        exp[i] = x.to_u8()
+        exp[i + 255] = x.to_u8()
+        log[x.to_u64()] = i
+        x <<= 1
+        if x > 255 { x ^= poly }
+    }
+    Field { exp, log }
+}
+
+@inline
+pub fn Field.mul(f: Field, a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 { 0 } else { f.exp[f.log[a.to_u64()] + f.log[b.to_u64()]] }
+}
+
+/// `a / b` for a non-zero `b`.
+priv fn Field.div(f: Field, a: u8, b: u8) -> u8 {
+    if a == 0 { 0 } else { f.exp[f.log[a.to_u64()] + 255 - f.log[b.to_u64()]] }
+}
+
+/// The polynomial `p` (lowest power first) at `x`.
+priv fn Field.eval(f: Field, p: [u8], x: u8) -> u8 {
+    let acc: u8 = 0
+    let i = p.len()
+    while i > 0 {
+        i -= 1
+        acc = f.mul(acc, x) ^ p[i]
+    }
+    acc
+}
+
+priv fn Field.syndromes(f: Field, block: [u8], ecc: u64, base: u64, mut out: Vec<u8>) -> bool {
+    let clean = true
+    out.clear()
+    for i in 0..ecc {
+        let x = f.exp[i + base]
+        let s: u8 = 0
+        for c in block { s = f.mul(s, x) ^ c }
+        if s != 0 { clean = false }
+        out.push(s)
+    }
+    clean
+}
+
+/// Repairs up to `ecc / 2` wrong bytes in place. The generator's roots start at power `base`.
+/// Returns false, leaving the block unspecified, when there is too much damage.
+pub fn Field.repair(f: Field, mut block: Vec<u8>, ecc: u64, base: u64) -> bool {
+    let syn: Vec<u8> = []
+    if f.syndromes(block, ecc, base, mut syn) { return true }
+    // Berlekamp-Massey: `sigma` locates the errors.
+    let sigma = Vec.zeroed_u8(ecc + 1)
+    let prev = Vec.zeroed_u8(ecc + 1)
+    sigma[0] = 1
+    prev[0] = 1
+    let errors: u64 = 0
+    let gap: u64 = 1
+    let scale: u8 = 1
+    for n in 0..ecc {
+        let d = syn[n]
+        for i in 1..errors + 1 { d ^= f.mul(sigma[i], syn[n - i]) }
+        if d == 0 {
+            gap += 1
+            continue
+        }
+        let k = f.div(d, scale)
+        let old = sigma.clone()
+        for i in gap..ecc + 1 { sigma[i] = sigma[i] ^ f.mul(k, prev[i - gap]) }
+        if 2 * errors <= n {
+            errors = n + 1 - errors
+            prev = old
+            scale = d
+            gap = 1
+        } else {
+            gap += 1
+        }
+    }
+    if errors * 2 > ecc { return false }
+    let omega = Vec.zeroed_u8(ecc)
+    for i in 0..ecc {
+        for j in 0..std.num.min(i, errors) + 1 { omega[i] = omega[i] ^ f.mul(sigma[j], syn[i - j]) }
+    }
+    let found: u64 = 0
+    let n = block.len()
+    for i in 0..n {
+        let power = (n - 1 - i) % 255
+        let inverse = f.exp[255 - power]
+        if f.eval(sigma, inverse) != 0 { continue }
+        // Forney: the size of the error. Only odd powers survive in the derivative.
+        let slope: u8 = 0
+        let j: u64 = 1
+        while j <= errors {
+            slope ^= f.mul(sigma[j], f.exp[(255 - power) * (j - 1) % 255])
+            j += 2
+        }
+        if slope == 0 { return false }
+        let size = f.div(f.eval(omega, inverse), slope)
+        if base == 0 { size = f.mul(size, f.exp[power]) }
+        block[i] = block[i] ^ size
+        found += 1
+    }
+    found == errors && f.syndromes(block, ecc, base, mut syn)
+}

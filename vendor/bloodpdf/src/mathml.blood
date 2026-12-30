@@ -1,0 +1,275 @@
+namespace bloodpdf
+
+// Presentation MathML subset. Coordinates are points relative to the math axis,
+// positive downward. Keep glyph runs live through PDF subsetting and ToUnicode.
+// Approximate the baseline below the axis in em units for both text and inline layout.
+const MATH_AXIS: f64 = 0.258
+
+priv struct MathMark {
+    text: str
+    x: f64
+    y: f64
+    size: f64
+    dx: f64
+    dy: f64
+    radical: bool = false
+}
+
+pub struct MathFormula {
+    pub width: f64
+    pub above: f64
+    pub below: f64
+    pub valid: bool
+    marks: Vec<MathMark>
+}
+
+priv fn math_empty() -> MathFormula {
+    MathFormula { width: 0.0, above: 0.0, below: 0.0, valid: true, marks: [] }
+}
+
+priv fn math_invalid() -> MathFormula {
+    let f = math_empty()
+    f.valid = false
+    f
+}
+
+priv fn math_place(mut out: MathFormula, part: MathFormula, x: f64, y: f64) {
+    out.width = std.f64.max(out.width, x + part.width)
+    out.above = std.f64.max(out.above, part.above - y)
+    out.below = std.f64.max(out.below, part.below + y)
+    for j in 0..part.marks.len() {
+        let p = part.marks[j]
+        out.marks.push(MathMark {
+            text: p.text.clone(), x: x + p.x, y: y + p.y, size: p.size,
+            dx: p.dx, dy: p.dy, radical: p.radical,
+        })
+    }
+}
+
+priv fn math_rule(mut out: MathFormula, x: f64, y: f64, dx: f64, dy: f64, size: f64) {
+    out.marks.push(MathMark { text: "", x, y, size, dx, dy })
+}
+
+priv fn math_token(fonts: FontRegistry, fid: u32, tag: str, txt: str, em: f64, italic: bool) -> MathFormula {
+    if txt.is_empty() { return math_empty() }
+    let s = txt.clone()
+    if italic && tag == "mi" && txt.len() == 1 {
+        let c = txt.byte(0).to_u32()
+        // Mathematical italic small h uses the earlier PLANCK CONSTANT code point.
+        let code = if c >= 65 && c <= 90 { 0x1D434u32 + (c - 65u32) }
+            else if c == 104 { 0x210Eu32 }
+            else if c >= 97 && c <= 122 { 0x1D44Eu32 + (c - 97u32) }
+            else { c }
+        if code != c && fonts.has_glyph(fid, code) { s = encode_utf8_codepoints([code]) }
+    }
+    if tag == "mo" && txt == "-" && fonts.has_glyph(fid, 0x2212u32) { s = "−" }
+    let large = tag == "mo" && (s == "∑" || s == "∏" || s == "∫")
+    let size = if large { em * 1.32 } else { em }
+    let gap = if tag != "mo" { 0.0 }
+        else if s == "=" || s == "≤" || s == "≥" { em * 0.25 }
+        else if s == "+" || s == "−" || s == "×" || s == "±" || s == "-" { em * 0.19 }
+        else if large { em * 0.1 } else { 0.0 }
+    let width = fonts.measure_text(fid, s, size, 0.0) + 2.0 * gap
+    let mark = MathMark { text: move s, x: gap, y: MATH_AXIS * size, size, dx: 0.0, dy: 0.0 }
+    MathFormula { width, above: size * 0.52, below: size * 0.50, valid: true, marks: [move mark] }
+}
+
+priv fn math_fraction(n: MathFormula, d: MathFormula, em: f64) -> MathFormula {
+    let f = math_empty()
+    let w = std.f64.max(n.width, d.width) + em * 0.28
+    math_place(mut f, n, (w - n.width) * 0.5, -n.below - em * 0.09)
+    math_place(mut f, d, (w - d.width) * 0.5, d.above + em * 0.09)
+    math_rule(mut f, 0.04 * em, 0.0, w - 0.08 * em, 0.0, em * 0.065)
+    f.width = w
+    f
+}
+
+priv fn math_radical(arg: MathFormula, em: f64) -> MathFormula {
+    let f = math_empty()
+    let h = arg.above + arg.below + em * 0.38
+    let top = -arg.above - em * 0.24
+    let left = std.f64.min(1.18 * em, em * 0.54 + h * 0.22)
+    let bottom = top + h
+    math_place(mut f, arg, left + 0.08 * em, 0.0)
+    f.width += em * 0.11
+    f.above = -top + 0.04 * em
+    f.below = bottom + 0.04 * em
+    f.marks.push(MathMark { text: "", x: 0.0, y: top, dx: left, dy: h, size: em, radical: true })
+    math_rule(mut f, left * 0.92, top + em * 0.0325, f.width - left * 0.92, 0.0, em * 0.065)
+    f
+}
+
+// Join the check and the vinculum without the square caps of separate strokes.
+priv fn math_root_path(x: f64, y: f64, w: f64, h: f64, em: f64, color: Color) -> VectorPath {
+    let path = VectorPath.empty()
+    let rule = em * 0.065
+    let mid = y + h * 0.57
+    path.fill_color = .Some(color)
+    path.ops = [
+        PathOp.MoveTo { x, y: mid + em * 0.08 },
+        PathOp.LineTo { x: x + w * 0.17, y: mid - em * 0.03 },
+        PathOp.LineTo { x: x + w * 0.22, y: mid - em * 0.03 },
+        PathOp.LineTo { x: x + w * 0.45, y: y + h - em * 0.19 },
+        PathOp.LineTo { x: x + w * 0.87, y },
+        PathOp.LineTo { x: x + w, y },
+        PathOp.LineTo { x: x + w, y: y + rule },
+        PathOp.LineTo { x: x + w * 0.92, y: y + rule },
+        PathOp.LineTo { x: x + w * 0.47, y: y + h },
+        PathOp.LineTo { x: x + w * 0.41, y: y + h },
+        PathOp.LineTo { x: x + w * 0.14, y: mid + em * 0.05 },
+        PathOp.LineTo { x: x + w * 0.02, y: mid + em * 0.12 },
+        PathOp.Close,
+    ]
+    path
+}
+
+priv fn math_scripts(tag: str, args: Vec<MathFormula>, em: f64) -> MathFormula {
+    let both = tag == "msubsup" || tag == "munderover"
+    let under = tag == "msub" || tag == "munder" || both
+    let over = tag == "msup" || tag == "mover" || both
+    let limits = tag == "munder" || tag == "mover" || tag == "munderover"
+    if args.len() != (if both { 3u64 } else { 2u64 }) { return math_invalid() }
+    let base = args[0]
+    let f = math_empty()
+    let w = base.width
+    for j in 1..args.len() { w = std.f64.max(w, args[j].width) }
+    math_place(mut f, base, if limits { (w - base.width) * 0.5 } else { 0.0 }, 0.0)
+    if under {
+        let sub = args[1]
+        let dy = if limits { base.below + sub.above + 0.06 * em }
+            else { std.f64.max(sub.above + 0.04 * em, base.below - 0.20 * em) }
+        math_place(mut f, sub, if limits { (w - sub.width) * 0.5 } else { base.width }, dy)
+    }
+    if over {
+        let sup = args[args.len() - 1]
+        let dy = if limits { base.above + sup.below + 0.06 * em }
+            else { std.f64.max(sup.below + 0.04 * em, base.above - 0.08 * em) }
+        math_place(mut f, sup, if limits { (w - sup.width) * 0.5 } else { base.width }, -dy)
+    }
+    f.width += em * 0.05
+    f
+}
+
+// Limit both depth and total work, including trees that don't produce ink.
+@derive(Copy)
+priv struct MathBudget {
+    nodes: u32
+    bytes: u64
+}
+
+priv fn math_read(
+    dom: DomTree, id: u32, fonts: FontRegistry, fid: u32, em: f64, depth: u32,
+    mut budget: MathBudget,
+) -> MathFormula {
+    if depth > 24 || budget.nodes == 0 || id.to_u64() >= dom.nodes.len() { return math_invalid() }
+    budget.nodes -= 1
+    let tag = dom.node_tag(id)
+    let token = tag == "mi" || tag == "mn" || tag == "mo" || tag == "mtext"
+    let row = tag == "math" || tag == "mrow" || tag == "msqrt"
+    let scripts = tag == "msub" || tag == "msup" || tag == "msubsup"
+        || tag == "munder" || tag == "mover" || tag == "munderover"
+    if !token && !row && !scripts && tag != "mfrac" && tag != "mroot" && tag != "semantics" { return math_invalid() }
+    let args: Vec<MathFormula> = []
+    let line = math_empty()
+    let buf = std.bytes.Bytes.with_capacity(16)
+    let child = dom.first_child(id)
+    while child != DOM_NONE {
+        if budget.nodes == 0 { return math_invalid() }
+        let kind = dom.nodes[child.to_u64()].kind
+        if kind == NodeKind.Element {
+            if tag == "semantics" && !args.is_empty() &&
+                (dom.node_tag_is(child, "annotation") || dom.node_tag_is(child, "annotation-xml")) {
+                child = dom.next_sibling(child)
+                budget.nodes -= 1
+                continue
+            }
+            if token || (!row && args.len() >= 3) { return math_invalid() }
+            let small = ((scripts || tag == "mroot") && !args.is_empty()) || tag == "mfrac"
+            let ratio = if tag == "mfrac" { 0.91 } else { 0.70 }
+            let size = if small { std.f64.min(em, std.f64.max(em * ratio, 4.0)) } else { em }
+            let item = math_read(dom, child, fonts, fid, size, depth + 1, mut budget)
+            if !item.valid { return math_invalid() }
+            if row {
+                let dx = line.width
+                math_place(mut line, item, dx, 0.0)
+            } else { args.push(move item) }
+        } else {
+            budget.nodes -= 1
+            if kind == NodeKind.Text {
+                let text = dom.node_text(child)
+                if text.len() > budget.bytes { return math_invalid() }
+                budget.bytes -= text.len()
+                if token {
+                    if buf.len() + text.len() > 4096 { return math_invalid() }
+                    buf.push_str(text)
+                } else if !text.trim().is_empty() { return math_invalid() }
+            }
+        }
+        child = dom.next_sibling(child)
+    }
+    if token {
+        let txt = buf.into_str_lossy()
+        return math_token(fonts, fid, tag, txt.trim(), em, (dom.node_get_attr(id, "mathvariant") ?? "") != "normal")
+    }
+    if row {
+        // An empty row is still an operand, for instance the base of an isolated script.
+        if tag == "msqrt" && !line.marks.is_empty() { return math_radical(line, em) }
+        return line
+    }
+    if tag == "semantics" {
+        if args.len() != 1 { return math_invalid() }
+        return args.pop() ?? math_invalid()
+    }
+    if scripts { return math_scripts(tag, args, em) }
+    if args.len() != 2 { return math_invalid() }
+    if tag == "mroot" {
+        let root = math_radical(args[0], em)
+        let index = args[1]
+        let f = math_empty()
+        math_place(mut f, root, index.width, 0.0)
+        math_place(mut f, index, 0.0, -root.above + (root.above + root.below) * 0.45 - index.below)
+        return f
+    }
+    math_fraction(args[0], args[1], em)
+}
+
+pub fn MathFormula.baseline(f: MathFormula, em: f64) -> f64 {
+    std.f64.min(f.above + f.below, f.above + MATH_AXIS * em)
+}
+
+pub fn mathml_font(fonts: FontRegistry, style: ComputedStyle) -> u32 {
+    fonts.resolve(style.font_family, style.font_weight, style.font_style)
+}
+
+pub fn mathml_layout(dom: DomTree, id: u32, fonts: FontRegistry, fid: u32, em: f64) -> MathFormula {
+    let budget = MathBudget { nodes: 1024u32, bytes: 16384u64 }
+    let result = math_read(dom, id, fonts, fid, em, 0u32, mut budget)
+    if result.valid { return result }
+    let fallback = math_token(fonts, fid, "mtext", "[MathML?]", em, false)
+    fallback.valid = false
+    fallback
+}
+
+pub fn mathml_commands(
+    f: MathFormula, mut fonts: FontRegistry, fid: u32, color: Color, scale: f64, offset_x: f64, offset_y: f64,
+) -> Vec<DrawCommand> {
+    let cmds: Vec<DrawCommand> = []
+    for i in 0..f.marks.len() {
+        let m = f.marks[i]
+        let x = offset_x + scale * m.x
+        let y = offset_y + scale * (m.y + f.above)
+        if m.radical {
+            let path = math_root_path(x, y, m.dx * scale, m.dy * scale, m.size * scale, color)
+            cmds.push(DrawCommand.DrawPath { path: move path })
+        } else if m.text.is_empty() {
+            cmds.push(DrawCommand.DrawLine {
+                x1: x, y1: y, x2: x + m.dx * scale, y2: y + m.dy * scale,
+                color, width: m.size * scale, style: BorderStyle.Solid,
+            })
+        } else {
+            let run = fonts.shape_run(fid, m.text, m.size * scale, color, x, y, 0.0, 0.0)
+            cmds.push(DrawCommand.DrawText { run })
+        }
+    }
+    cmds
+}

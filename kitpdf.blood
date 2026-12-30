@@ -1,0 +1,446 @@
+/// Recovery kit PDF rendering and parsing.
+///
+/// A recovery kit is exported as a printable PDF cover sheet with the human-readable kit data
+/// and the exact JSON payload embedded as the `recovery-kit.json` attachment. Import accepts
+/// both this PDF and legacy JSON kit files.
+namespace donor.kitpdf
+
+pub const ATTACHMENT_NAME: str = "recovery-kit.json"
+
+/// Escapes text for interpolation into HTML.
+pub fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 24)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Finds a bundled or installed Blood Mono font without failing when none is present.
+priv fn load_font(dir: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("DONOR_FONT") is .Some(p) {
+        let path = p.trim()
+        if !path.is_empty() {
+            let bytes = std.sys.Fs.read(path) catch { _ => return [] }
+            if !bytes.is_empty() {
+                return bytes
+            }
+        }
+    }
+    let installed = std.path.join(std.path.join(dir, "assets"), "BloodMono.ttf")
+    let from_dir = std.sys.Fs.read(installed) catch { _ => Vec.new<u8>() }
+    if !from_dir.is_empty() {
+        return from_dir
+    }
+    let bundled = std.sys.Fs.read("assets/BloodMono.ttf") catch { _ => Vec.new<u8>() }
+    bundled
+}
+
+pub const CODE_PREFIX: str = "BDK1:"
+
+/// Compresses a kit into a compact, copyable recovery code for QR codes and manual entry.
+pub fn encode_code(kit: donor.model.RecoveryKit) -> str {
+    let json = std.json.encode(kit)
+    let packed = std.compress.deflate.deflate_zlib(json)
+    let encoded = std.enc.base64_str(packed.view_of(), std.enc.Base64.UrlNoPad)
+    "$CODE_PREFIX$encoded"
+}
+
+/// Removes whitespace from a hand-typed recovery code.
+priv fn strip_space(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Decodes a `BDK1:` recovery code back into a kit. Returns `None` when malformed or damaged.
+pub fn decode_code(raw: str) -> Option<donor.model.RecoveryKit> {
+    let clean = strip_space(raw.trim())
+    if !clean.starts_with(CODE_PREFIX) {
+        return .None
+    }
+    let body: view str = clean[CODE_PREFIX.len()..]
+    if body.is_empty() {
+        return .None
+    }
+    let decoded: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(body, std.enc.Base64.UrlNoPad)?)
+    } catch {
+        _ => .None
+    }
+    let .Some(packed) = decoded else {
+        return .None
+    }
+    let unpacked = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options.default()) catch {
+        _ => return .None
+    }
+    let text = std.text.from_utf8_lossy(unpacked)
+    let parsed: Option<donor.model.RecoveryKit> = try {
+        .Some(std.json.decode<donor.model.RecoveryKit>(text)?)
+    } catch {
+        _ => .None
+    }
+    parsed
+}
+
+/// Renders the compact recovery code as an inline SVG QR symbol. Empty on failure.
+pub fn qr_svg(code: str) -> str {
+    let qr = bqr.encode(code, bqr.Options.default().with_ecl(.M)) catch {
+        _ => return ""
+    }
+    bqr.to_svg(qr, bqr.SvgOptions.default().with_margin(3u64))
+}
+
+/// Builds the printable HTML cover sheet for a recovery kit.
+pub fn to_html(kit: donor.model.RecoveryKit) -> str {
+    let env = kit.passphrase
+    let trusted_rows = std.bytes.Bytes.with_capacity(kit.trusted_keys.len() * 96u64 + 64u64)
+    if kit.trusted_keys.is_empty() {
+        trusted_rows.push_str("<div class=\"trust-row muted\">No other machines pinned in this kit.</div>")
+    } else {
+        for line in kit.trusted_keys {
+            let escaped = html_escape(line)
+            trusted_rows.push_str("<div class=\"trust-row\">$escaped</div>")
+        }
+    }
+    let trusted_html = trusted_rows.into_str_lossy()
+    let machine = html_escape(kit.machine_id)
+    let pubkey = html_escape(kit.ed25519_pub)
+    let salt = html_escape(env.salt)
+    let nonce = html_escape(env.nonce)
+    let wrapped = html_escape(env.wrapped_key)
+    let secrets_nonce = html_escape(kit.secrets_nonce)
+    let secrets = html_escape(kit.secrets)
+    let trusted_count = std.text.show(kit.trusted_keys.len())
+    let mem = std.text.show(env.argon2_mem_kib / 1024u32)
+    let iter = std.text.show(env.argon2_iterations)
+    let par = std.text.show(env.argon2_parallelism)
+    let version = std.text.show(kit.version)
+    let code = encode_code(kit)
+    let code_html = html_escape(code)
+    let qr = qr_svg(code)
+    let qr_html = if qr.is_empty() {
+        "<div class=\"qr-missing\">Recovery code too long for a QR symbol; paste the code below.</div>"
+    } else {
+        qr
+    }
+
+    """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Blood Donor - Recovery Kit</title>
+<style>
+@page { size: A4; margin: 10mm 14mm 10mm 14mm; }
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: "Blood Mono", "Courier", monospace;
+  font-size: 8.1pt;
+  line-height: 1.32;
+  color: #1c2433;
+}
+.top { border-bottom: 3px solid #b4232c; padding-bottom: 5pt; margin-bottom: 7pt; }
+.eyebrow { font-size: 7pt; letter-spacing: 2.4pt; color: #b4232c; font-weight: 700; margin-bottom: 3pt; }
+h1 { font-size: 20pt; line-height: 1.05; margin: 0 0 3pt 0; color: #111827; letter-spacing: -0.8pt; }
+.lede { font-size: 8.5pt; color: #465063; margin: 0; }
+.warn {
+  border: 1px solid #e5a13a;
+  border-left: 4px solid #e5a13a;
+  background-color: #fff7ea;
+  padding: 5pt 7pt;
+  margin: 0 0 7pt 0;
+}
+.warn-title { font-weight: 700; color: #8a4b06; margin-bottom: 2pt; }
+.warn p { margin: 0; color: #6b4a1d; font-size: 7.7pt; }
+.imports { width: 100%; border-collapse: collapse; }
+.imports td { vertical-align: top; padding: 0; }
+.imports td.qr-cell { width: 102pt; padding-right: 9pt; }
+.qr-box { border: 1px solid #e1e6ee; background-color: #ffffff; padding: 3pt; text-align: center; }
+.qr-box svg { width: 90pt; height: 90pt; }
+.qr-caption { font-size: 6.3pt; color: #687386; text-align: center; margin-top: 1.5pt; letter-spacing: 0.3pt; text-transform: uppercase; }
+.qr-missing { font-size: 7pt; color: #8a4b06; border: 1px dashed #e5a13a; padding: 8pt; background-color: #fff7ea; }
+.import-hint { font-size: 7.4pt; color: #465063; margin: 0 0 4pt 0; line-height: 1.3; }
+.code-wrap { border: 1px solid #e1e6ee; background-color: #f8f9fb; padding: 4pt 5pt; margin-top: 3pt; }
+.code-label { font-size: 7pt; text-transform: uppercase; letter-spacing: 0.7pt; color: #687386; margin-bottom: 2pt; }
+.code-value { font-size: 6.5pt; line-height: 1.28; color: #1c2433; word-break: break-all; }
+h2 {
+  font-size: 9pt;
+  letter-spacing: 1.1pt;
+  text-transform: uppercase;
+  color: #b4232c;
+  margin: 7pt 0 3pt 0;
+  padding-bottom: 1.2pt;
+  border-bottom: 1px solid #e1e6ee;
+}
+table.meta { width: 100%; border-collapse: collapse; margin: 0; }
+table.meta td { vertical-align: top; padding: 1.9pt 4pt; border-bottom: 1px solid #eef1f6; word-break: break-all; }
+table.meta td.label { width: 30%; color: #687386; font-size: 7.8pt; text-transform: uppercase; letter-spacing: 0.5pt; }
+table.meta td.value { color: #152033; font-weight: 700; }
+.grid { width: 100%; border-collapse: collapse; }
+.grid td { width: 50%; vertical-align: top; padding: 0; }
+.grid td.left { padding-right: 6pt; }
+.grid td.right { padding-left: 6pt; }
+.panel { border: 1px solid #e1e6ee; background-color: #f8f9fb; padding: 4pt 6pt; margin: 0 0 4pt 0; }
+.panel-label { font-size: 7.2pt; text-transform: uppercase; letter-spacing: 0.7pt; color: #687386; margin-bottom: 2pt; }
+.panel-value { font-size: 7pt; line-height: 1.27; color: #1c2433; word-break: break-all; }
+.steps { margin: 0; padding: 0; }
+.step { margin: 0 0 2.5pt 0; }
+.step-num { display: inline-block; width: 14pt; color: #b4232c; font-weight: 700; }
+.trust-row { padding: 1.6pt 0; border-bottom: 1px solid #eef1f6; font-size: 7.2pt; word-break: break-all; }
+.muted { color: #687386; }
+.note { font-size: 7.9pt; color: #465063; margin: 4pt 0 0 0; }
+.footer { margin-top: 7pt; padding-top: 4pt; border-top: 1px solid #e1e6ee; font-size: 6.8pt; color: #7b8495; }
+</style>
+</head>
+<body>
+  <div class="top">
+    <div class="eyebrow">BLOOD DONOR / WORKSPACE RECOVERY</div>
+    <h1>Recovery Kit</h1>
+    <div class="lede">Store this file safely. It restores the workspace vault and pinned machines on a new computer.</div>
+  </div>
+
+  <div class="warn">
+    <div class="warn-title">Confidential: keep this file and its passphrase apart.</div>
+    <p>This PDF plus the passphrase you chose can unlock the workspace credentials. The passphrase is not stored in this file.</p>
+  </div>
+
+  <h2>Quick import</h2>
+  <table class="imports"><tr>
+    <td class="qr-cell">
+      <div class="qr-box">$qr_html</div>
+      <div class="qr-caption">Scan with Blood Donor</div>
+    </td>
+    <td>
+      <p class="import-hint">In the desktop app, open <strong>Settings &rarr; Import recovery kit</strong> and scan this QR code with the system camera. If you cannot scan it, type or paste the recovery code below into the same dialog. The passphrase is still required and is not stored here.</p>
+      <div class="code-wrap">
+        <div class="code-label">Recovery code</div>
+        <div class="code-value">$code_html</div>
+      </div>
+    </td>
+  </tr></table>
+
+  <h2>Workspace</h2>
+  <table class="meta">
+    <tr><td class="label">Kit version</td><td class="value">$version</td></tr>
+    <tr><td class="label">Workspace machine</td><td class="value">$machine</td></tr>
+    <tr><td class="label">Signing key</td><td class="value">$pubkey</td></tr>
+    <tr><td class="label">Trusted machines</td><td class="value">$trusted_count</td></tr>
+    <tr><td class="label">Passphrase KDF</td><td class="value">Argon2id / ${mem} MiB / $iter iterations / $par lane</td></tr>
+  </table>
+
+  <h2>Restore on another machine</h2>
+  <div class="panel">
+    <div class="step"><span class="step-num">1</span>Install Blood Donor on the new computer and note its data directory if you use a custom one.</div>
+    <div class="step"><span class="step-num">2</span>On the new computer use <strong>Settings &rarr; Import recovery kit</strong> (camera, recovery code or manual details), or run <strong>donor-cli kit import FILE --passphrase P</strong>.</div>
+    <div class="step"><span class="step-num">3</span>Configure sources and a destination, then run sync or restore from the workspace snapshots.</div>
+    <p class="note">The machine-readable payload is embedded in this PDF as <strong>$ATTACHMENT_NAME</strong>; import reads it directly. Legacy JSON kit files are still accepted.</p>
+  </div>
+
+  <h2>Pinned machines</h2>
+  <div class="panel">
+    $trusted_html
+  </div>
+
+  <h2>Passphrase envelope</h2>
+  <div class="grid"><table class="grid"><tr>
+    <td class="left">
+      <div class="panel">
+        <div class="panel-label">Argon2id salt</div>
+        <div class="panel-value">$salt</div>
+      </div>
+    </td>
+    <td class="right">
+      <div class="panel">
+        <div class="panel-label">Envelope nonce</div>
+        <div class="panel-value">$nonce</div>
+      </div>
+    </td>
+  </tr></table></div>
+  <div class="panel">
+    <div class="panel-label">Passphrase-wrapped master key (ChaCha20-Poly1305)</div>
+    <div class="panel-value">$wrapped</div>
+  </div>
+
+  <h2>Encrypted secrets</h2>
+  <div class="panel">
+    <div class="panel-label">Secrets nonce</div>
+    <div class="panel-value">$secrets_nonce</div>
+  </div>
+  <div class="panel">
+    <div class="panel-label">Encrypted vault secrets (ChaCha20-Poly1305)</div>
+    <div class="panel-value">$secrets</div>
+  </div>
+
+  <div class="footer">
+    Blood Donor recovery kit &middot; PDF rendered by bloodpdf &middot; payload attachment $ATTACHMENT_NAME
+  </div>
+</body>
+</html>
+"""
+}
+
+/// Renders a recovery kit as a PDF with the JSON payload attached.
+pub fn render(kit: donor.model.RecoveryKit, dir: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let font = load_font(dir)
+    let opts = bloodpdf.RenderOptions.default()
+    opts.title = "Blood Donor Recovery Kit"
+    opts.author = "Blood Donor"
+    opts.compress = false
+    if !font.is_empty() {
+        opts.fonts.push(bloodpdf.FontInput {
+            family: "Blood Mono"
+            weight: 400u16
+            style: bloodpdf.FontStyle.Normal
+            data: font.clone()
+        })
+        opts.fonts.push(bloodpdf.FontInput {
+            family: "Blood Mono"
+            weight: 700u16
+            style: bloodpdf.FontStyle.Normal
+            data: font
+        })
+    }
+    let payload = std.bytes.of_str(std.json.encode(kit))
+    opts.attachments.push(bloodpdf.PdfAttachment {
+        name: ATTACHMENT_NAME
+        mime_type: "application/json"
+        description: "Blood Donor recovery kit payload"
+        relationship: bloodpdf.AfRelationship.Data
+        bytes: payload
+    })
+    let result = bloodpdf.render_html_to_pdf(to_html(kit), opts)
+    result.pdf_bytes
+}
+
+/// Extracts the embedded JSON payload from a recovery kit PDF. Returns `None` when absent.
+pub fn extract_pdf_payload(data: [u8]) -> Option<str> {
+    let marker = b"/Type /EmbeddedFile"
+    let pos = std.bytes.find(data, 0, data.len(), marker)
+    if pos >= data.len() {
+        return .None
+    }
+    let stream_kw = b"stream\n"
+    let kw = std.bytes.find(data, pos, data.len(), stream_kw)
+    if kw >= data.len() {
+        return .None
+    }
+    let start = kw + 7u64
+    let end_marker = b"\nendstream"
+    let end = std.bytes.find(data, start, data.len(), end_marker)
+    if end >= data.len() || end <= start {
+        return .None
+    }
+    let raw = data[start..end]
+    let filtered = std.bytes.find(data, pos, kw, b"/FlateDecode") < kw
+    let bytes = if filtered {
+        std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options.default()) catch {
+            _ => return .None
+        }
+    } else {
+        let copied = Vec.with_capacity<u8>(raw.len())
+        copied.push_bytes(raw)
+        copied
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Decodes a recovery kit from PDF bytes or a legacy JSON document.
+pub fn parse_kit(data: [u8]) -> Option<donor.model.RecoveryKit> {
+    let is_pdf = data.len() >= 5u64 && data[0] == '%' && data[1] == 'P' && data[2] == 'D' && data[3] == 'F' && data[4] == '-'
+    let text = if is_pdf {
+        extract_pdf_payload(data) ?? return .None
+    } else {
+        std.text.from_utf8_lossy(data)
+    }
+    let trimmed = text.trim()
+    if trimmed.starts_with(CODE_PREFIX) {
+        return decode_code(trimmed)
+    }
+    let parsed: Option<donor.model.RecoveryKit> = try {
+        .Some(std.json.decode<donor.model.RecoveryKit>(text)?)
+    } catch {
+        _ => .None
+    }
+    parsed
+}
+
+/// Decodes the first Blood Donor recovery QR from a grayscale frame.
+pub fn decode_qr_pixels(gray: [u8], width: u64, height: u64) -> Option<str> {
+    if width == 0 || height == 0 || gray.len() < width * height {
+        return .None
+    }
+    let bitmap = barcode.binarize(gray, width, height)
+    let found = barcode.detect(bitmap, barcode.QR)
+    for f in found {
+        if f.data.len() < CODE_PREFIX.len() {
+            continue
+        }
+        let text = std.text.from_utf8_lossy(f.data)
+        if text.starts_with(CODE_PREFIX) {
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+/// Captures a few frames from the system camera with ffmpeg and looks for a recovery QR.
+/// Camera input defaults to Linux V4L2 `/dev/video0`; override with `DONOR_CAMERA_FORMAT`
+/// (e.g. `avfoundation`) and `DONOR_CAMERA_DEVICE` (e.g. `0`).
+pub fn scan_camera() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let format = std.sys.Env.var("DONOR_CAMERA_FORMAT") ?? "v4l2".clone()
+    let device = std.sys.Env.var("DONOR_CAMERA_DEVICE") ?? "/dev/video0".clone()
+    let width: u64 = 800
+    let height: u64 = 600
+    let frames: u64 = 5
+    let frame_bytes = width * height
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-hide_banner", "-loglevel", "error",
+        "-f", format.trim().clone(),
+        "-i", device.trim().clone(),
+        "-frames:v", std.text.show(frames),
+        "-vf", "scale=800:600:force_original_aspect_ratio=decrease,pad=800:600:-1:-1:white",
+        "-f", "rawvideo", "-pix_fmt", "gray", "-",
+    ]
+    std.sys.timeout(mut cmd, 8_000_000_000u64)
+    let out = std.sys.run_bytes(cmd, frames * frame_bytes + 4096u64) catch {
+        _ => return .None
+    }
+    if out.spawn is .Some(_) || out.truncated || out.status != (std.sys.Exit.Code { code: 0 }) {
+        return .None
+    }
+    let got = out.stdout.len() / frame_bytes
+    let i: u64 = 0
+    while i < got {
+        let start = i * frame_bytes
+        let frame = out.stdout[start..start + frame_bytes]
+        if decode_qr_pixels(frame, width, height) is .Some(code) {
+            return .Some(code)
+        }
+        i += 1
+    }
+    .None
+}

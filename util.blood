@@ -1,0 +1,255 @@
+/// Small, pure helpers shared by every Donor module: identifiers, paths, sizes and time text.
+namespace donor.util
+
+pub const APP_NAME: str = "blood-donor"
+pub const APP_VERSION: str = "0.1.0"
+pub const MANIFEST_VERSION: u64 = 1
+
+/// The user's home directory, or `"/"` when the environment does not name one.
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/"
+}
+
+/// Directory holding Donor's state, vault and cache. `DONOR_HOME` overrides it so tests and
+/// portable installs stay out of the real profile.
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("DONOR_HOME") is .Some(v) {
+        if !v.trim().is_empty() {
+            return std.path.normalize(v.trim())
+        }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(x) {
+        if !x.trim().is_empty() {
+            return std.path.join(std.path.normalize(x.trim()), APP_NAME)
+        }
+    }
+    std.path.join(std.path.join(home_dir(), ".local"), "share/$APP_NAME")
+}
+
+/// Final path component of `p` (`"/a/b/"` gives `"b"`, `""` gives `""`).
+pub fn basename(p: str) -> str {
+    let end = p.len()
+    while end > 0 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let start = end
+    while start > 0 && p.byte(start - 1) != '/' {
+        start -= 1
+    }
+    let out: view str = p[start..end]
+    out.to_owned()
+}
+
+/// Lowercase extension of the final component without its dot, or `""`. A leading dot does not
+/// start an extension: `.bashrc` has none, `archive.tar.zst` gives `"zst"`.
+pub fn ext_of(path: str) -> str {
+    let name = basename(path)
+    let dot = name.len()
+    while dot > 0 && name.byte(dot - 1) != '.' {
+        dot -= 1
+    }
+    if dot <= 1 {
+        return ""
+    }
+    let raw: view str = name[dot..]
+    std.text.ascii_lower_str(raw.to_owned())
+}
+
+/// Whether `path` equals `prefix` or lies beneath it on a path-component boundary.
+pub fn is_under(path: str, prefix: str) -> bool {
+    if prefix.is_empty() {
+        return true
+    }
+    if path == prefix {
+        return true
+    }
+    if path.len() > prefix.len() && path.starts_with(prefix) {
+        return path.byte(prefix.len()) == '/'
+    }
+    false
+}
+
+/// Removes redundant separators, `.` and trailing `/` from a relative path, keeping `..` only at
+/// the front. An empty result becomes `"."`.
+pub fn clean_rel(path: str) -> str {
+    let n = std.path.normalize(path.replace("\\", "/"))
+    if n == "/" || n.is_empty() {
+        return "."
+    }
+    let stripped = n.trim()
+    let start = 0
+    while start < stripped.len() && stripped.byte(start) == '/' {
+        start += 1
+    }
+    if start == 0 {
+        return n
+    }
+    let out: view str = n[start..]
+    out.to_owned()
+}
+
+/// Human byte count with one decimal place (`1536` -> `"1.5 KB"`).
+pub fn format_bytes(n: u64) -> str {
+    let units: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
+    let value: f64 = n.to_f64()
+    let unit: u64 = 0
+    let kb: f64 = 1024.0
+    while value >= kb && unit < 4 {
+        value = value / kb
+        unit += 1
+    }
+    if unit == 0 {
+        return "$n B"
+    }
+    let tenths: u64 = (value * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10} ${units[unit]}"
+}
+
+/// Count with thousands separators (`1234567` -> `"1,234,567"`).
+pub fn format_count(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let i = 0
+    while i < digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(",")
+        }
+        let one: view str = digits[i..i + 1]
+        out.push(one)
+        i += 1
+    }
+    out
+}
+
+/// Human duration with up to two units (`3900` -> `"1h 5m"`).
+pub fn format_duration(seconds: u64) -> str {
+    let days = seconds / 86_400
+    let hours = (seconds % 86_400) / 3_600
+    let minutes = (seconds % 3_600) / 60
+    let secs = seconds % 60
+    if days > 0 {
+        if hours > 0 {
+            return "${days}d ${hours}h"
+        }
+        return "${days}d"
+    }
+    if hours > 0 {
+        if minutes > 0 {
+            return "${hours}h ${minutes}m"
+        }
+        return "${hours}h"
+    }
+    if minutes > 0 {
+        if secs > 0 {
+            return "${minutes}m ${secs}s"
+        }
+        return "${minutes}m"
+    }
+    "${secs}s"
+}
+
+/// First `n` bytes of `s` (for hashes and machine ids; `s` is ASCII).
+pub fn short(s: str, n: u64) -> str {
+    if s.len() <= n {
+        return s.clone()
+    }
+    let v: view str = s[0..n]
+    v.to_owned()
+}
+
+/// `YYYY-MM-DD HH:MM:SS UTC` for a wall-clock timestamp.
+pub fn format_time(ts: std.time.Timestamp) -> str {
+    let rfc = std.time.format_rfc3339(ts)
+    if rfc.len() < 19 {
+        return rfc
+    }
+    let date: view str = rfc[0..10]
+    let time: view str = rfc[11..19]
+    "$date $time UTC"
+}
+
+/// Filesystem-safe stamp from a wall-clock timestamp: `YYYYMMDD-HHMMSS`.
+pub fn file_stamp(ts: std.time.Timestamp) -> str {
+    let rfc = std.time.format_rfc3339(ts)
+    if rfc.len() < 19 {
+        return "00000000-000000"
+    }
+    let date: view str = rfc[0..10]
+    let time: view str = rfc[11..19]
+    let out = ""
+    for i in 0..date.len() {
+        if date.byte(i) != '-' {
+            let c: view str = date[i..i + 1]
+            out.push(c)
+        }
+    }
+    out.push("-")
+    for i in 0..time.len() {
+        if time.byte(i) != ':' {
+            let c: view str = time[i..i + 1]
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// Wall-clock time now.
+pub fn now() -> std.time.Timestamp needs { std.sys.Clock } {
+    std.sys.Clock.wall()
+}
+
+/// Elapsed monotonic nanoseconds since `start`.
+pub fn elapsed_ms(start_ns: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start_ns).to_f64() / 1_000_000.0
+}
+
+/// Lowercase SHA-256 hex digest.
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// `n` random bytes encoded as lowercase hex.
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(n)?)
+}
+
+/// Compares two byte slices without an early exit.
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    std.crypto.ct_eq_fixed(a, b)
+}
+
+/// Parses a non-negative decimal integer, returning `None` on anything malformed.
+pub fn parse_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+    }
+    let n = std.num.parse_u64(t) ?? return .None
+    .Some(n)
+}
+
+/// Joins `base` and a relative path with exactly one separator.
+pub fn join_rel(base: str, rel: str) -> str {
+    if base.is_empty() {
+        return rel.clone()
+    }
+    if rel.is_empty() {
+        return base.clone()
+    }
+    if rel.starts_with("/") {
+        return rel.clone()
+    }
+    std.path.join(base, rel)
+}

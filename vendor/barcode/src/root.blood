@@ -1,0 +1,28 @@
+namespace barcode
+
+/// Format bit accepted by [[detect]].
+pub const QR: u32 = 16
+
+const ID_QR: u8 = 4
+
+const FLAG_GS1: u8 = 1
+const FLAG_KANJI: u8 = 2
+const NO_ECI: u32 = 0xFFFF_FFFF
+
+/// A decoded symbol. Corners run clockwise from the symbol's own top left.
+pub struct Found {
+    pub format: u8
+    pub flags: u8
+    pub eci: u32
+    pub data: Vec<u8>
+    pub corners: [Point; 4]
+}
+
+/// Finds every QR symbol in a binarized frame.
+pub fn detect(b: Bitmap, formats: u32) -> Vec<Found> {
+    let out: Vec<Found> = []
+    if formats & QR != 0 {
+        find_qr(b, mut out)
+    }
+    out
+}

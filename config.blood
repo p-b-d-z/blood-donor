@@ -1,0 +1,218 @@
+/// Local machine configuration (`<data_dir>/config.json`): sources, exclusions, destination,
+/// machine mode and sync policy.
+namespace donor.config
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    Io
+    Malformed
+}
+
+pub fn config_path(dir: str) -> str {
+    std.path.join(dir, "config.json")
+}
+
+pub fn exists(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(config_path(dir))?
+}
+
+/// Loads the config; fails `.Malformed` when the file is missing.
+pub fn load(dir: str) -> donor.model.MachineConfig needs { std.sys.Fs } fails { ConfigError } {
+    let text = try { std.sys.Fs.read_text(config_path(dir))? } catch {
+        std.sys.IoError { .. } => fail .Malformed,
+        std.Malformed { .. } => fail .Malformed,
+    }
+    let cfg = std.json.decode<donor.model.MachineConfig>(text) ?? fail .Malformed
+    if cfg.version != 1 || cfg.machine_id.is_empty() {
+        fail .Malformed
+    }
+    cfg
+}
+
+/// Loads the config or returns `None` when this is a first run.
+pub fn try_load(dir: str) -> Option<donor.model.MachineConfig> needs { std.sys.Fs } {
+    let present = exists(dir) catch { _ => return .None }
+    if !present {
+        return .None
+    }
+    let cfg = load(dir) catch { _ => return .None }
+    .Some(cfg)
+}
+
+/// Saves the config atomically.
+pub fn save(dir: str, cfg: donor.model.MachineConfig) needs { std.sys.Fs } fails { ConfigError } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail .Io }
+    let text = std.json.encode(cfg)
+    std.sys.Fs.write_atomic(config_path(dir), text) catch { std.sys.IoError { .. } => fail .Io }
+}
+
+/// A fresh config for `machine_id`.
+pub fn default_config(machine_id: str, name: str) -> donor.model.MachineConfig {
+    donor.model.MachineConfig {
+        version: 1
+        machine_id: machine_id.clone()
+        name: name.clone()
+        mode: .Backup
+        backup_source: true
+        receive_only: false
+        exclusions: donor.exclude.presets()
+        onboarded: false
+        // Hands-off defaults once the daemon is installed: hourly snapshots and prompt sync.
+        schedule: donor.model.ScheduleSettings {
+            backup: donor.model.BackupSchedule { mode: .Hourly }
+            sync: donor.model.SyncSchedule { frequency: .Immediate }
+        }
+    }
+}
+
+/// Label for a new source path: its directory name, made unique among `existing` (`home`, `home-2`).
+pub fn unique_label(path: str, existing: [donor.model.SourceRef]) -> str {
+    let base = donor.util.basename(std.path.normalize(path))
+    let label = if base.is_empty() { "root" } else { base }
+    let candidate = label.clone()
+    let n: u64 = 1
+    loop {
+        let clash = false
+        for s in existing {
+            if s.label == candidate {
+                clash = true
+            }
+        }
+        if !clash {
+            return candidate
+        }
+        n += 1
+        candidate = "$label-$n"
+    }
+}
+
+/// Adds `path` to the sources if it is not already present (normalized). Returns its label.
+pub fn add_source(mut cfg: donor.model.MachineConfig, path: str) -> Option<str> {
+    let norm = std.path.normalize(path.trim())
+    if norm.is_empty() || norm == "." {
+        return .None
+    }
+    for s in cfg.sources {
+        if s.path == norm {
+            return .None
+        }
+    }
+    let label = unique_label(norm, cfg.sources)
+    cfg.sources.push(donor.model.SourceRef { label: label.clone(), path: norm })
+    .Some(label)
+}
+
+/// Removes a source and any sync policies that pointed at its label.
+pub fn remove_source(mut cfg: donor.model.MachineConfig, label: str) {
+    let kept = Vec.with_capacity<donor.model.SourceRef>(cfg.sources.len())
+    for s in cfg.sources {
+        if s.label != label {
+            kept.push(s.clone())
+        }
+    }
+    cfg.sources = kept
+    let kept_pol: Vec<str> = []
+    for k in cfg.sync.enabled {
+        if donor.model.key_root(k) != label {
+            kept_pol.push(k.clone())
+        }
+    }
+    cfg.sync.enabled = kept_pol
+    let kept_active: Vec<str> = []
+    for k in cfg.sync.active {
+        if donor.model.key_root(k) != label {
+            kept_active.push(k.clone())
+        }
+    }
+    cfg.sync.active = kept_active
+}
+
+/// Stable identifier for a destination, used to key local chunk caches.
+pub fn destination_id(dest: donor.model.Destination) -> str {
+    let kind = match dest.kind {
+        .S3Compatible => "s3",
+        .CloudflareR2 => "r2",
+        .AwsIam => "aws",
+        .AwsAssumeRole => "aws-role",
+        .LocalFolder => "dir",
+    }
+    let ep = if dest.kind == .CloudflareR2 && dest.endpoint.trim().is_empty() {
+        dest.account_id.trim().clone()
+    } else if dest.kind == .LocalFolder {
+        dest.prefix.trim().clone()
+    } else {
+        dest.endpoint.trim().clone()
+    }
+    let ra = if dest.kind == .AwsAssumeRole { dest.role_arn.trim().clone() } else { "" }
+    let raw = "$kind|${dest.bucket.trim()}|$ep|${dest.aws_region.trim()}|${dest.prefix.trim()}|$ra"
+    donor.util.short(donor.util.sha256_hex(std.bytes.of_str(raw)), 16)
+}
+
+/// One-line description of a destination for summaries and lists.
+pub fn destination_summary(dest: donor.model.Destination) -> str {
+    match dest.kind {
+        .S3Compatible => "S3-compatible ${dest.endpoint} / ${dest.bucket}",
+        .CloudflareR2 => "Cloudflare R2 ${dest.bucket}",
+        .AwsIam => "AWS S3 (IAM) ${dest.bucket} · ${dest.aws_region}",
+        .AwsAssumeRole => "AWS S3 (role) ${dest.bucket} · ${dest.aws_region}",
+        .LocalFolder => "Local folder ${dest.prefix}",
+    }
+}
+
+/// Adds a sync policy for a folder or file key (`"<root>/<rel>"`, `"<root>">` for a whole source).
+pub fn enable_sync(mut cfg: donor.model.MachineConfig, key: str) {
+    for k in cfg.sync.enabled {
+        if k == key {
+            return
+        }
+    }
+    cfg.sync.enabled.push(key.clone())
+}
+
+/// Removes a sync policy and any active marker beneath it.
+pub fn disable_sync(mut cfg: donor.model.MachineConfig, key: str) {
+    let kept: Vec<str> = []
+    for k in cfg.sync.enabled {
+        if k != key {
+            kept.push(k.clone())
+        }
+    }
+    cfg.sync.enabled = kept
+    let kept_active: Vec<str> = []
+    for k in cfg.sync.active {
+        if k != key && !donor.model.policy_covers(key, donor.model.key_root(k), donor.model.key_path(k)) {
+            kept_active.push(k.clone())
+        }
+    }
+    cfg.sync.active = kept_active
+}
+
+/// Marks a path as "active everywhere".
+pub fn mark_active(mut cfg: donor.model.MachineConfig, key: str) {
+    for k in cfg.sync.active {
+        if k == key {
+            return
+        }
+    }
+    cfg.sync.active.push(key.clone())
+}
+
+/// Clears the "active everywhere" mark.
+pub fn clear_active(mut cfg: donor.model.MachineConfig, key: str) {
+    let kept: Vec<str> = []
+    for k in cfg.sync.active {
+        if k != key {
+            kept.push(k.clone())
+        }
+    }
+    cfg.sync.active = kept
+}
+
+/// Adds a pinned machine key to the config if not already pinned to the same key.
+pub fn trust_machine(mut cfg: donor.model.MachineConfig, machine_id: str, pub_hex: str) -> bool {
+    if donor.identity.is_trusted(cfg.trusted_keys, machine_id, pub_hex) {
+        return false
+    }
+    donor.identity.trust(mut cfg.trusted_keys, machine_id, pub_hex)
+    true
+}

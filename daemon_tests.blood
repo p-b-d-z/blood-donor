@@ -1,0 +1,489 @@
+namespace donor.daemon_tests
+
+const SEC: i64 = 1_000_000_000i64
+const DAY_SEC: i64 = 86_400i64
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn base_cfg(ident: donor.model.Identity, src: str, bucket: str) -> donor.model.MachineConfig {
+    let cfg = donor.model.MachineConfig {
+        machine_id: ident.machine_id.clone()
+        name: "daemon-test"
+        mode: .Backup
+        onboarded: true
+    }
+    let _ = donor.config.add_source(mut cfg, src)
+    cfg.destination = donor.model.Destination { name: "bucket", kind: .LocalFolder, prefix: bucket.clone() }
+    cfg.backup = donor.model.BackupOptions {
+        chunking: .FastCdc
+        cdc_min: 4096
+        cdc_avg: 16384
+        cdc_max: 65536
+        compression: .Zstd
+    }
+    cfg
+}
+
+test "backup schedules: manual, continuous, every, hourly and nightly due/next math" {
+    let now: i64 = 500i64 * DAY_SEC * SEC + 12i64 * 3600i64 * SEC
+    let hourly = donor.model.BackupSchedule { mode: .Hourly }
+    assert donor.schedule.backup_due(hourly, 0, now, 0)
+    assert donor.schedule.backup_due(hourly, now - 3600i64 * SEC, now, 0)
+    assert !donor.schedule.backup_due(hourly, now - 3599i64 * SEC, now, 0)
+    assert donor.schedule.next_backup_at(hourly, now - 100i64 * SEC, now, 0) == now - 100i64 * SEC + 3600i64 * SEC
+    assert donor.schedule.next_backup_at(hourly, 0, now, 0) == now
+
+    let every = donor.model.BackupSchedule { mode: .Every, interval_minutes: 15 }
+    assert donor.schedule.backup_interval_secs(every) == 900
+    assert donor.schedule.backup_due(every, now - 899i64 * SEC, now, 0) == false
+    assert donor.schedule.backup_due(every, now - 900i64 * SEC, now, 0)
+
+    let continuous = donor.model.BackupSchedule { mode: .Continuous, interval_minutes: 0 }
+    assert donor.schedule.backup_interval_secs(continuous) == 60
+    assert donor.schedule.backup_due(continuous, now - 59i64 * SEC, now, 0) == false
+    assert donor.schedule.backup_due(continuous, now - 60i64 * SEC, now, 0)
+
+    let manual = donor.model.BackupSchedule { mode: .Manual }
+    assert !donor.schedule.backup_due(manual, 0, now, 0)
+    assert donor.schedule.next_backup_at(manual, 0, now, 0) == 0
+
+    // Nightly at 02:30 UTC: latest slot is today 02:30, next is tomorrow 02:30.
+    let nightly = donor.model.BackupSchedule { mode: .Nightly, nightly_hour: 2, nightly_minute: 30 }
+    let due_today: i64 = 500i64 * DAY_SEC * SEC + (2i64 * 3600i64 + 30i64 * 60i64) * SEC
+    let next_tomorrow: i64 = due_today + DAY_SEC * SEC
+    assert donor.schedule.nightly_latest_due(now, 2, 30, 0) == due_today
+    assert donor.schedule.nightly_next_after(now, 2, 30, 0) == next_tomorrow
+    assert donor.schedule.backup_due(nightly, 0, now, 0)
+    assert donor.schedule.backup_due(nightly, due_today - SEC, now, 0)
+    assert donor.schedule.backup_due(nightly, due_today, now, 0) == false
+    assert donor.schedule.next_backup_at(nightly, due_today, now, 0) == next_tomorrow
+    assert donor.schedule.next_backup_at(nightly, due_today - SEC, now, 0) == now
+
+    // UTC+1: local 02:30 is 01:30 UTC.
+    let due_plus1 = due_today - 3600i64 * SEC
+    assert donor.schedule.nightly_latest_due(now, 2, 30, 3600) == due_plus1
+    assert donor.schedule.backup_due(nightly, due_plus1 - SEC, now, 3600)
+    assert donor.schedule.backup_due(nightly, due_plus1, now, 3600) == false
+    // Before today's local slot the latest occurrence is yesterday's.
+    let early: i64 = 500i64 * DAY_SEC * SEC + 3600i64 * SEC
+    assert donor.schedule.nightly_latest_due(early, 2, 30, 0) == due_today - DAY_SEC * SEC
+    assert donor.schedule.nightly_next_after(early, 2, 30, 0) == due_today
+}
+
+test "sync frequency math: immediate settle/pull, delayed debounce, manual off, backoff" {
+    let now: i64 = 1000i64 * DAY_SEC * SEC
+    let immediate = donor.model.SyncSchedule { frequency: .Immediate, poll_secs: 5, delay_secs: 30 }
+    assert donor.schedule.sync_settle_secs(immediate) == 5
+    assert donor.schedule.sync_pull_interval_secs(immediate) == 5
+    assert donor.schedule.sync_pull_due(immediate, 0, now)
+    assert donor.schedule.sync_pull_due(immediate, now - 4i64 * SEC, now) == false
+    assert donor.schedule.sync_pull_due(immediate, now - 5i64 * SEC, now)
+
+    let delayed = donor.model.SyncSchedule { frequency: .Delayed, poll_secs: 5, delay_secs: 30 }
+    assert donor.schedule.sync_settle_secs(delayed) == 30
+    assert donor.schedule.sync_pull_interval_secs(delayed) == 30
+    assert donor.schedule.sync_pull_due(delayed, now - 29i64 * SEC, now) == false
+    assert donor.schedule.sync_pull_due(delayed, now - 30i64 * SEC, now)
+    assert donor.schedule.sync_reconcile_secs(delayed) == 60
+    let faster_reconcile = donor.model.SyncSchedule { frequency: .Immediate, poll_secs: 5, delay_secs: 30, reconcile_secs: 2 }
+    assert donor.schedule.sync_reconcile_secs(faster_reconcile) == 5
+    // Delay smaller than poll still waits at least one poll interval.
+    let small_delay = donor.model.SyncSchedule { frequency: .Delayed, poll_secs: 10, delay_secs: 2 }
+    assert donor.schedule.sync_settle_secs(small_delay) == 10
+
+    let manual = donor.model.SyncSchedule { frequency: .Manual }
+    assert donor.schedule.sync_settle_secs(manual) == 0
+    assert donor.schedule.sync_pull_interval_secs(manual) == 0
+    assert donor.schedule.sync_pull_due(manual, 0, now) == false
+
+    assert donor.schedule.backoff_secs(0) == 0
+    assert donor.schedule.backoff_secs(1) == 30
+    assert donor.schedule.backoff_secs(2) == 60
+    assert donor.schedule.backoff_secs(3) == 120
+    assert donor.schedule.backoff_secs(8) == 3600
+    assert donor.schedule.backoff_secs(100) == 3600
+}
+
+test "schedule parsing and summaries cover all modes" {
+    assert donor.schedule.parse_backup_mode("hourly") is .Some(.Hourly)
+    assert donor.schedule.parse_backup_mode("NIGHTLY") is .Some(.Nightly)
+    assert donor.schedule.parse_backup_mode("off") is .Some(.Manual)
+    assert donor.schedule.parse_backup_mode("bogus") is .None
+    assert donor.schedule.parse_sync_frequency("immediate") is .Some(.Immediate)
+    assert donor.schedule.parse_sync_frequency("delayed") is .Some(.Delayed)
+    assert donor.schedule.parse_sync_frequency("manual") is .Some(.Manual)
+    assert donor.schedule.parse_sync_frequency("bogus") is .None
+    assert donor.schedule.parse_hhmm("02:30") is .Some((2u8, 30u8))
+    assert donor.schedule.parse_hhmm("23:59") is .Some((23u8, 59u8))
+    assert donor.schedule.parse_hhmm("24:00") is .None
+    assert donor.schedule.parse_hhmm("2") is .None
+    assert donor.schedule.parse_hhmm("aa:bb") is .None
+    assert donor.schedule.format_hhmm(2, 5) == "02:05"
+    assert donor.schedule.format_hhmm(23, 59) == "23:59"
+    assert donor.schedule.backup_summary(donor.model.BackupSchedule { mode: .Hourly }) == "hourly"
+    assert donor.schedule.backup_summary(donor.model.BackupSchedule { mode: .Nightly, nightly_hour: 2, nightly_minute: 5 }) == "nightly at 02:05"
+    assert donor.schedule.sync_summary(donor.model.SyncSchedule { frequency: .Immediate, poll_secs: 5 }).contains("immediate")
+    assert donor.schedule.sync_summary(donor.model.SyncSchedule { frequency: .Delayed, delay_secs: 30, poll_secs: 5 }).contains("30s settle")
+}
+
+test "old configs without a schedule field decode with manual defaults" {
+    let old = "{\"version\":1,\"machine_id\":\"m_old\",\"name\":\"old\"}"
+    let cfg = std.json.decode<donor.model.MachineConfig>(old) ?? {
+        assert false
+        donor.model.MachineConfig {}
+    }
+    assert cfg.machine_id == "m_old"
+    assert cfg.schedule.backup.mode == .Manual
+    assert cfg.schedule.sync.frequency == .Manual
+    assert cfg.wizard_step == 0
+}
+
+test "daemon status round-trips and service unit renders the daemon command" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-daemon-status")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let st = donor.daemon.DaemonStatus {
+            machine_id: "m_test"
+            running: true
+            pid: 4242
+            last_backup_at: 111
+            next_backup_at: 222
+            last_sync_error: "offline"
+            sync_synced_fingerprint: "abc"
+            sync_pending_fingerprint: "def"
+            sync_pending_since: 333
+            conflict_count: 2
+        }
+        assert donor.daemon.save_status(dir, st)
+        let loaded = donor.daemon.load_status(dir)
+        assert loaded.running && loaded.pid == 4242
+        assert loaded.last_backup_at == 111 && loaded.next_backup_at == 222
+        assert loaded.last_sync_error == "offline"
+        assert loaded.sync_synced_fingerprint == "abc" && loaded.sync_pending_fingerprint == "def"
+        assert loaded.conflict_count == 2
+        let unit = donor.service.unit_text("/opt/blood donor/donor-cli", "/home/me/data dir")
+        assert unit.contains("ExecStart=\"/opt/blood donor/donor-cli\" daemon")
+        assert unit.contains("Environment=\"DONOR_HOME=/home/me/data dir\"")
+        assert unit.contains("Restart=on-failure")
+        assert unit.contains("WantedBy=default.target")
+    }
+}
+
+test "daemon singleton lock is exclusive and releases cleanly" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-daemon-lock")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let first = donor.daemon.try_acquire_daemon_lock(dir)
+        assert first is .Some(_)
+        match donor.daemon.try_acquire_daemon_lock(dir) {
+            .Some(lock) => {
+                std.sys.Fs.Lock.release(move lock)
+                assert false
+            },
+            .None => {},
+        }
+        let .Some(first_lock) = first else {
+            assert false
+            return
+        }
+        std.sys.Fs.Lock.release(move first_lock)
+        let third = donor.daemon.try_acquire_daemon_lock(dir)
+        assert third is .Some(_)
+        let .Some(third_lock) = third else {
+            assert false
+            return
+        }
+        std.sys.Fs.Lock.release(move third_lock)
+    }
+}
+
+test "daemon tick runs a scheduled backup, skips until due, and catches up" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-daemon-backup")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        write(std.path.join(src, "notes.txt"), "hello daemon")?
+        let ident = donor.identity.create(data, "workstation")?
+        let cfg = base_cfg(ident, src, bucket)
+        cfg.schedule.backup = donor.model.BackupSchedule { mode: .Hourly }
+        cfg.schedule.sync = donor.model.SyncSchedule { frequency: .Manual }
+        let rt = donor.daemon.DaemonRuntime {}
+
+        let t0 = std.sys.Clock.wall().ns
+        let ran = donor.daemon.tick(data, cfg, ident, mut rt, t0)
+        assert ran
+        assert !rt.status.last_snapshot_id.is_empty()
+        let st1 = donor.state.load(data, cfg.machine_id)
+        assert st1.last_backup_at > 0
+        // Snapshot reason and manifest were written, and status records the run.
+        assert rt.status.last_backup_at == st1.last_backup_at
+        assert rt.status.last_backup_error.is_empty()
+        assert rt.status.backup_failures == 0
+        assert donor.manifest.load_local_manifest(data) is .Some(_)
+        let first_sid = rt.status.last_snapshot_id.clone()
+        if donor.manifest.load_local_manifest(data) is .Some(m) {
+            assert m.body.snapshots[0].reason == "scheduled"
+            assert m.body.snapshots[0].id == first_sid
+        }
+
+        // Not due 10 seconds early; due one second after the hourly interval.
+        let early = st1.last_backup_at + 3590i64 * SEC
+        let ran_early = donor.daemon.tick(data, cfg, ident, mut rt, early)
+        assert !ran_early
+        assert rt.status.last_snapshot_id == first_sid
+        let due = st1.last_backup_at + 3601i64 * SEC
+        let ran_due = donor.daemon.tick(data, cfg, ident, mut rt, due)
+        assert ran_due
+        assert rt.status.last_snapshot_id != first_sid
+        assert rt.status.last_backup_attempt_at == due
+        // Next backup time reflects the new run (allow a small real-clock vs fake-now skew).
+        let st2 = donor.state.load(data, cfg.machine_id)
+        let expected_next = st2.last_backup_at + 3600i64 * SEC
+        assert rt.status.next_backup_at >= expected_next - 2i64 * SEC
+        assert rt.status.next_backup_at <= expected_next + 2i64 * SEC
+    }
+}
+
+test "daemon tick delayed sync waits for the settle window; immediate syncs on next poll" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-daemon-sync")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        write(std.path.join(src, "Documents/notes.txt"), "v1")?
+        let ident = donor.identity.create(data, "sync-machine")?
+        let cfg = base_cfg(ident, src, bucket)
+        cfg.schedule.backup = donor.model.BackupSchedule { mode: .Manual }
+        let root = cfg.sources[0].label.clone()
+        cfg.sync.enabled = ["$root/."]
+        cfg.schedule.sync = donor.model.SyncSchedule { frequency: .Delayed, poll_secs: 1, delay_secs: 10 }
+        let rt = donor.daemon.DaemonRuntime {}
+
+        let base = std.sys.Clock.wall().ns
+        // First tick: never synced, so pull/sync is due immediately.
+        let ran0 = donor.daemon.tick(data, cfg, ident, mut rt, base)
+        assert ran0
+        assert rt.status.last_sync_attempt_at == base
+        assert rt.status.last_sync_error.is_empty()
+        assert !rt.status.sync_synced_fingerprint.is_empty()
+
+        // Change a synced file. Delayed mode must wait 10s of stability before syncing.
+        write(std.path.join(src, "Documents/notes.txt"), "v2 changed")?
+        let detect_at = base + 2i64 * SEC
+        let ran1 = donor.daemon.tick(data, cfg, ident, mut rt, detect_at)
+        assert ran1
+        assert rt.status.last_sync_attempt_at == base
+        assert !rt.status.sync_pending_fingerprint.is_empty()
+        assert rt.status.sync_pending_since == detect_at
+
+        let too_soon = base + 5i64 * SEC
+        let ran2 = donor.daemon.tick(data, cfg, ident, mut rt, too_soon)
+        assert !ran2
+        assert rt.status.last_sync_attempt_at == base
+
+        let settled = detect_at + 11i64 * SEC
+        let ran3 = donor.daemon.tick(data, cfg, ident, mut rt, settled)
+        assert ran3
+        assert rt.status.last_sync_attempt_at == settled
+        assert rt.status.last_sync_error.is_empty()
+        assert rt.status.last_sync_pushed >= 1
+        assert rt.status.sync_pending_fingerprint.is_empty()
+
+        // Immediate frequency: one poll interval of stability is enough.
+        cfg.schedule.sync = donor.model.SyncSchedule { frequency: .Immediate, poll_secs: 2, delay_secs: 60 }
+        let imm_base = std.sys.Clock.wall().ns
+        let imm_rt = donor.daemon.DaemonRuntime {
+            status: donor.daemon.DaemonStatus { sync_synced_fingerprint: donor.scan.sync_fingerprint(cfg, data) }
+        }
+        let _ = donor.daemon.tick(data, cfg, ident, mut imm_rt, imm_base)
+        write(std.path.join(src, "Documents/notes.txt"), "v3 immediate")?
+        let imm_detect = imm_base + 2i64 * SEC
+        let _ = donor.daemon.tick(data, cfg, ident, mut imm_rt, imm_detect)
+        assert !imm_rt.status.sync_pending_fingerprint.is_empty()
+        let imm_sync = imm_base + 4i64 * SEC
+        let imm_ran = donor.daemon.tick(data, cfg, ident, mut imm_rt, imm_sync)
+        assert imm_ran
+        assert imm_rt.status.last_sync_attempt_at == imm_sync
+        assert imm_rt.status.last_sync_error.is_empty()
+    }
+}
+
+test "UI schedule handlers persist backup cadence and sync frequency" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-sched")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let cfg = donor.model.MachineConfig { machine_id: "m_ui", name: "ui", onboarded: true }
+        let app = donor.ui_app.App { data_dir: dir.clone(), cfg }
+        donor.ui_app.handle(mut app, .BackupSchedPick(4))
+        assert app.cfg.schedule.backup.mode == .Nightly
+        donor.ui_app.handle(mut app, .SchedIntervalInput("15"))
+        donor.ui_app.handle(mut app, .SchedIntervalApply)
+        assert app.cfg.schedule.backup.interval_minutes == 15
+        donor.ui_app.handle(mut app, .NightlyTimeInput("03:45"))
+        donor.ui_app.handle(mut app, .NightlyTimeApply)
+        assert app.cfg.schedule.backup.nightly_hour == 3 && app.cfg.schedule.backup.nightly_minute == 45
+        donor.ui_app.handle(mut app, .SyncFreqPick(2))
+        assert app.cfg.schedule.sync.frequency == .Delayed
+        donor.ui_app.handle(mut app, .SyncDelayInput("12"))
+        donor.ui_app.handle(mut app, .SyncPollInput("3"))
+        donor.ui_app.handle(mut app, .SyncReconcileInput("45"))
+        donor.ui_app.handle(mut app, .SyncTimingApply)
+        assert app.cfg.schedule.sync.delay_secs == 12 && app.cfg.schedule.sync.poll_secs == 3
+        assert app.cfg.schedule.sync.reconcile_secs == 45
+        // Persisted config matches the app state.
+        let loaded = donor.config.load(dir)?
+        assert loaded.schedule.backup.mode == .Nightly
+        assert loaded.schedule.backup.interval_minutes == 15
+        assert loaded.schedule.backup.nightly_hour == 3 && loaded.schedule.backup.nightly_minute == 45
+        assert loaded.schedule.sync.frequency == .Delayed
+        assert loaded.schedule.sync.delay_secs == 12 && loaded.schedule.sync.poll_secs == 3
+        assert loaded.schedule.sync.reconcile_secs == 45
+        // Invalid input leaves the setting unchanged and reports an error notice.
+        donor.ui_app.handle(mut app, .SchedIntervalInput("nope"))
+        donor.ui_app.handle(mut app, .SchedIntervalApply)
+        assert app.cfg.schedule.backup.interval_minutes == 15
+        assert app.notice_kind == 2
+    }
+}
+
+test "inotify watcher flags sync changes, ignores excluded/private paths, and rearms on new dirs" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-watcher")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        write(std.path.join(src, "Documents/keep.txt"), "one")?
+        write(std.path.join(src, "Documents/.cache/existing.bin"), "old")?
+        write(std.path.join(src, "private/secret.txt"), "private")?
+        let ident = donor.identity.create(data, "watch-machine")?
+        let cfg = base_cfg(ident, src, bucket)
+        cfg.sync.enabled = ["src/Documents"]
+        cfg.exclusions = [donor.exclude.Rule { kind: .Folder, pattern: ".cache", enabled: true }]
+        let w = donor.watcher.Watcher {}
+        donor.watcher.ensure(mut w, cfg, data)
+        assert w.active
+        assert w.watch_count >= 1
+        assert !donor.watcher.drain(mut w)
+        // Writing outside the sync policy or inside an excluded subtree produces no event.
+        write(std.path.join(src, "private/secret.txt"), "private changed")?
+        write(std.path.join(src, "Documents/.cache/existing.bin"), "changed")?
+        assert !donor.watcher.drain(mut w)
+        // A synced file change is reported.
+        write(std.path.join(src, "Documents/keep.txt"), "two")?
+        assert donor.watcher.drain(mut w)
+        assert !donor.watcher.drain(mut w)
+        // A new directory re-arms watches so files created inside it are noticed.
+        std.sys.Fs.make_dir_all(std.path.join(src, "Documents/NewDir"))?
+        assert donor.watcher.drain(mut w)
+        assert w.needs_rearm
+        donor.watcher.ensure(mut w, cfg, data)
+        assert w.active && !w.needs_rearm
+        assert !donor.watcher.drain(mut w)
+        write(std.path.join(src, "Documents/NewDir/fresh.txt"), "fresh")?
+        assert donor.watcher.drain(mut w)
+        donor.watcher.close(mut w)
+        assert !w.active && w.fd < 0
+    }
+}
+
+test "daemon tick uses inotify early and falls back to reconcile when an event is missed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-daemon-watch-tick")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        write(std.path.join(src, "Documents/notes.txt"), "v1")?
+        let ident = donor.identity.create(data, "watch-tick")?
+        let cfg = base_cfg(ident, src, bucket)
+        cfg.schedule.backup = donor.model.BackupSchedule { mode: .Manual }
+        cfg.sync.enabled = ["src/Documents"]
+        cfg.schedule.sync = donor.model.SyncSchedule {
+            frequency: .Immediate
+            poll_secs: 5
+            delay_secs: 60
+            reconcile_secs: 3600
+        }
+        let rt = donor.daemon.DaemonRuntime {}
+
+        let base = std.sys.Clock.wall().ns
+        let _ = donor.daemon.tick(data, cfg, ident, mut rt, base)
+        assert rt.watcher.active && rt.status.watcher_active
+        assert rt.status.last_sync_attempt_at == base
+        // Change a synced file; the watcher notices it long before the 1h reconcile timer.
+        write(std.path.join(src, "Documents/notes.txt"), "v2 event")?
+        let event_at = base + 250_000_000i64
+        let _ = donor.daemon.tick(data, cfg, ident, mut rt, event_at)
+        assert rt.status.sync_pending_since == event_at
+        let settle_at = event_at + 5i64 * SEC
+        let ran = donor.daemon.tick(data, cfg, ident, mut rt, settle_at)
+        assert ran
+        assert rt.status.last_sync_attempt_at == settle_at
+        assert rt.status.last_sync_pushed >= 1
+
+        // Simulate a missed event by draining the watcher before the next tick. Keep the remote
+        // pull cadence parked at the last sync so only the reconcile fallback can notice it.
+        write(std.path.join(src, "Documents/notes.txt"), "v3 missed event")?
+        let _ = donor.watcher.drain(mut rt.watcher)
+        let st_parked = donor.state.load(data, cfg.machine_id)
+        st_parked.last_sync_at = settle_at
+        let _ = donor.state.save(data, st_parked)
+        let quiet_at = settle_at + 1i64 * SEC
+        let ran_quiet = donor.daemon.tick(data, cfg, ident, mut rt, quiet_at)
+        assert !ran_quiet
+        assert rt.status.last_sync_attempt_at == settle_at
+        let reconcile_at = settle_at + 3601i64 * SEC
+        let _ = donor.daemon.tick(data, cfg, ident, mut rt, reconcile_at)
+        assert rt.status.sync_pending_since == reconcile_at
+        let _ = donor.daemon.tick(data, cfg, ident, mut rt, reconcile_at + 5i64 * SEC)
+        assert rt.status.last_sync_attempt_at == reconcile_at + 5i64 * SEC
+        assert rt.status.last_sync_pushed >= 1
+        donor.watcher.close(mut rt.watcher)
+    }
+}
+
+test "sync fingerprint tracks only sync-enabled paths and detects edits/deletions" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-daemon-fp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("src")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        write(std.path.join(src, "Documents/keep.txt"), "one")?
+        write(std.path.join(src, "private/secret.txt"), "secret")?
+        let ident = donor.identity.create(data, "fp-machine")?
+        let cfg = base_cfg(ident, src, bucket)
+        cfg.sync.enabled = ["src/Documents"]
+        let fp1 = donor.scan.sync_fingerprint(cfg, data)
+        // A change outside the sync-enabled folder does not change the fingerprint.
+        write(std.path.join(src, "private/secret.txt"), "different secret")?
+        let fp2 = donor.scan.sync_fingerprint(cfg, data)
+        assert fp1 == fp2
+        // A synced file edit does.
+        write(std.path.join(src, "Documents/keep.txt"), "two changed")?
+        let fp3 = donor.scan.sync_fingerprint(cfg, data)
+        assert fp3 != fp1
+        // Excluded files inside a synced folder are ignored too.
+        cfg.exclusions = [donor.exclude.Rule { kind: .Extension, pattern: ".tmp", enabled: true }]
+        write(std.path.join(src, "Documents/scratch.tmp"), "noise")?
+        let fp4 = donor.scan.sync_fingerprint(cfg, data)
+        assert fp4 == fp3
+        // Deletion changes it back to the empty set (distinct from the edited state).
+        std.sys.Fs.remove(std.path.join(src, "Documents/keep.txt"))?
+        let fp5 = donor.scan.sync_fingerprint(cfg, data)
+        assert fp5 != fp3
+    }
+}

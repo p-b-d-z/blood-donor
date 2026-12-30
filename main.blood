@@ -1,0 +1,37 @@
+/// Blood Donor desktop app entry point. The window loop lives in `main` so the inline `on`
+/// closure can call host services (provided here) through `donor.ui_app.handle`.
+namespace donor
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live, HostIcons } {
+        let app = donor.ui_app.init_app()
+        let sh = ui.Window.open(1200.0, 820.0, "Blood Donor", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() {
+            return 2u8
+        }
+        defer sh.close()
+        let _ = HostIcons.init(ui.Window.host_handle(sh))
+        defer HostIcons.shutdown()
+        // Blood Mono for every face slot, when the font file is available.
+        let font = donor.ui_app.ensure_font(app.data_dir)
+        if !font.is_empty() {
+            // Linux registers app fonts in slots FACE_USER and above; every text style uses FACE_USER.
+            let ok = sh.font(ui.FACE_USER, font, 0)
+            if ok {
+                let _ = sh.font(ui.FACE_USER + 1u8, font, 2)
+                app.font_ok = true
+            }
+        }
+        app.icons = donor.ui_app.upload_icons(mut sh)
+        if app.cfg.onboarded {
+            donor.ui_app.first_refresh(mut app)
+        }
+        let scene = ui.Scene.new<donor.ui_app.Msg>(1200.0, 820.0)
+        sh.run_with(mut scene, mut app, 16u64, donor.ui_draw.draw_app, |mut s: donor.ui_app.App, move msg: donor.ui_app.Msg, move cmds: ui.Cmds<donor.ui_app.Msg>| -> ui.Cmds<donor.ui_app.Msg> {
+            donor.ui_app.handle(mut s, msg)
+            donor.ui_app.arm_notice_timer(mut s, mut cmds)
+            move cmds
+        })
+        0u8
+    }
+}

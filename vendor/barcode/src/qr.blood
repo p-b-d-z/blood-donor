@@ -1,0 +1,610 @@
+namespace barcode
+
+/// Error-correction bytes per block and block counts, by level (L, M, Q, H) and version.
+const QR_ECC: [[u8; 40]; 4] = [
+    [7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+    [10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28],
+    [13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+    [17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+]
+const QR_BLOCKS: [[u8; 40]; 4] = [
+    [1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25],
+    [1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49],
+    [1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68],
+    [1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81],
+]
+const ALNUM: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+const MAX_FINDERS: u64 = 24
+const MAX_ATTEMPTS: u64 = 60
+
+@derive(Copy)
+priv struct Finder { at: Point, module: f64, hits: f64 }
+
+@derive(Copy)
+priv struct Triple { a: u64, b: u64, c: u64, score: f64 }
+
+pub fn find_qr(b: Bitmap, mut out: Vec<Found>) {
+    let finders = find_finders(b)
+    let n = finders.len()
+    if n < 3 { return }
+    let triples: Vec<Triple> = []
+    for i in 0..n {
+        for j in i + 1..n {
+            for k in j + 1..n {
+                if rank_triple(finders, i, j, k) is .Some(t) { triples.push(t) }
+            }
+        }
+    }
+    let field = Field.new(0x11D)
+    let used = Vec.filled<bool>(n, false)
+    let attempts: u64 = 0
+    let order = ranked([t.score for t in triples])
+    for k in order {
+        let t = triples[k]
+        if used[t.a] || used[t.b] || used[t.c] { continue }
+        if attempts == MAX_ATTEMPTS { break }
+        attempts += 1
+        if read_qr(b, finders[t.a], finders[t.b], finders[t.c], field) is .Some(f) {
+            out.push(f)
+            used[t.a] = true
+            used[t.b] = true
+            used[t.c] = true
+        }
+    }
+}
+
+/// Widths in ratio 1:1:3:1:1, half a module of slack each.
+priv fn is_finder(w: [i64], i: u64) -> bool {
+    let total = w[i] + w[i + 1] + w[i + 2] + w[i + 3] + w[i + 4]
+    if total < 7 { return false }
+    for k in 0..5u64 {
+        let want: i64 = if k == 2 { 3 } else { 1 }
+        if (w[i + k] * 7 - want * total).abs() * 2 > want * total { return false }
+    }
+    true
+}
+
+/// Measures the finder pattern through (x, y) along one axis: its centre on that axis and its size.
+priv fn cross_section(b: Bitmap, x: i64, y: i64, dx: i64, dy: i64, limit: i64) -> Option<Point> {
+    if !b.dark(x, y) { return .None }
+    let w: [i64; 5] = [0; 5]
+    let reach: [i64; 2] = [0; 2]
+    for side in 0..2u64 {
+        let sign: i64 = if side == 0 { -1 } else { 1 }
+        let k: u64 = 2
+        let d: i64 = if side == 0 { 0 } else { 1 }
+        while d <= limit {
+            let dark = b.dark(x + dx * d * sign, y + dy * d * sign)
+            if dark != (k % 2 == 0) {
+                if k == 0 || k == 4 { break }
+                k = if side == 0 { k - 1 } else { k + 1 }
+            }
+            w[k] += 1
+            d += 1
+        }
+        if k != 0 && k != 4 { return .None }
+        reach[side] = d
+    }
+    if !is_finder(w, 0) { return .None }
+    // The middle of the inner square is steadier than that of the whole pattern.
+    let from = reach[0] - w[0] - w[1]
+    let to = reach[1] - w[4] - w[3]
+    let start = if dx == 1 { x } else { y }
+    let total = w[0] + w[1] + w[2] + w[3] + w[4]
+    .Some(Point { x: start.to_f64() + (to - from + 1).to_f64() / 2.0, y: total.to_f64() })
+}
+
+priv fn find_finders(b: Bitmap) -> Vec<Finder> {
+    let out: Vec<Finder> = []
+    let runs = Runs { width: [], at: [] }
+    let step = std.num.clamp(b.h / 200, 1, 3)
+    let y = step / 2
+    while y < b.h {
+        Runs.fill(mut runs, b, y, false)
+        let i: u64 = 1
+        while i + 5 < runs.width.len() {
+            if is_finder(runs.width, i) {
+                let x = runs.at[i + 2] + runs.width[i + 2] / 2
+                let size = runs.at[i + 5] - runs.at[i]
+                add_finder(mut out, b, x, y, size)
+            }
+            i += 2
+        }
+        y += step
+    }
+    let best = ranked([-f.hits for f in out])
+    best.truncate(std.num.min(best.len(), MAX_FINDERS))
+    [out[i] for i in best]
+}
+
+priv fn add_finder(mut out: Vec<Finder>, b: Bitmap, x: i64, y: i64, size: i64) {
+    let .Some(v) = cross_section(b, x, y, 0, 1, size * 2) else { return }
+    let .Some(h) = cross_section(b, x, v.x.floor().to_i64(), 1, 0, size * 2) else { return }
+    let at = Point { x: h.x, y: v.x }
+    let module = (h.y + v.y) / 14.0
+    if h.y > v.y * 2.0 || v.y > h.y * 2.0 { return }
+    // Nested squares keep their ratio in every direction; chance patterns rarely do.
+    let cx = h.x.floor().to_i64()
+    let cy = v.x.floor().to_i64()
+    if cross_section(b, cx, cy, 1, 1, size * 2) is .None && cross_section(b, cx, cy, 1, -1, size * 2) is .None { return }
+    for i in 0..out.len() {
+        let f = out[i]
+        if f.at.dist(at) < f.module * 3.0 {
+            let n = f.hits + 1.0
+            out[i] = Finder {
+                at: Point { x: (f.at.x * f.hits + at.x) / n, y: (f.at.y * f.hits + at.y) / n }
+                module: (f.module * f.hits + module) / n
+                hits: n
+            }
+            return
+        }
+    }
+    out.push(Finder { at, module, hits: 1.0 })
+}
+
+/// Orders three finders as top left, top right, bottom left if they can form a symbol.
+priv fn rank_triple(f: [Finder], i: u64, j: u64, k: u64) -> Option<Triple> {
+    let small = std.f64.min(f[i].module, std.f64.min(f[j].module, f[k].module))
+    let large = std.f64.max(f[i].module, std.f64.max(f[j].module, f[k].module))
+    if large > small * 1.8 { return .None }
+    let ij = f[i].at.dist(f[j].at)
+    let ik = f[i].at.dist(f[k].at)
+    let jk = f[j].at.dist(f[k].at)
+    let (a, p, q) = if jk >= ij && jk >= ik { (i, j, k) } else if ik >= ij { (j, i, k) } else { (k, i, j) }
+    let u = step_from(f[a].at, f[p].at, 1.0)
+    let v = step_from(f[a].at, f[q].at, 1.0)
+    let lu = f[a].at.dist(f[p].at)
+    let lv = f[a].at.dist(f[q].at)
+    let long = std.f64.max(lu, lv)
+    let short = std.f64.min(lu, lv)
+    let lean = ((u.x * v.x + u.y * v.y) / (lu * lv)).abs()
+    // Version 1 has its finders 14 modules apart; diagonal cross-sections overstate a module by 1.41.
+    if short < small * 9.0 || short < long * 0.6 || lean > 0.45 { return .None }
+    let score = lean + (long - short) / long + (large - small) / large
+    if cross(u, v) > 0.0 { .Some(Triple { a, b: p, c: q, score }) } else { .Some(Triple { a, b: q, c: p, score }) }
+}
+
+/// Distance from a finder's centre to its outer edge in direction `dir` (a unit vector).
+priv fn finder_reach(b: Bitmap, from: Point, dir: Point, module: f64) -> Option<f64> {
+    let d: f64 = 0.0
+    let changes: u64 = 0
+    while d < module * 8.0 {
+        let dark = b.dark_at(from.along(dir, d, dir, 0.0))
+        if dark == (changes % 2 == 1) {
+            changes += 1
+            if changes == 3 { return .Some(d) }
+        }
+        d += 0.25
+    }
+    .None
+}
+
+/// Module size at finder `f` along the line to `to`.
+priv fn module_towards(b: Bitmap, f: Finder, to: Point) -> f64 {
+    let dir = step_from(f.at, to, f.at.dist(to))
+    let back = Point { x: -dir.x, y: -dir.y }
+    let ahead = finder_reach(b, f.at, dir, f.module)
+    let behind = finder_reach(b, f.at, back, f.module)
+    match (ahead, behind) {
+        (.Some(p), .Some(q)) => (p + q) / 7.0
+        (.Some(p), .None) => p / 3.5
+        (.None, .Some(q)) => q / 3.5
+        (.None, .None) => f.module
+    }
+}
+
+/// Colour changes on a straight line, for counting the modules of a timing pattern.
+priv fn count_changes(b: Bitmap, from: Point, to: Point) -> i64 {
+    let n = (from.dist(to) * 2.0).to_i64() + 1
+    let step = step_from(from, to, n.to_f64())
+    let last = b.dark_at(from)
+    let changes: i64 = 0
+    for i in 0..n {
+        let dark = b.dark_at(from.along(step, i.to_f64(), step, 0.0))
+        if dark != last { changes += 1 }
+        last = dark
+    }
+    changes
+}
+
+priv fn read_qr(b: Bitmap, a: Finder, r: Finder, d: Finder, field: Field) -> Option<Found> {
+    let across = a.at.dist(r.at)
+    let down = a.at.dist(d.at)
+    let ma = module_towards(b, a, r.at)
+    let mr = module_towards(b, r, a.at)
+    let na = module_towards(b, a, d.at)
+    let nd = module_towards(b, d, a.at)
+    let guess = (across / (ma + mr) + down / (na + nd)) + 7.0
+    // Row 6 and column 6 alternate between the finders, so they count the modules exactly.
+    let u = step_from(a.at, r.at, across)
+    let v = step_from(a.at, d.at, down)
+    let row = count_changes(b, a.at.along(u, 3.0 * ma, v, 3.0 * na), r.at.along(u, -3.0 * mr, v, 3.0 * na)) + 13
+    let col = count_changes(b, a.at.along(u, 3.0 * ma, v, 3.0 * na), d.at.along(u, 3.0 * ma, v, -3.0 * nd)) + 13
+    let estimate = ((guess - 17.0) / 4.0).round().to_i64()
+    let tried: Vec<i64> = []
+    for version in [(row - 15) / 4, (col - 15) / 4, estimate, estimate + 1, estimate - 1] {
+        if version < 1 || version > 40 || tried.contains(version) { continue }
+        tried.push(version)
+        let size = (17 + 4 * version).to_u64()
+        let s = size.to_f64()
+        let ux = step_from(a.at, r.at, s - 7.0)
+        let vx = step_from(a.at, d.at, s - 7.0)
+        // Modules shrink with the square of the distance, so their sizes give the perspective.
+        let wr = (ma / mr).sqrt()
+        let wd = (na / nd).sqrt()
+        let w = wr + wd - 1.0
+        let flat = a.at.along(ux, s - 7.0, vx, s - 7.0)
+        let corner = if w < 0.3 { flat } else {
+            Point { x: (r.at.x * wr + d.at.x * wd - a.at.x) / w, y: (r.at.y * wr + d.at.y * wd - a.at.y) / w }
+        }
+        let bent = quad_to_quad(finder_quad(s, s - 3.5), [a.at, r.at, corner, d.at])
+        if version > 1 {
+            for p in find_alignment(b, bent.at(s - 6.5, s - 6.5), ux, vx, 4.0 + s / 10.0) {
+                let exact = quad_to_quad(finder_quad(s, s - 6.5), [a.at, r.at, p, d.at])
+                if read_qr_grid(b, exact, size, field) is .Some(f) { return .Some(f) }
+            }
+        }
+        if read_qr_grid(b, bent, size, field) is .Some(f) { return .Some(f) }
+        let square = quad_to_quad(finder_quad(s, s - 3.5), [a.at, r.at, flat, d.at])
+        if read_qr_grid(b, square, size, field) is .Some(f) { return .Some(f) }
+    }
+    .None
+}
+
+/// Module coordinates of the three finder centres, with `far` for the fourth reference point.
+priv fn finder_quad(size: f64, far: f64) -> [Point; 4] {
+    [
+        Point { x: 3.5, y: 3.5 }, Point { x: size - 3.5, y: 3.5 },
+        Point { x: far, y: far }, Point { x: 3.5, y: size - 3.5 },
+    ]
+}
+
+/// Up to four 5x5 alignment patterns within `radius` modules of `near`, best and nearest first.
+priv fn find_alignment(b: Bitmap, near: Point, u: Point, v: Point, radius: f64) -> Vec<Point> {
+    let origin = Point { x: 0.0, y: 0.0 }
+    let module = std.f64.max(u.dist(origin), v.dist(origin))
+    let step = std.f64.max(module / 3.0, 1.0) / module
+    let n = (radius / step).to_i64()
+    let hits: Vec<Finder> = []
+    for j in -n..n + 1 {
+        for i in -n..n + 1 {
+            let p = near.along(u, i.to_f64() * step, v, j.to_f64() * step)
+            if !b.dark_at(p) { continue }
+            let score: i64 = 0
+            for y in -2i64..3 {
+                for x in -2i64..3 {
+                    let ring = std.num.max(x.abs(), y.abs())
+                    if b.dark_at(p.along(u, x.to_f64(), v, y.to_f64())) == (ring != 1) { score += 1 }
+                }
+                // Five misses are too many already.
+                if score + 4 < (y + 3) * 5 { break }
+            }
+            if score > 20 { hits.push(Finder { at: p, module: p.dist(near) / module, hits: score.to_f64() }) }
+        }
+    }
+    let out: Vec<Point> = []
+    while hits.len() > 0 && out.len() < 4 {
+        let top = hits[0]
+        for h in hits {
+            if h.hits > top.hits || (h.hits == top.hits && h.module < top.module) { top = h }
+        }
+        let sum = origin
+        let count: f64 = 0.0
+        let rest: Vec<Finder> = []
+        for h in hits {
+            if h.at.dist(top.at) > module * 1.5 {
+                rest.push(h)
+            } else if h.hits == top.hits {
+                sum = Point { x: sum.x + h.at.x, y: sum.y + h.at.y }
+                count += 1.0
+            }
+        }
+        out.push(Point { x: sum.x / count, y: sum.y / count })
+        hits = rest
+    }
+    out
+}
+
+priv fn read_qr_grid(b: Bitmap, h: Homography, size: u64, field: Field) -> Option<Found> {
+    let g = sample(b, h, size, size)
+    let timing: u64 = 0
+    for i in 8..size - 8 {
+        if g.cells[6 * size + i].to_u64() != i % 2 { timing += 1 }
+        if g.cells[i * size + 6].to_u64() != i % 2 { timing += 1 }
+    }
+    if timing * 4 < (size - 16) * 2 * 3 { return .None }
+    let s = size.to_f64()
+    for mirrored in 0..2u64 {
+        if mirrored == 1 {
+            for r in 0..size {
+                for c in r + 1..size {
+                    let t = g.cells[r * size + c]
+                    g.cells[r * size + c] = g.cells[c * size + r]
+                    g.cells[c * size + r] = t
+                }
+            }
+        }
+        if decode_qr(g, field) is .Some(f) {
+            f.corners = [h.at(0.0, 0.0), h.at(s, 0.0), h.at(s, s), h.at(0.0, s)]
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+/// Level (as an index into the tables) and mask from whichever format copy is closest to valid.
+priv fn read_format(g: Grid) -> Option<(u64, u64)> {
+    let n = g.cols
+    let first: u32 = 0
+    let second: u32 = 0
+    for i in 0..15u64 {
+        let at = if i < 6 { i * n + 8 } else if i < 8 { (i + 1) * n + 8 } else if i == 8 { 8 * n + 7 } else { 8 * n + 14 - i }
+        let other = if i < 8 { 8 * n + n - 1 - i } else { (n - 15 + i) * n + 8 }
+        first |= g.cells[at].to_u32() << i.to_u32()
+        second |= g.cells[other].to_u32() << i.to_u32()
+    }
+    let best: u32 = 0
+    let least: u32 = 4
+    for data in 0..32u32 {
+        let rem = data
+        for _ in 0..10u64 { rem = (rem << 1) ^ ((rem >> 9) * 0x537) }
+        let code = ((data << 10) | rem) ^ 0x5412
+        let miss = std.num.min(bits_set(code ^ first), bits_set(code ^ second))
+        if miss < least {
+            least = miss
+            best = data
+        }
+    }
+    if least > 3 { return .None }
+    let level: u64 = match best >> 3 { 0 => 1, 1 => 0, 2 => 3, _ => 2 }
+    .Some((level, (best & 7).to_u64()))
+}
+
+priv fn bits_set(x: u32) -> u32 {
+    let n: u32 = 0
+    let rest = x
+    while rest != 0 {
+        rest &= rest - 1
+        n += 1
+    }
+    n
+}
+
+/// Marks everything that is not data: finders, timing, alignment, format and version areas.
+priv fn function_modules(version: u64) -> Vec<u8> {
+    let n = 17 + 4 * version
+    let used = Vec.zeroed_u8(n * n)
+    fill_box(mut used, n, 0, 0, 9, 9)
+    fill_box(mut used, n, 0, n - 8, 9, 8)
+    fill_box(mut used, n, n - 8, 0, 8, 9)
+    fill_box(mut used, n, 6, 0, 1, n)
+    fill_box(mut used, n, 0, 6, n, 1)
+    if version >= 7 {
+        fill_box(mut used, n, 0, n - 11, 6, 3)
+        fill_box(mut used, n, n - 11, 0, 3, 6)
+    }
+    if version >= 2 {
+        let count = version / 7 + 2
+        let step = (version * 8 + count * 3 + 5) / (count * 4 - 4) * 2
+        for i in 0..count {
+            for j in 0..count {
+                if (i == 0 && j == 0) || (i == 0 && j == count - 1) || (i == count - 1 && j == 0) { continue }
+                let r = if i == 0 { 6 } else { n - 7 - (count - 1 - i) * step }
+                let c = if j == 0 { 6 } else { n - 7 - (count - 1 - j) * step }
+                fill_box(mut used, n, r - 2, c - 2, 5, 5)
+            }
+        }
+    }
+    used
+}
+
+priv fn fill_box(mut cells: Vec<u8>, n: u64, row: u64, col: u64, rows: u64, cols: u64) {
+    for r in row..row + rows {
+        for c in col..col + cols { cells[r * n + c] = 1 }
+    }
+}
+
+priv fn masked(mask: u64, r: u64, c: u64) -> bool {
+    match mask {
+        0 => (r + c) % 2 == 0
+        1 => r % 2 == 0
+        2 => c % 3 == 0
+        3 => (r + c) % 3 == 0
+        4 => (r / 2 + c / 3) % 2 == 0
+        5 => r * c % 2 + r * c % 3 == 0
+        6 => (r * c % 2 + r * c % 3) % 2 == 0
+        _ => ((r + c) % 2 + r * c % 3) % 2 == 0
+    }
+}
+
+priv fn decode_qr(g: Grid, field: Field) -> Option<Found> {
+    let .Some((level, mask)) = read_format(g) else { return .None }
+    let n = g.cols
+    let version = (n - 17) / 4
+    let used = function_modules(version)
+    // Two-column strips from the right, alternately up and down, skipping the timing column.
+    let raw: Vec<u8> = []
+    let byte: u32 = 1
+    let right = n - 1
+    let upward = true
+    loop {
+        for i in 0..n {
+            let r = if upward { n - 1 - i } else { i }
+            for c in [right, right - 1] {
+                if used[r * n + c] == 1 { continue }
+                let bit = (g.cells[r * n + c] == 1) != masked(mask, r, c)
+                byte = (byte << 1) | if bit { 1 } else { 0 }
+                if byte > 255 {
+                    raw.push(byte.to_u8())
+                    byte = 1
+                }
+            }
+        }
+        upward = !upward
+        if right == 1 { break }
+        right -= if right == 8 { 3 } else { 2 }
+    }
+    let blocks = QR_BLOCKS[level][version - 1].to_u64()
+    let ecc = QR_ECC[level][version - 1].to_u64()
+    let short = raw.len() / blocks
+    let short_blocks = blocks - raw.len() % blocks
+    let data: Vec<u8> = []
+    for k in 0..blocks {
+        let extra: u64 = if k >= short_blocks { 1 } else { 0 }
+        let len = short - ecc + extra
+        let block: Vec<u8> = []
+        for i in 0..short - ecc { block.push(raw[i * blocks + k]) }
+        if extra == 1 { block.push(raw[(short - ecc) * blocks + k - short_blocks]) }
+        let tail = (short - ecc) * blocks + (blocks - short_blocks)
+        for i in 0..ecc { block.push(raw[tail + i * blocks + k]) }
+        if !field.repair(mut block, ecc, 0) { return .None }
+        data.push_bytes(block.view_of()[0..len])
+    }
+    qr_segments(data, version)
+}
+
+priv struct BitReader { data: Vec<u8>, at: u64 }
+
+priv fn BitReader.left(r: BitReader) -> u64 { r.data.len() * 8 - r.at }
+
+/// The next `n` bits; the caller checks `left` first.
+priv fn BitReader.take(mut r: BitReader, n: u64) -> u32 {
+    let v: u32 = 0
+    for _ in 0..n {
+        v = (v << 1) | ((r.data[r.at / 8] >> (7 - r.at % 8).to_u8()) & 1).to_u32()
+        r.at += 1
+    }
+    v
+}
+
+/// Reads the segments of a repaired data stream. Fails on an unknown mode or a cut-off segment.
+pub fn qr_segments(data: Vec<u8>, version: u64) -> Option<Found> {
+    let r = BitReader { data: data.clone(), at: 0 }
+    let out: Vec<u8> = []
+    let flags: u8 = 0
+    let eci: u32 = NO_ECI
+    while r.left() >= 4 {
+        let mode = r.take(4)
+        if mode == 0 { break }
+        if mode == 5 {
+            flags |= FLAG_GS1
+            continue
+        }
+        if mode == 9 || mode == 3 {
+            // FNC1 in second position has an application byte, structured append 16 bits.
+            let skip: u64 = if mode == 9 { 8 } else { 16 }
+            if r.left() < skip { return .None }
+            let _ = r.take(skip)
+            continue
+        }
+        if mode == 7 {
+            if r.left() < 24 { return .None }
+            eci = read_eci(mut r)
+            continue
+        }
+        let .Some(width) = count_width(mode, version) else { return .None }
+        if r.left() < width { return .None }
+        let count = r.take(width).to_u64()
+        if r.left() < payload_width(mode, count) { return .None }
+        if mode == 8 { flags |= FLAG_KANJI }
+        if !read_payload(mut r, mode, count, flags & FLAG_GS1 != 0, mut out) { return .None }
+    }
+    let zero = Point { x: 0.0, y: 0.0 }
+    .Some(Found { format: ID_QR, flags, eci, data: out, corners: [zero, zero, zero, zero] })
+}
+
+/// Bits in the character count of a segment, or `.None` for an unknown mode.
+priv fn count_width(mode: u32, version: u64) -> Option<u64> {
+    let band: u64 = if version < 10 { 0 } else if version < 27 { 1 } else { 2 }
+    match mode {
+        1 => .Some(10 + band * 2)
+        2 => .Some(9 + band * 2)
+        4 => .Some(if band == 0 { 8 } else { 16 })
+        8 => .Some(8 + band * 2)
+        _ => .None
+    }
+}
+
+/// Bits that `count` characters take up in a mode that `count_width` accepts.
+priv fn payload_width(mode: u32, count: u64) -> u64 {
+    match mode {
+        1 => count / 3 * 10 + match count % 3 { 0 => 0, 1 => 4, _ => 7 }
+        2 => count / 2 * 11 + count % 2 * 6
+        4 => count * 8
+        _ => count * 13
+    }
+}
+
+// The caller of each `read_` function below checks first that the bits are there.
+
+/// An ECI number of one to three bytes; the first bits give the length.
+priv fn read_eci(mut r: BitReader) -> u32 {
+    let lead = r.take(8)
+    if lead < 128 { lead } else if lead < 192 { ((lead & 63) << 8) | r.take(8) } else { ((lead & 31) << 16) | r.take(16) }
+}
+
+/// Fails only on a bad alphanumeric value.
+priv fn read_payload(mut r: BitReader, mode: u32, count: u64, gs1: bool, mut out: Vec<u8>) -> bool {
+    match mode {
+        1 => read_numeric(mut r, count, mut out)
+        2 => return read_alnum(mut r, count, gs1, mut out)
+        4 => for _ in 0..count { out.push(r.take(8).to_u8()) }
+        _ => read_kanji(mut r, count, mut out)
+    }
+    true
+}
+
+priv fn read_numeric(mut r: BitReader, count: u64, mut out: Vec<u8>) {
+    let left = count
+    while left > 0 {
+        let digits = std.num.min(left, 3)
+        let v = r.take(digits * 3 + 1)
+        if digits == 3 { out.push((v / 100 % 10).to_u8() + '0') }
+        if digits >= 2 { out.push((v / 10 % 10).to_u8() + '0') }
+        out.push((v % 10).to_u8() + '0')
+        left -= digits
+    }
+}
+
+/// Fails on a value outside the 45 characters.
+priv fn read_alnum(mut r: BitReader, count: u64, gs1: bool, mut out: Vec<u8>) -> bool {
+    let start = out.len()
+    let left = count
+    while left > 0 {
+        let pair = left >= 2
+        let v = r.take(if pair { 11 } else { 6 }).to_u64()
+        if v >= if pair { 45 * 45 } else { 45 } { return false }
+        if pair { out.push(ALNUM.byte(v / 45)) }
+        out.push(ALNUM.byte(v % 45))
+        left -= if pair { 2 } else { 1 }
+    }
+    if gs1 { unescape_fnc1(mut out, start) }
+    true
+}
+
+/// Writes Shift JIS, two bytes per character.
+priv fn read_kanji(mut r: BitReader, count: u64, mut out: Vec<u8>) {
+    for _ in 0..count {
+        let v = r.take(13)
+        let code = (v / 0xC0 << 8) | v % 0xC0
+        code += if code < 0x1F00 { 0x8140 } else { 0xC140 }
+        out.push((code >> 8).to_u8())
+        out.push((code & 255).to_u8())
+    }
+}
+
+/// In GS1 alphanumeric segments `%` stands for the separator and `%%` for a percent sign.
+priv fn unescape_fnc1(mut out: Vec<u8>, start: u64) {
+    let to = start
+    let i = start
+    while i < out.len() {
+        let c = out[i]
+        if c == '%' {
+            if i + 1 < out.len() && out[i + 1] == '%' { i += 1 } else { c = 29 }
+        }
+        out[to] = c
+        to += 1
+        i += 1
+    }
+    out.truncate(to)
+}

@@ -1,0 +1,236 @@
+/// Pure schedule planning for the daemon: backup cadence, nightly wall-clock due times, sync
+/// settle/pull windows and retry backoff. No filesystem or clock access, so it is easy to test.
+namespace donor.schedule
+
+pub const NS_PER_SEC: i64 = 1_000_000_000
+pub const SECS_PER_DAY: i64 = 86_400
+
+/// Effective interval in seconds for interval-based backup schedules. `Manual` and `Nightly`
+/// return 0; `Hourly` is exactly 60 minutes; `Continuous` and `Every` use at least one minute.
+pub fn backup_interval_secs(s: donor.model.BackupSchedule) -> u64 {
+    match s.mode {
+        .Manual => 0,
+        .Hourly => 3600,
+        .Nightly => 0,
+        .Continuous => (if s.interval_minutes < 1 { 1 } else { s.interval_minutes }) * 60,
+        .Every => (if s.interval_minutes < 1 { 1 } else { s.interval_minutes }) * 60,
+    }
+}
+
+/// Local calendar day number (days since 1970-01-01 local) and second-of-day for a wall clock
+/// timestamp and a fixed UTC offset in seconds.
+pub fn local_day_and_sec(wall_ns: i64, tz_offset_secs: i64) -> (i64, i64) {
+    let secs = std.i64.div_floor(wall_ns, NS_PER_SEC) + tz_offset_secs
+    let day = std.i64.div_floor(secs, SECS_PER_DAY)
+    let sod = secs - day * SECS_PER_DAY
+    (day, sod)
+}
+
+fn night_target_secs(hour: u8, minute: u8) -> i64 {
+    let h: i64 = (hour % 24u8).to_i64()
+    let m: i64 = (minute % 60u8).to_i64()
+    h * 3600i64 + m * 60i64
+}
+
+/// The most recent nightly occurrence at or before `now_ns`.
+pub fn nightly_latest_due(now_ns: i64, hour: u8, minute: u8, tz_offset_secs: i64) -> i64 {
+    let target = night_target_secs(hour, minute)
+    let (day, sod) = local_day_and_sec(now_ns, tz_offset_secs)
+    let due_day = if sod >= target { day } else { day - 1i64 }
+    (due_day * SECS_PER_DAY + target - tz_offset_secs) * NS_PER_SEC
+}
+
+/// The next nightly occurrence strictly after `now_ns`.
+pub fn nightly_next_after(now_ns: i64, hour: u8, minute: u8, tz_offset_secs: i64) -> i64 {
+    let target = night_target_secs(hour, minute)
+    let (day, sod) = local_day_and_sec(now_ns, tz_offset_secs)
+    let next_day = if sod < target { day } else { day + 1i64 }
+    (next_day * SECS_PER_DAY + target - tz_offset_secs) * NS_PER_SEC
+}
+
+/// Whether a backup is due at `now_ns`. A machine that has never backed up (`last_backup_at ==
+/// 0`) is due immediately; otherwise missed intervals/nightly slots are caught up with one run.
+pub fn backup_due(s: donor.model.BackupSchedule, last_backup_at: i64, now_ns: i64, tz_offset_secs: i64) -> bool {
+    match s.mode {
+        .Manual => false,
+        .Nightly => {
+            if last_backup_at <= 0 {
+                return true
+            }
+            last_backup_at < nightly_latest_due(now_ns, s.nightly_hour, s.nightly_minute, tz_offset_secs)
+        },
+        _ => {
+            if last_backup_at <= 0 {
+                return true
+            }
+            let iv: i64 = (backup_interval_secs(s) * 1000u64).to_i64() * 1_000_000i64
+            if now_ns <= last_backup_at {
+                return false
+            }
+            now_ns - last_backup_at >= iv
+        },
+    }
+}
+
+/// Timestamp of the next automated backup, or 0 when automatic backups are off. When a backup is
+/// already due this returns `now_ns` (the catch-up run).
+pub fn next_backup_at(s: donor.model.BackupSchedule, last_backup_at: i64, now_ns: i64, tz_offset_secs: i64) -> i64 {
+    match s.mode {
+        .Manual => 0,
+        .Nightly => {
+            if last_backup_at <= 0 {
+                return now_ns
+            }
+            let due = nightly_latest_due(now_ns, s.nightly_hour, s.nightly_minute, tz_offset_secs)
+            if last_backup_at < due {
+                now_ns
+            } else {
+                nightly_next_after(now_ns, s.nightly_hour, s.nightly_minute, tz_offset_secs)
+            }
+        },
+        _ => {
+            if last_backup_at <= 0 {
+                return now_ns
+            }
+            let iv: i64 = (backup_interval_secs(s) * 1000u64).to_i64() * 1_000_000i64
+            let due = last_backup_at + iv
+            if due <= now_ns { now_ns } else { due }
+        },
+    }
+}
+
+/// How often the daemon checks for local sync changes and remote updates.
+pub fn sync_poll_secs(s: donor.model.SyncSchedule) -> u64 {
+    if s.poll_secs < 1 { 1 } else { s.poll_secs }
+}
+
+/// How long a local sync fingerprint must stay unchanged before a sync runs. Immediate still
+/// waits one poll interval so a half-written file can settle; Delayed uses `delay_secs`.
+pub fn sync_settle_secs(s: donor.model.SyncSchedule) -> u64 {
+    match s.frequency {
+        .Manual => 0,
+        .Immediate => sync_poll_secs(s),
+        .Delayed => {
+            let d = if s.delay_secs < 1 { 1 } else { s.delay_secs }
+            let p = sync_poll_secs(s)
+            if d > p { d } else { p }
+        },
+    }
+}
+
+/// Safety-net metadata rescan interval used when the inotify watcher is active. Never shorter
+/// than one poll interval; at least 1 second.
+pub fn sync_reconcile_secs(s: donor.model.SyncSchedule) -> u64 {
+    let r = if s.reconcile_secs < 1 { 1 } else { s.reconcile_secs }
+    let p = sync_poll_secs(s)
+    if r > p { r } else { p }
+}
+
+/// Maximum time between automatic sync runs even when no local fingerprint changed, so remote
+/// machine changes are pulled promptly.
+pub fn sync_pull_interval_secs(s: donor.model.SyncSchedule) -> u64 {
+    match s.frequency {
+        .Manual => 0,
+        .Immediate => sync_poll_secs(s),
+        .Delayed => {
+            let d = if s.delay_secs < 1 { 1 } else { s.delay_secs }
+            let p = sync_poll_secs(s)
+            if d > p { d } else { p }
+        },
+    }
+}
+
+/// Whether a periodic remote pull (or first sync) is due.
+pub fn sync_pull_due(s: donor.model.SyncSchedule, last_sync_at: i64, now_ns: i64) -> bool {
+    if s.frequency == .Manual {
+        return false
+    }
+    if last_sync_at <= 0 {
+        return true
+    }
+    let iv: i64 = (sync_pull_interval_secs(s) * 1000u64).to_i64() * 1_000_000i64
+    if now_ns <= last_sync_at {
+        return false
+    }
+    now_ns - last_sync_at >= iv
+}
+
+/// Exponential retry backoff for failed daemon operations: 30s, 60s, 120s, ... capped at 1h.
+pub fn backoff_secs(failures: u64) -> u64 {
+    if failures == 0 {
+        return 0
+    }
+    let shift = std.num.min(failures - 1, 7)
+    let secs = 30u64 << shift
+    if secs > 3600 { 3600 } else { secs }
+}
+
+/// Human-readable backup cadence for status, UI and CLI output.
+pub fn backup_summary(s: donor.model.BackupSchedule) -> str {
+    match s.mode {
+        .Manual => "manual only".clone(),
+        .Continuous => "continuous (every ${backup_interval_secs(s) / 60} min)".clone(),
+        .Every => "every ${backup_interval_secs(s) / 60} min".clone(),
+        .Hourly => "hourly".clone(),
+        .Nightly => "nightly at ${format_hhmm(s.nightly_hour, s.nightly_minute)}".clone(),
+    }
+}
+
+/// Human-readable sync cadence.
+pub fn sync_summary(s: donor.model.SyncSchedule) -> str {
+    match s.frequency {
+        .Manual => "manual only".clone(),
+        .Immediate => "immediate (check every ${sync_poll_secs(s)}s, rescan every ${sync_reconcile_secs(s)}s)".clone(),
+        .Delayed => "delayed (${if s.delay_secs < 1 { 1 } else { s.delay_secs }}s settle, check every ${sync_poll_secs(s)}s, rescan every ${sync_reconcile_secs(s)}s)".clone(),
+    }
+}
+
+pub fn parse_backup_mode(text: str) -> Option<donor.model.BackupScheduleMode> {
+    let t = std.text.lower(text.trim())
+    match t {
+        "manual" | "off" | "none" => .Some(.Manual),
+        "continuous" | "cont" => .Some(.Continuous),
+        "every" | "interval" => .Some(.Every),
+        "hourly" => .Some(.Hourly),
+        "nightly" | "daily" => .Some(.Nightly),
+        _ => .None,
+    }
+}
+
+pub fn parse_sync_frequency(text: str) -> Option<donor.model.SyncFrequency> {
+    let t = std.text.lower(text.trim())
+    match t {
+        "manual" | "off" | "none" => .Some(.Manual),
+        "immediate" | "fast" | "live" => .Some(.Immediate),
+        "delayed" | "delay" | "debounced" => .Some(.Delayed),
+        _ => .None,
+    }
+}
+
+/// Parses `HH:MM` (24-hour). Returns `None` when malformed or out of range.
+pub fn parse_hhmm(text: str) -> Option<(u8, u8)> {
+    let t = text.trim()
+    let colon: u64 = 0
+    if (try t.find(":")).ok() is .Some(c) {
+        colon = c
+    } else {
+        return .None
+    }
+    if colon == 0 || colon + 1 >= t.len() {
+        return .None
+    }
+    let h = std.num.parse_u64(t[0..colon].clone()) catch { _ => return .None }
+    let m = std.num.parse_u64(t[colon + 1..].clone()) catch { _ => return .None }
+    if h > 23 || m > 59 {
+        return .None
+    }
+    .Some((h.to_u8(), m.to_u8()))
+}
+
+pub fn format_hhmm(hour: u8, minute: u8) -> str {
+    let h = hour % 24u8
+    let m = minute % 60u8
+    let hs = if h < 10u8 { "0$h" } else { "$h" }
+    let ms = if m < 10u8 { "0$m" } else { "$m" }
+    "$hs:$ms"
+}

@@ -1,0 +1,583 @@
+/// Walks backup sources, applies exclusion rules, and reports exactly what is included and what
+/// an exclusion removed. Used both by the first-run preview and by backups/sync.
+namespace donor.scan
+
+@derive(Eq, Show)
+pub struct ScannedFile {
+    pub root: str = ""
+    pub path: str = ""
+    pub kind: donor.model.EntryKind = donor.model.EntryKind.File
+    pub size: u64 = 0
+    pub mtime_ns: i64 = 0
+    pub mode: u32 = 0
+    pub target: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ExcludedSample {
+    pub key: str = ""
+    pub rule: str = ""
+    pub is_dir: bool = false
+    pub size: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct RuleHit {
+    pub rule_index: u64 = 0
+    pub label: str = ""
+    pub count: u64 = 0
+    pub bytes: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct FolderSize {
+    pub label: str = ""
+    pub bytes: u64 = 0
+    pub files: u64 = 0
+}
+
+/// One clickable folder (or non-clickable synthetic row when `path` is empty) in a listing.
+@derive(Eq, Show)
+pub struct FolderEntry {
+    pub path: str = ""
+    pub label: str = ""
+    pub bytes: u64 = 0
+    pub files: u64 = 0
+}
+
+/// Immediate children and direct-file totals for one folder (`path == ""` is the all-sources view).
+@derive(Eq, Show)
+pub struct FolderListing {
+    pub path: str = ""
+    pub bytes: u64 = 0
+    pub files: u64 = 0
+    pub file_bytes: u64 = 0
+    pub file_files: u64 = 0
+    pub items: Vec<FolderEntry> = []
+}
+
+priv struct DirAccum {
+    bytes: u64 = 0
+    files: u64 = 0
+    direct_bytes: u64 = 0
+    direct_files: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ScanStats {
+    pub files: u64 = 0
+    pub dirs: u64 = 0
+    pub symlinks: u64 = 0
+    pub bytes: u64 = 0
+    pub excluded_files: u64 = 0
+    pub excluded_dirs: u64 = 0
+    pub excluded_bytes: u64 = 0
+    pub by_rule: Vec<RuleHit> = []
+    pub skipped_internal: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ScanResult {
+    pub files: Vec<ScannedFile> = []
+    pub stats: ScanStats = ScanStats {}
+    pub excluded_samples: Vec<ExcludedSample> = []
+    pub included_samples: Vec<str> = []
+    pub errors: Vec<str> = []
+}
+
+/// `"<root>/<path>"` key for a scanned file.
+pub fn key_of(f: ScannedFile) -> str {
+    "${f.root}/${f.path}"
+}
+
+fn hit_rule(mut res: ScanResult, rule_idx: u64, count: u64, bytes: u64) {
+    while res.stats.by_rule.len() <= rule_idx {
+        res.stats.by_rule.push(RuleHit { rule_index: res.stats.by_rule.len() })
+    }
+    res.stats.by_rule[rule_idx].count += count
+    res.stats.by_rule[rule_idx].bytes += bytes
+}
+
+/// Scans every configured source. Excluded folders are never descended into. `internal_dir`
+/// (Donor's own data directory) is always skipped without being reported as a user exclusion.
+pub fn scan(cfg: donor.model.MachineConfig, internal_dir: str, sample_limit: u64) -> ScanResult needs { std.sys.Fs } {
+    let res = ScanResult {}
+    let rules = cfg.exclusions
+    for src in cfg.sources {
+        let base = std.path.normalize(src.path)
+        let st = std.sys.Fs.lstat(base) catch {
+            std.sys.IoError { .. } => {
+                res.errors.push("${src.label}: cannot read ${src.path}")
+                continue
+            }
+        }
+        if st.kind != .Dir {
+            res.errors.push("${src.label}: ${src.path} is not a directory")
+            continue
+        }
+        walk(src.label, "", base, rules.view_of(), internal_dir, sample_limit, mut res)
+    }
+    res
+}
+
+priv fn walk(
+    root: str,
+    rel_dir: str,
+    abs_dir: str,
+    rules: [donor.exclude.Rule],
+    internal_dir: str,
+    sample_limit: u64,
+    mut res: ScanResult,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(abs_dir) catch {
+        std.sys.IoError { .. } => {
+            res.errors.push("$root/${rel_dir}: cannot list directory")
+            return
+        }
+    }
+    for e in entries {
+        let name = e.name.clone()
+        let rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
+        let abs = std.path.join(abs_dir, name.clone())
+        let st = std.sys.Fs.lstat(abs) catch {
+            std.sys.IoError { .. } => {
+                res.errors.push("$root/$rel: cannot stat")
+                continue
+            }
+        }
+        match st.kind {
+            .Dir => {
+                // Never back up Donor's own vault, keys, caches or state.
+                if !internal_dir.is_empty() && donor.util.is_under(abs, internal_dir) {
+                    res.stats.skipped_internal += 1
+                    continue
+                }
+                if donor.exclude.folder_excluded(rules, rel_dir, name) is .Some(idx) {
+                    res.stats.excluded_dirs += 1
+                    hit_rule(mut res, idx, 1, 0)
+                    if res.excluded_samples.len() < sample_limit {
+                        res.excluded_samples.push(ExcludedSample {
+                            key: "$root/$rel"
+                            rule: donor.exclude.describe(rules[idx])
+                            is_dir: true
+                        })
+                    }
+                    continue
+                }
+                res.files.push(ScannedFile {
+                    root: root.clone()
+                    path: rel.clone()
+                    kind: .Dir
+                    size: 0
+                    mtime_ns: st.modified.ns
+                    mode: st.mode.to_u32()
+                })
+                res.stats.dirs += 1
+                if res.included_samples.len() < sample_limit {
+                    res.included_samples.push("$root/$rel/")
+                }
+                walk(root, rel.clone(), abs, rules, internal_dir, sample_limit, mut res)
+            }
+            .File => {
+                if donor.exclude.file_excluded(rules, rel, name) is .Some(idx) {
+                    res.stats.excluded_files += 1
+                    res.stats.excluded_bytes += st.len
+                    hit_rule(mut res, idx, 1, st.len)
+                    if res.excluded_samples.len() < sample_limit {
+                        res.excluded_samples.push(ExcludedSample {
+                            key: "$root/$rel"
+                            rule: donor.exclude.describe(rules[idx])
+                            size: st.len
+                        })
+                    }
+                    continue
+                }
+                res.files.push(ScannedFile {
+                    root: root.clone()
+                    path: rel.clone()
+                    kind: .File
+                    size: st.len
+                    mtime_ns: st.modified.ns
+                    mode: st.mode.to_u32()
+                })
+                res.stats.files += 1
+                res.stats.bytes += st.len
+                if res.included_samples.len() < sample_limit {
+                    res.included_samples.push("$root/$rel")
+                }
+            }
+            .Symlink => {
+                if donor.exclude.file_excluded(rules, rel, name) is .Some(idx) {
+                    res.stats.excluded_files += 1
+                    hit_rule(mut res, idx, 1, 0)
+                    if res.excluded_samples.len() < sample_limit {
+                        res.excluded_samples.push(ExcludedSample { key: "$root/$rel", rule: donor.exclude.describe(rules[idx]) })
+                    }
+                    continue
+                }
+                let target = std.sys.Fs.read_link(abs) catch { std.sys.IoError { .. } => "" }
+                res.files.push(ScannedFile {
+                    root: root.clone()
+                    path: rel.clone()
+                    kind: .Symlink
+                    size: 0
+                    mtime_ns: st.modified.ns
+                    mode: st.mode.to_u32()
+                    target
+                })
+                res.stats.symlinks += 1
+            }
+            .Other => {}
+        }
+    }
+}
+
+fn dir_relevant(cfg: donor.model.MachineConfig, root: str, rel: str) -> bool {
+    for key in cfg.sync.enabled {
+        if donor.model.key_root(key) != root {
+            continue
+        }
+        let pp = donor.model.key_path(key)
+        if pp.is_empty() || pp == "." {
+            return true
+        }
+        if donor.model.policy_covers(key, root, rel) {
+            return true
+        }
+        if donor.util.is_under(pp, rel) {
+            return true
+        }
+    }
+    false
+}
+
+fn fp_line(f: ScannedFile, mut out: Vec<str>) {
+    let kind = match f.kind {
+        .File => "F",
+        .Dir => "D",
+        .Symlink => "L",
+    }
+    out.push("${f.root}/${f.path}|$kind|${f.size}|${f.mtime_ns}|${f.mode}|${f.target}")
+}
+
+fn sync_walk(
+    cfg: donor.model.MachineConfig,
+    internal_dir: str,
+    root: str,
+    rel_dir: str,
+    abs_dir: str,
+    mut lines: Vec<str>,
+) needs { std.sys.Fs } {
+    if !dir_relevant(cfg, root, rel_dir) {
+        return
+    }
+    let entries = std.sys.Fs.list(abs_dir) catch { _ => return }
+    for e in entries {
+        let name = e.name.clone()
+        let rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
+        let abs = std.path.join(abs_dir, name.clone())
+        let st = std.sys.Fs.lstat(abs) catch { _ => continue }
+        match st.kind {
+            .Dir => {
+                if !internal_dir.is_empty() && donor.util.is_under(abs, internal_dir) {
+                    continue
+                }
+                if donor.exclude.folder_excluded(cfg.exclusions, rel_dir, name) is .Some(_) {
+                    continue
+                }
+                if !dir_relevant(cfg, root, rel) {
+                    continue
+                }
+                // Directories themselves are not synced entries; only their file/symlink
+                // descendants contribute to the fingerprint (fewer spurious changes).
+                sync_walk(cfg, internal_dir, root, rel, abs, mut lines)
+            },
+            .File => {
+                if donor.exclude.file_excluded(cfg.exclusions, rel, name) is .Some(_) {
+                    continue
+                }
+                if !donor.model.is_sync_enabled(cfg.sync.enabled, root, rel) {
+                    continue
+                }
+                fp_line(ScannedFile {
+                    root: root.clone()
+                    path: rel.clone()
+                    kind: .File
+                    size: st.len
+                    mtime_ns: st.modified.ns
+                    mode: st.mode.to_u32()
+                }, mut lines)
+            },
+            .Symlink => {
+                if donor.exclude.file_excluded(cfg.exclusions, rel, name) is .Some(_) {
+                    continue
+                }
+                if !donor.model.is_sync_enabled(cfg.sync.enabled, root, rel) {
+                    continue
+                }
+                let target = std.sys.Fs.read_link(abs) catch { _ => "" }
+                fp_line(ScannedFile {
+                    root: root.clone()
+                    path: rel.clone()
+                    kind: .Symlink
+                    size: 0
+                    mtime_ns: st.modified.ns
+                    mode: st.mode.to_u32()
+                    target
+                }, mut lines)
+            },
+            .Other => {},
+        }
+    }
+}
+
+/// Stable metadata fingerprint of the sync-enabled paths only (paths, kinds, sizes, mtimes,
+/// modes and symlink targets), respecting the same exclusions and internal-directory skip as
+/// backups. The daemon compares it between polls to detect local sync changes without reading
+/// file contents; content edits that keep size and mtime unchanged are still caught by the
+/// periodic pull/reconcile sync.
+pub fn sync_fingerprint(cfg: donor.model.MachineConfig, internal_dir: str) -> str needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for src in cfg.sources {
+        let base = std.path.normalize(src.path)
+        if !dir_relevant(cfg, src.label, "") {
+            continue
+        }
+        let st = std.sys.Fs.lstat(base) catch { _ => continue }
+        if st.kind == .Dir {
+            sync_walk(cfg, internal_dir, src.label, "", base, mut lines)
+        }
+    }
+    lines.sort()
+    let buf = std.bytes.Bytes.new()
+    for line in lines {
+        buf.push_str(line.clone())
+        buf.push_byte(10u8)
+    }
+    donor.util.sha256_hex(buf)
+}
+
+fn collect_sync_dirs(
+    cfg: donor.model.MachineConfig,
+    internal_dir: str,
+    root: str,
+    rel_dir: str,
+    abs_dir: str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(abs_dir) catch { _ => return }
+    for e in entries {
+        let name = e.name.clone()
+        let rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
+        let abs = std.path.join(abs_dir, name.clone())
+        let st = std.sys.Fs.lstat(abs.clone()) catch { _ => continue }
+        if st.kind != .Dir {
+            continue
+        }
+        if !internal_dir.is_empty() && donor.util.is_under(abs.clone(), internal_dir) {
+            continue
+        }
+        if donor.exclude.folder_excluded(cfg.exclusions, rel_dir, name) is .Some(_) {
+            continue
+        }
+        if !dir_relevant(cfg, root, rel.clone()) {
+            continue
+        }
+        out.push(abs.clone())
+        collect_sync_dirs(cfg, internal_dir, root, rel, abs, mut out)
+    }
+}
+
+/// Absolute directory paths the inotify watcher should watch for sync: the sync-enabled roots
+/// plus relevant ancestors and descendants, respecting exclusions and the internal data-dir skip.
+pub fn sync_dirs(cfg: donor.model.MachineConfig, internal_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for src in cfg.sources {
+        let base = std.path.normalize(src.path)
+        if !dir_relevant(cfg, src.label, "") {
+            continue
+        }
+        let st = std.sys.Fs.lstat(base.clone()) catch { _ => continue }
+        if st.kind != .Dir {
+            continue
+        }
+        out.push(base.clone())
+        collect_sync_dirs(cfg, internal_dir, src.label, "", base, mut out)
+    }
+    out
+}
+
+fn parent_path_of(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 && path.byte(i - 1u64) != 47u8 {
+        i -= 1u64
+    }
+    if i == 0u64 {
+        return ""
+    }
+    let out: view str = path[0..i - 1u64]
+    out.to_owned()
+}
+
+fn bump_dir(mut dirs: Map<str, DirAccum>, path: view str, size: u64) {
+    let _: u64 = dirs.update_or_insert_str(path, { => DirAccum { bytes: size, files: 1u64 } }, { mut a: DirAccum =>
+        a.bytes += size
+        a.files += 1u64
+    })
+}
+
+fn bump_direct(mut dirs: Map<str, DirAccum>, path: view str, size: u64) {
+    let _: u64 = dirs.update_or_insert_str(path, { => DirAccum { direct_bytes: size, direct_files: 1u64 } }, { mut a: DirAccum =>
+        a.direct_bytes += size
+        a.direct_files += 1u64
+    })
+}
+
+fn sort_folder_entries(mut items: Vec<FolderEntry>) {
+    items.sort_by(|a: FolderEntry, b: FolderEntry| -> std.Ordering {
+        if a.bytes > b.bytes {
+            return std.Ordering.Less
+        }
+        if a.bytes < b.bytes {
+            return std.Ordering.Greater
+        }
+        a.label.cmp(b.label)
+    })
+}
+
+/// Full drill-down folder index: one listing per included directory plus the all-sources `""`
+/// listing, sorted by path for binary-search lookup in the UI.
+pub fn folder_listings(res: ScanResult) -> Vec<FolderListing> {
+    let dirs: Map<str, DirAccum> = Map.new()
+    for f in res.files {
+        if f.kind != .File {
+            continue
+        }
+        let size = f.size
+        bump_dir(mut dirs, f.root, size)
+        if f.path.contains("/") {
+            let prefix = f.root.clone()
+            let start = 0u64
+            let i = 0u64
+            while i < f.path.len() {
+                if f.path.byte(i) == 47u8 {
+                    let seg: view str = f.path[start..i]
+                    prefix = "$prefix/$seg"
+                    bump_dir(mut dirs, prefix, size)
+                    start = i + 1u64
+                }
+                i += 1u64
+            }
+            bump_direct(mut dirs, prefix, size)
+        } else {
+            bump_direct(mut dirs, f.root, size)
+        }
+    }
+
+    let entries: Vec<(str, DirAccum)> = dirs.into_entries()
+    entries.sort_by(|a: (str, DirAccum), b: (str, DirAccum)| -> std.Ordering { a.0.cmp(b.0) })
+    let listings: Vec<FolderListing> = Vec.with_capacity(entries.len() + 1u64)
+    let index: Map<str, u64> = Map.new()
+    for i in 0..entries.len() {
+        let path = entries[i].0.clone()
+        listings.push(FolderListing {
+            path: path.clone()
+            bytes: entries[i].1.bytes
+            files: entries[i].1.files
+            file_bytes: entries[i].1.direct_bytes
+            file_files: entries[i].1.direct_files
+        })
+        index.insert(path, i)
+    }
+    for i in 0..listings.len() {
+        let path = listings[i].path.clone()
+        let parent = parent_path_of(path)
+        if parent.is_empty() {
+            continue
+        }
+        if index.lookup_str(parent) is .Some(pi) {
+            let bytes = listings[i].bytes
+            let files = listings[i].files
+            listings[pi].items.push(FolderEntry { path: path.clone(), label: path, bytes, files })
+        }
+    }
+    for i in 0..listings.len() {
+        sort_folder_entries(mut listings[i].items)
+    }
+
+    let top = FolderListing { path: "" }
+    for i in 0..listings.len() {
+        if !listings[i].path.contains("/") {
+            top.bytes += listings[i].bytes
+            top.files += listings[i].files
+            top.file_bytes += listings[i].file_bytes
+            top.file_files += listings[i].file_files
+            for it in listings[i].items {
+                top.items.push(it.clone())
+            }
+        }
+    }
+    sort_folder_entries(mut top.items)
+    listings.push(top)
+    listings.sort_by(|a: FolderListing, b: FolderListing| -> std.Ordering { a.path.cmp(b.path) })
+    listings
+}
+
+/// Included file bytes grouped by each source's top-level folder (or root files), largest first.
+pub fn folder_sizes(res: ScanResult) -> Vec<FolderSize> {
+    let out: Vec<FolderSize> = []
+    for f in res.files {
+        if f.kind != .File {
+            continue
+        }
+        let label = if (try f.path.find("/")).ok() is .Some(cut) {
+            let seg: view str = f.path[0..cut]
+            "${f.root}/${seg}"
+        } else {
+            "${f.root} · root files"
+        }
+        let found = false
+        for i in 0..out.len() {
+            if out[i].label == label {
+                out[i].bytes += f.size
+                out[i].files += 1
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push(FolderSize { label, bytes: f.size, files: 1 })
+        }
+    }
+    out.sort_by(|a: FolderSize, b: FolderSize| -> std.Ordering {
+        if a.bytes > b.bytes {
+            return std.Ordering.Less
+        }
+        if a.bytes < b.bytes {
+            return std.Ordering.Greater
+        }
+        a.label.cmp(b.label)
+    })
+    out
+}
+
+/// Labels for every rule that excluded something, in rule order.
+pub fn rule_hits(res: ScanResult, rules: [donor.exclude.Rule]) -> Vec<RuleHit> {
+    let out: Vec<RuleHit> = []
+    for h in res.stats.by_rule {
+        if h.count > 0 && h.rule_index < rules.len() {
+            out.push(RuleHit {
+                rule_index: h.rule_index
+                label: donor.exclude.describe(rules[h.rule_index])
+                count: h.count
+                bytes: h.bytes
+            })
+        }
+    }
+    out
+}
+
+/// One-line summary for a preview card.
+pub fn summary(stats: ScanStats) -> str {
+    "${donor.util.format_count(stats.files)} files · ${donor.util.format_bytes(stats.bytes)} included · ${donor.util.format_count(stats.excluded_files + stats.excluded_dirs)} excluded"
+}

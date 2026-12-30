@@ -1,0 +1,82 @@
+namespace donor.exclude_tests
+
+test "glob" {
+    assert donor.exclude.glob_match("*.log", "app.log")
+    assert donor.exclude.glob_match("*.log", ".log")
+    assert !donor.exclude.glob_match("*.log", "app.logs")
+    assert donor.exclude.glob_match("a?c", "abc")
+    assert !donor.exclude.glob_match("a?c", "ac")
+    assert donor.exclude.glob_match("*", "anything/at/all")
+    assert donor.exclude.glob_match("logs/*", "logs/a.txt")
+    assert donor.exclude.glob_match("a*b*c", "aXXbYYc")
+    assert !donor.exclude.glob_match("a*b*c", "aXXbYY")
+}
+
+test "folder rules match a component or a relative path" {
+    let r1 = donor.exclude.rule(.Folder, ".cache")
+    assert donor.exclude.folder_matches(r1, "", ".cache")
+    assert donor.exclude.folder_matches(r1, "work/project", ".cache")
+    assert !donor.exclude.folder_matches(r1, "work", ".cache-extra")
+    let r2 = donor.exclude.rule(.Folder, "/work/vms/")
+    assert donor.exclude.folder_matches(r2, "work", "vms")
+    assert donor.exclude.folder_matches(r2, "a/work", "vms")
+    assert !donor.exclude.folder_matches(r2, "work", "vms2")
+    assert !donor.exclude.folder_matches(donor.exclude.rule(.File, "x"), "", "x")
+}
+
+test "file rules match basename or relative glob" {
+    let r = donor.exclude.rule(.File, "*.log")
+    assert donor.exclude.file_matches(r, "a/b/app.log", "app.log")
+    assert !donor.exclude.file_matches(r, "a/b/app.txt", "app.txt")
+    let p = donor.exclude.rule(.File, "project/secret.txt")
+    assert donor.exclude.file_matches(p, "project/secret.txt", "secret.txt")
+    assert !donor.exclude.file_matches(p, "other/project/secret.txt", "secret.txt")
+    let nested = donor.exclude.rule(.File, "build/*.tmp")
+    assert donor.exclude.file_matches(nested, "build/x.tmp", "x.tmp")
+}
+
+test "extension rules" {
+    let r = donor.exclude.rule(.Extension, ".ISO")
+    assert donor.exclude.file_matches(r, "isos/ubuntu.iso", "ubuntu.iso")
+    assert donor.exclude.file_matches(r, "x.ISO", "x.ISO")
+    assert !donor.exclude.file_matches(r, "x.iso.txt", "x.iso.txt")
+    let no_dot = donor.exclude.rule(.Extension, "*.tmp")
+    assert donor.exclude.file_matches(no_dot, "a.tmp", "a.tmp")
+    let compound = donor.exclude.rule(.Extension, "tar.gz")
+    assert donor.exclude.file_matches(compound, "a/backup.tar.gz", "backup.tar.gz")
+    assert !donor.exclude.file_matches(compound, "a/backup.gz", "backup.gz")
+}
+
+test "disabled rules are skipped and first match wins" {
+    let rules: [donor.exclude.Rule] = [
+        donor.exclude.Rule { kind: .Extension, pattern: ".log", enabled: false },
+        donor.exclude.Rule { kind: .File, pattern: "*.log", enabled: true },
+        donor.exclude.Rule { kind: .Extension, pattern: ".log", enabled: true },
+    ]
+    assert donor.exclude.file_excluded(rules, "x.log", "x.log") == .Some(1)
+    assert donor.exclude.folder_excluded(rules, "", "node_modules") == .None
+}
+
+test "presets and describe" {
+    let ps = donor.exclude.presets()
+    assert ps.len() >= 15
+    let fresh = donor.config.default_config("m_default", "default")
+    assert fresh.exclusions.len() == ps.len()
+    let has_vmdk = false
+    let has_vhd = false
+    let has_qcow2 = false
+    let has_cargo = false
+    let has_blood = false
+    for p in ps {
+        if p.kind == .Extension && p.pattern == ".vmdk" { has_vmdk = true }
+        if p.kind == .Extension && p.pattern == ".vhd" { has_vhd = true }
+        if p.kind == .Extension && p.pattern == ".qcow2" { has_qcow2 = true }
+        if p.kind == .Folder && p.pattern == ".cargo" { has_cargo = true }
+        if p.kind == .Folder && p.pattern == ".blood" { has_blood = true }
+    }
+    assert has_vmdk && has_vhd && has_qcow2
+    assert has_cargo && has_blood
+    assert donor.exclude.describe(donor.exclude.rule(.Extension, "*.ISO")) == "extension .iso"
+    assert donor.exclude.describe(donor.exclude.rule(.File, "*.log")) == "file *.log"
+    assert donor.exclude.describe(donor.exclude.rule(.Folder, ".cache")) == "folder .cache"
+}

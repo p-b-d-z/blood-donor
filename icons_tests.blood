@@ -1,0 +1,16 @@
+namespace donor.icons_tests
+
+test "icons rasterize from Blood Icons art and encode to PNG" {
+    provide { std.sys.Host } {
+    let px = donor.icons.rasterize(blood_icons.art.FOLDER, donor.icons.INK, 48)
+    assert px.len() == 48 * 48 * 4
+    assert donor.icons.lit_pixels(px) > 50
+    let png = donor.icons.png(blood_icons.art.DROPLET, donor.icons.RED, 48)
+    assert png.len() > 100 && png[0] == 0x89 && png[1] == 'P'
+    // Write preview sheets for visual inspection when running on this workstation.
+    let folder_png = donor.icons.png(blood_icons.art.FOLDER, donor.icons.INK, 96)
+    let _ = std.sys.Fs.write("/tmp/opencode/icon-folder.png", folder_png) catch { _ => {} }
+    let png2 = donor.icons.png(blood_icons.art.DATABASE_BACKUP, donor.icons.RED, 96)
+    let _ = std.sys.Fs.write("/tmp/opencode/icon-db.png", png2) catch { _ => {} }
+    }
+}

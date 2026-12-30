@@ -1,0 +1,313 @@
+# Blood Donor architecture
+
+Blood Donor is a single Blood package (`donor`) with a native desktop app (`donor.main`) and a
+headless CLI (`donor.cli.main`) that share the same engines.
+
+```
+main.blood          UI entry: opens the window, loads Blood Mono + Blood Icons, runs the loop
+ui_app.blood        App state, Msg, handle() actions, icon upload, font lookup
+ui_draw.blood       Pure drawing: wizard, backup, sync, restore, settings
+dispatch.blood      Store-aware entry points used by UI and CLI (local folder | S3 layer)
+cli.blood           donor-cli: init, status, backup, sync, restore, trust, promote, kit, bench
+benchrun.blood      End-to-end benchmark runner; benchmarks.blood holds `blood bench` cases
+model.blood         Every persisted record (config, snapshot, manifest, sync, vault) + helpers
+config.blood        <data_dir>/config.json load/save and policy helpers
+identity.blood      machine id + Ed25519 signing key (<data_dir>/machine.json)
+vault.blood         Post-quantum credential vault (ML-KEM-768 + HKDF + ChaCha20-Poly1305 + Argon2id)
+kitpdf.blood        Recovery kit PDF (QR + BDK1 code + JSON attachment), parser and camera QR scan
+secure.blood        Owner-only (0600) permissions via fchmod for secret files and recovery kits
+exclude.blood       Folder / file-glob / extension exclusion rules
+scan.blood          Source walker + preview statistics (included/excluded by rule)
+chunker.blood       FastCDC + fixed chunking, BLAKE3 ids, zstd framing, chunk wire format
+upload.blood        Chunk uploader: destination cache, HEAD probe, compression, batched flush
+store.blood         BlobStore service + layered Dir (local folder) backend
+s3.blood            S3-compatible / R2 / AWS IAM / AWS AssumeRole BlobStore layer
+manifest.blood      Signed manifests, snapshots and promoted datasets; store layout helpers
+backup.blood        Backup engine (scan -> chunk -> upload -> sign snapshot -> update manifest)
+restore.blood       Restore engine (verify snapshot -> fetch/verify chunks -> atomic writes)
+sync.blood          Three-way path-scoped sync engine, conflict copies, promote/unpromote
+state.blood         <data_dir>/state.json: scan cache, sync baselines, conflicts, chunk caches
+schedule.blood      Pure schedule math: backup due/next, nightly local time, sync settle/pull/reconcile, backoff
+watcher.blood       Linux inotify watcher over sync-enabled dirs (rearm on dir changes/overflow, polling fallback)
+daemon.blood        Daemon loop, tick planner, singleton/operation locks, daemon-status.json
+service.blood       systemd --user unit rendering and systemctl install/start/stop/status
+icons.blood         Renders Blood Icons SVG rows to RGBA8 with pkg/svg
+```
+
+## On-disk state (`<data_dir>`, default `~/.local/share/blood-donor`)
+
+| File | Purpose |
+|---|---|
+| `config.json` | sources, exclusions, destination (no secrets), mode, sync policy, schedule (`backup`/`sync`), pinned keys |
+| `machine.json` | machine id (`m_` + 64 random bits), Ed25519 public key + seed (0600) |
+| `device.key` | ML-KEM-768 decapsulation key for this machine, hex (0600) |
+| `vault.json` | master-key envelopes + encrypted credentials blob (0600) |
+| `state.json` | scan cache (size+mtime -> hash/chunks), sync baselines, conflict records, last-run times |
+| `daemon-status.json` | daemon pid/running, last/next backup and sync, watcher mode/dir count, errors/retries, sync fingerprints/pending settle, conflict count |
+| `.daemon.lock`, `.op.lock` | `flock` sentinels: singleton daemon and serialized mutating operations |
+| `manifest.json` | local copy of the signed manifest this machine publishes |
+| `cache/<dest_id>.json` | chunk object keys known to exist in a destination |
+| `trash/<stamp>/<root>/<path>` | files removed by sync (deletions are never hard-deleted) |
+| `assets/BloodMono.ttf` | Blood Mono font (copied from `assets/` on first run if present) |
+| `recovery-kit.pdf` | written by "Export recovery kit"; embedded `recovery-kit.json` payload |
+
+The data directory is always excluded from scans, even when it lives inside `$HOME`, so the vault
+and state never end up in a snapshot.
+
+## Object store layout (prefix is handled by the layer; keys are relative)
+
+```
+machines/<machine_id>/manifest.json          signed ManifestBody, rewritten on each publish
+machines/<machine_id>/snapshots/<sid>.json   signed SnapshotBody with the full entry list
+chunks/<first two hex>/<blake3 hex>          self-describing chunk object
+sync/active.json                             signed promoted-dataset records (DesiredEntry)
+```
+
+The bucket is the hub for sync and off-site backup. A `LocalFolder` destination uses the same
+layout in a directory, so a shared drive or mounted disk works without any bucket.
+
+### Chunk object format
+
+`DNRC` (4) · version `u8` (1) · codec `u8` (1: raw, 2: zstd) · raw length `u64 LE` (8) · payload.
+The id is the BLAKE3 hash of the **uncompressed** bytes. zstd is used only when it stores fewer
+bytes (`packed.len() + 8 < raw.len()`). The manifest stores `(hash, size)` per chunk so a restore
+can verify both the decoded length and the hash before writing.
+
+### Snapshots and manifests
+
+- `SnapshotBody` = machine id, `SnapshotInfo` stats, sources, every directory/file/symlink entry,
+  and the exclusion rules in force. A file entry holds its ordered `ChunkRef`s and
+  `hash = BLAKE3(raw 32-byte chunk ids concatenated)`.
+- `ManifestBody` = machine metadata, the newest 64 `SnapshotInfo` records, and the latest
+  `SyncEntry` for every sync-enabled path (tombstones included).
+- Both are signed with the machine's Ed25519 key over the canonical JSON produced by
+  `std.json.encode` (struct field order is fixed). Restore/sync verify the signature before use.
+
+## Modes
+
+| Mode | `backup_source` | `receive_only` | Backups | Publishes sync | Pulls sync / restores |
+|---|---|---|---|---|---|
+| Backup | true | false | yes | yes | yes |
+| Sync | true by default (toggle) | false | only if `backup_source` | yes | yes |
+| Restore | false | true | no | **no** | yes |
+
+`donor.model.can_publish` is false for Restore mode: the machine never uploads chunks and never
+writes a manifest. `does_backups` decides whether "Run backup now" is allowed.
+
+## Daemon and schedules
+
+`donor.daemon` is a foreground process (`donor-cli daemon`) run by a `systemd --user` unit
+(`donor.service`) written by `donor.service.unit_text`:
+`Type=simple`, `ExecStart="<donor-cli>" daemon`, `Environment="DONOR_HOME=<data_dir>"`,
+`Restart=on-failure`, `RestartSec=5`, `WantedBy=default.target`. The Settings page and
+`donor-cli service install|uninstall|start|stop|restart|status` manage the unit. Logs go to
+journald; no self-daemonizing or forking is used.
+
+`donor.schedule` is pure math over `cfg.schedule`:
+
+- Backup: `Manual` (off), `Continuous`/`Every` (`interval_minutes`, min 1), `Hourly` (60 min),
+  `Nightly` at local `nightly_hour:nightly_minute`. A never-backed-up machine (`last_backup_at ==
+  0`) is due immediately; otherwise a missed interval or nightly slot triggers one catch-up run.
+- Sync: only when `cfg.sync.enabled` is non-empty. `Manual` off; `Immediate` checks every
+  `poll_secs` (default 5) and syncs a changed fingerprint after one poll interval of stability
+  and pulls peers every poll; `Delayed` checks every `poll_secs`, requires `delay_secs` (default
+  30) of stable fingerprint before syncing, and pulls peers at most every delay window. The first
+  sync on a never-synced machine runs immediately. When the inotify watcher is active, a
+  metadata rescan is also forced every `reconcile_secs` (default 60) as a safety net.
+- The daemon tick computes a metadata fingerprint (`donor.scan.sync_fingerprint`) over only the
+  sync-enabled paths, respecting exclusions and the internal data-dir skip. It tracks
+  pending-change fingerprints/since timestamps in `daemon-status.json`; while local changes are
+  settling, sync waits so a half-written file is not captured. After each successful sync the
+  fingerprint is recomputed (a remote pull rewrites local files). Periodic pulls reconcile
+  content edits that preserve size+mtime.
+- `donor.watcher` uses Linux `inotify` (`std.sys.pal_watch_linux_*`) over the directories
+  returned by `donor.scan.sync_dirs` (sync roots/ancestors/descendants minus exclusions/internal
+  dir). Events only mark changes for early fingerprint checks; watcher file descriptors live in
+  `DaemonRuntime` (inactive by default in tests/non-Linux). Directory create/delete/move and
+  `IN_Q_OVERFLOW`/`IN_IGNORED` request a full watch re-arm on the next tick; if watches cannot be
+  opened or none succeed, the daemon transparently falls back to metadata polling. The loop wake
+  slice is 250 ms while watching, 1 s otherwise. `daemon-status.json` records the backend and
+  watched-dir count.
+- Failures retry with exponential backoff (30s doubling to 1h cap); status records error text and
+  retry time. `SIGTERM`/`SIGINT` are caught via `std.sys.Signals` for a clean `running=false`
+  status update.
+- Concurrency: `try_acquire_daemon_lock` holds `.daemon.lock` for the daemon lifetime; every
+  mutating `dispatch` entry point holds `.op.lock` through `std.sys.Fs.lock_path`, serializing
+  daemon runs against manual UI/CLI runs so `state.json` and chunk caches are never written by
+  two operations at once.
+- Fresh configs (`config.default_config`) default to hourly backups and immediate sync; configs
+  missing the `schedule` field (or `sync.reconcile_secs`) decode with defaults (backward
+  compatible).
+
+### Filesystem consistency
+
+Linux has no VSS equivalent with app-aware writers. Filesystem snapshots (Btrfs, ZFS, LVM thin)
+give point-in-time crash-consistent views, optionally paired with `fsfreeze`; applications with
+caches need their own hooks (SQLite backup API, database backup commands). Donor currently reads
+live files and relies on the sync settle window plus retries; optional snapshot-source/hook
+support is future work.
+
+## Credential vault (post-quantum)
+
+- A random 256-bit **master key** encrypts `VaultSecrets` (destination key pairs) as one
+  ChaCha20-Poly1305 blob. Subkey = HKDF-SHA256(salt `"blood-donor secrets v1"`, ikm master, info
+  `"blood-donor subkey v1"`). AAD = `"blood-donor vault v1"`.
+- **Device envelope:** at first run a fresh **ML-KEM-768** (FIPS 203) key pair is generated. The
+  decapsulation key is stored in `device.key`; the master key is wrapped by a fresh
+  encapsulation: `ss = ML-KEM-768.Encaps(ek)`, `key = HKDF-SHA256(salt "blood-donor kem v1",
+  ikm ss, info "blood-donor vault master key v1")`, `wrapped = ChaCha20-Poly1305(key, nonce, AAD,
+  master)`. Unlock decapsulates `device_ct` with the device key and opens `wrapped`.
+  The file is re-encapsulated (new KEM ciphertext and nonce) for every wrapped key.
+- **Recovery envelope (optional):** `key = Argon2id(passphrase, 16-byte salt, 64 MiB, 3
+  iterations, 1 lane, 32 bytes)`, wrapping the same master key. The passphrase is never stored.
+- **Recovery kit:** `RecoveryKit` = passphrase envelope + the encrypted secrets blob + machine id
+  + trusted keys. Export renders it with the vendored `bloodpdf` engine as a printable PDF cover
+  sheet, a QR code and copyable `BDK1:` recovery code (zlib-compressed JSON, base64url), and
+  embeds the JSON payload as the `recovery-kit.json` PDF attachment. The desktop app's
+  **Import recovery kit** flow accepts a camera scan of the QR (ffmpeg capture + pure-Blood QR
+  decode), the pasted recovery code, or manually entered kit fields. `donor-cli kit import
+  FILE --passphrase P` accepts the PDF (embedded payload), a legacy JSON kit or a `BDK1:` code
+  file. Import unwraps the master key on the new machine, verifies the secrets blob, generates a
+  **new local ML-KEM-768 device key**, re-wraps the master key to it, and pins the kit's trusted
+  keys. The old machine's device key is useless on the new machine and vice versa.
+- Secrets are never written to `config.json`. `Shared`/random generation uses `std.sys.Random`
+  (OS CSPRNG). Deferred zeroization uses `std.mem.volatile_zero`.
+- **File permissions:** `device.key`, `machine.json`, `vault.json` and exported recovery kits are
+  restricted to 0600 with `fchmod` (`secure.blood`; `package.blood` declares `ffi: Ffi {}` only
+  for `fchmod`/`lstat`). `identity.load`, `vault.load_doc` and `vault.unlock` repair files from
+  older installs that were created with looser bits. `config.json` stays 0644 because it holds
+  no secrets.
+
+Caveats: Blood 0.0.28's `std.crypto`, BLAKE3 binding and TLS are labelled unaudited pre-alpha, and
+the `ml_kem` package is self-described as unaudited. The device key file is protected by
+filesystem permissions (0600, verified in `secure_tests.blood` and against a live R2 install),
+not by a TPM or OS keyring. This is a solid design for a pre-alpha stack, not a production-grade
+secrets store.
+
+## Destinations
+
+| Kind | Endpoint | Region | Credentials |
+|---|---|---|---|
+| `S3Compatible` | required (`https://host[:port]`) | config (default us-east-1) | vault key pair (+ optional session token) |
+| `CloudflareR2` | `https://<account_id>.r2.cloudflarestorage.com` (overridable) | `auto` | vault key pair |
+| `AwsIam` | `https://s3.<region>.amazonaws.com` (overridable) | config | vault key pair, or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` |
+| `AwsAssumeRole` | S3 endpoint as above | config | base key pair (vault or env) -> STS `AssumeRole` (role ARN, session name, optional external id) -> temporary credentials |
+| `LocalFolder` | — | — | folder path in `prefix` (or `endpoint`) |
+
+Requests are signed with SigV4 through the `aws` package's typed S3 request builders
+(`s3_put_object_request`, `s3_get_object_request`, `s3_head_object_request`,
+`s3_delete_object_request`, `s3_list_objects_v2_request`) and sent with `http.Client`. The
+`http.Client.Reactor` uses fail-closed defaults (HTTPS + public addresses only) unless the
+destination endpoint is loopback/cleartext, which is allowed only for local emulators and tests.
+`scripts/mock_s3.py` is a mock S3 + STS server that verifies SigV4 on every request;
+`scripts/e2e-mock-s3.sh` runs backup/restore for all four S3 kinds against it.
+
+## Backup pipeline
+
+1. **Scan** (`scan.blood`): every source is walked with `lstat` (symlinks are recorded, not
+   followed). Folder rules prune whole subtrees; file/extension rules remove files; Donor's own
+   data directory is skipped silently. The preview reports included counts/size, excluded
+   counts/size and a drillable folder hierarchy with folder-size list and pie chart.
+2. **Scan cache** (`state.blood`): files whose `(size, mtime_ns)` match the cached record reuse
+   their chunk list and hash without reading the file. This makes a no-change backup take
+   sub-millisecond CPU time.
+3. **Chunk + hash + compress**: changed files are read once, split with FastCDC (or fixed size),
+   each chunk gets a BLAKE3 id; only chunks not already known in the destination cache (or queued
+   in this run) are compressed and framed. On a fresh chunk cache the uploader probes with HEAD
+   first, so an existing bucket is reused instead of re-uploaded.
+4. **Upload**: chunks are PUT batch-by-batch (flush at 32 MiB or 512 objects) via the `BlobStore`
+   service. The destination chunk cache is saved with `complete = true` at the end, so later
+   runs skip the HEAD probes.
+5. **Snapshot**: a `SnapshotBody` is signed and written; the manifest body (reusing the local
+   manifest so sync entries and older snapshot summaries are kept) gets the new `SnapshotInfo`,
+   `seq += 1`, is signed, written, and cached locally.
+
+## Sync engine
+
+Only paths covered by `cfg.sync.enabled` (`"<root>/<path>"`, where a folder key covers its
+subtree and `"<root>/."` covers a whole source) take part. Every machine publishes its latest
+revision per enabled file/symlink in its signed manifest as a `SyncEntry`:
+
+- `hash` is the file content id, or for symlinks `BLAKE3("symlink:" + target)`.
+- `deleted` is a tombstone after a local deletion.
+- `origin_machine` / `origin_rev` name the machine and its sequence that produced the revision.
+  Mirrors on other machines keep these unchanged.
+- `has_based_on`, `based_on_hash`, `based_on_deleted` record the state the publisher changed
+  away from (its common baseline, or what it had published when it had no baseline yet). This
+  is how a peer distinguishes a clean fast-forward from a true conflict without a shared clock.
+- `rev` is the manifest sequence of the machine whose manifest carries the entry.
+
+Each machine keeps, per key, a `SyncBase`: the common baseline (`has_base`, `base_hash`,
+`base_deleted`, `base_at`) and what it last published (`has_published`, `local_hash`,
+`local_deleted`, `rev`, and the `based_on` of that publication).
+
+A sync run:
+
+1. Applies **promoted datasets** (`sync/active.json`): each `DesiredEntry` is verified with the
+   promoting machine's pinned key. If the local baseline is older than `set_at`
+   (`base_at < set_at`), the promoted state is applied; a differing local file is first saved as
+   a conflict copy and the local file is overwritten. This makes "make this the active data set
+   everywhere" a one-shot convergence; later edits flow normally.
+2. **Publishes** local changes (publishers only): every enabled path whose current state differs
+   from what this machine last published becomes a new `SyncEntry` with a fresh sequence, origin
+   and `based_on`; chunks of changed files are uploaded first. Paths no longer enabled are removed
+   from the manifest and their baselines dropped.
+3. **Pulls** every other machine's manifest with `machines/` listing: a manifest must have a valid
+   signature and its machine key must be this machine (never for peers) or pinned in
+   `trusted_keys`. Receive-only machines' manifests are ignored. Per remote entry:
+   - both sides equal -> record the common baseline, clear conflict;
+   - the entry is our own earlier revision mirrored back (`origin == self && origin_rev <= rev`)
+     -> skip;
+   - equal to what we last published, or equal to the `based_on` of our last publication (an
+     ancestor we already moved past) -> skip;
+   - **clean apply** when the remote change was built on our current local state
+     (`r.based_on == local`) or we haven't changed since the shared baseline, or it is a brand
+     new remote file and we never had it -> apply (file/symlink written atomically, or deletion
+     moves the local file to `trash/`), update the baseline, and if we publish, mirror the entry
+     into our manifest (origin/based_on preserved) so all peers see one agreed value;
+   - local deleted vs remote live -> resurrect the remote file (work is never lost) and report a
+     conflict; if we publish, mirror it;
+   - otherwise **conflict**: keep the local file; if the remote is live, write it beside the local
+     one as `<name>.conflict-<machine6>-<hash8>`; record a `Conflict` in `state.json` so the same
+     pair is not re-copied on every run. A remote deletion against a locally edited file keeps
+     the local file and records a conflict.
+4. Publishes the manifest if anything changed, saves state and baselines.
+
+Concurrent edits therefore never overwrite each other: each side keeps its file and gains the
+other side's version as a conflict copy. Resolving means editing the file (or using
+`promote`/`Make active`), after which baselines converge. Conflict copies are ordinary
+files under synced folders, so they replicate too (and a folder promotion includes them).
+
+### Trust model
+
+Bucket authentication is the outer gate. Inside it, every manifest, snapshot and promoted entry
+is signed. A peer's key is only accepted after it is pinned (`trusted_keys`, set by
+`donor-cli trust`, the Restore page's "Trust key" button after showing the fingerprint, or a
+recovery kit import). A manifest with a bad signature is never used. This means a machine with
+the bucket credentials alone cannot make another machine restore attacker-chosen data until the
+user pins its key.
+
+## Restore
+
+`dispatch.restore` fetches the machine manifest, checks its signature and trust, fetches the
+snapshot, verifies the snapshot signature against the manifest's Ed25519 key and the machine id,
+then walks the entries: directories are created, symlinks recreated, files fetched chunk by
+chunk, each chunk decoded and checked against its BLAKE3 id and recorded size, and the whole
+file checked against its file hash, then written with `Fs.write_atomic`. Existing files are only
+replaced when "Overwrite existing files" is enabled. Options filter by source label, by a path
+prefix inside the source, and whether the source label stays as a folder (`with-root`).
+
+## UI
+
+`main.blood` provides `ui.WindowHost`, `std.sys.Host`, `std.tasks.PoolTasks`, `http.DnsLookup`
+at the root so the inline `on` closure passed to `ui.Window.run_with` can call host services
+through `donor.ui_app.handle`. The window is opened first so Blood Mono can be registered in the
+app font slot (`ui.FACE_USER`) and the Blood Icons can be rasterized (`pkg/svg`) and uploaded as
+images before the loop starts. On Linux only `FACE_USER` and above accept app fonts, so every
+text style uses that slot. `donor.icons` builds standalone SVG from `blood_icons.line(row)` (the
+dry outline of the Blood Icons artwork), rasterizes it at 40×40 for 2× sharpness, and the app
+draws it at 13–34 pt.
+
+All operations triggered from the UI run synchronously inside `handle`; the frame after the
+action shows the result. Scanning and backups of very large trees therefore pause the window
+while they run (see Limitations).

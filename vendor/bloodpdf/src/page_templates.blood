@@ -1,0 +1,437 @@
+namespace bloodpdf
+
+// ============================================================================
+// Page templates: `headerTemplate` / `footerTemplate`, as in Page.printToPDF
+//
+// Chrome prints both templates from ONE document of the page's full size, painted
+// over the finished page (components/printing/resources/
+// print_header_footer_template_page.html). This file keeps its rules:
+//
+//   - #header is as tall as the page's top margin and #footer as its bottom one,
+//     each a flex row with 15pt of padding at the paper's edge. A template's
+//     children are the items of that row.
+//   - The two share one document, so a <style> in either reaches both, `body`
+//     rules inset both, and `#header { padding-top: 0 }` moves to the edge.
+//   - Text starts at 1px. A template that wants readable text sets a font-size.
+//   - Whatever carries the class pageNumber, totalPages or title has its content
+//     replaced. `date` and `url` keep the text the template gave them: the engine
+//     has no clock and no address, and its output is deterministic.
+//
+// A template sees none of the page's own styles, and the page sees none of its.
+//
+// The document is parsed and styled once and laid out once per page, so a logo is
+// decoded once however long the document is. Page numbers are written into the
+// text buffer once, and each page points its text nodes at its own number.
+// ============================================================================
+
+const PAGE_TEMPLATE_CSS: str = "body{display:flex;flex-direction:column;margin:0;font-size:1px}#header,#footer{display:flex;flex:none}#header{align-items:flex-start;padding-top:15pt}#footer{align-items:flex-end;padding-bottom:15pt}#content{flex:auto}.left{flex:none;padding-left:24pt;padding-right:6pt}.center{flex:auto;padding-left:24pt;padding-right:24pt;text-align:center}.right{flex:none;padding-left:6pt;padding-right:24pt}.grow{flex:auto}.text{font-size:8pt;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+
+@derive(Copy)
+priv struct PageNumberSlot {
+    text_node: u32
+    is_total: bool
+}
+
+pub struct PageTemplates {
+    priv header: str
+    priv footer: str
+    priv title: str
+    // The page size and margins the document below is styled for
+    priv width: f64
+    priv height: f64
+    priv margin_top: f64
+    priv margin_bottom: f64
+    priv dom: DomTree
+    priv styled: StyledTree
+    priv slots: Vec<PageNumberSlot>
+    // Where the text of each page number 1..=n sits in dom.text_buf
+    priv numbers: Vec<(u32, u32)>
+    priv images: Vec<DecodedImage>
+    priv image_cache: Map<str, u32>
+}
+
+pub fn RenderOptions.has_page_templates(options: RenderOptions) -> bool {
+    !options.header_template.is_empty() || !options.footer_template.is_empty()
+}
+
+priv fn empty_styled_tree() -> StyledTree {
+    StyledTree {
+        pool: StylePool.empty()
+        node_style: []
+        before_styles: Map.new<u32, u32>()
+        after_styles: Map.new<u32, u32>()
+    }
+}
+
+// Copies the children of `src`'s body under `host`, as `host.innerHTML = template` would:
+// <html>, <head> and <body> themselves are dropped, and an unclosed tag ends with its template.
+priv fn graft_template_body(mut dst: DomTree, src: DomTree, host: u32) -> () {
+    let text_off = dst.text_buf.len().to_u32()
+    dst.text_buf.push(src.text_buf)
+
+    let names: Vec<u32> = Vec.with_capacity<u32>(src.tag_pool.len())
+    for i in 0..src.tag_pool.len() {
+        let found: Option<u32> = for j in 0..dst.tag_pool.len() {
+            if dst.tag_pool[j] == src.tag_pool[i] { break .Some(j.to_u32()) }
+        } else {
+            .None
+        }
+        if found is .Some(j) {
+            names.push(j)
+        } else {
+            names.push(dst.tag_pool.len().to_u32())
+            dst.tag_pool.push(src.tag_pool[i].clone())
+        }
+    }
+
+    // (node in src, its parent in dst), taken in document order
+    let stack: Vec<(u32, u32)> = []
+    let top = src.node_children(dom_find_body(src))
+    for i in 0..top.len() {
+        stack.push((top[top.len() - 1u64 - i], host))
+    }
+    let last_child: Map<u32, u32> = Map.new<u32, u32>()
+    while !stack.is_empty() {
+        let (sid, parent) = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        let n = src.nodes[sid.to_u64()]
+        let nid = dst.nodes.len().to_u32()
+        let data_start = n.data_start + text_off
+        if n.kind == NodeKind.Element {
+            data_start = dst.attrs.len().to_u32()
+            for a in n.data_start.to_u64()..(n.data_start.to_u64() + n.data_len.to_u64()) {
+                let at = src.attrs[a]
+                dst.attrs.push(DomAttr {
+                    name_id: names[at.name_id.to_u64()]
+                    val_start: at.val_start + text_off
+                    val_len: at.val_len
+                })
+            }
+        }
+        dst.nodes.push(DomNode {
+            parent
+            first_child: DOM_NONE
+            next_sibling: DOM_NONE
+            data_start
+            data_len: n.data_len
+            tag_id: names[n.tag_id.to_u64()].to_u16()
+            kind: n.kind
+            is_svg: n.is_svg
+        })
+        if last_child.lookup(parent) is .Some(prev) {
+            dst.nodes[prev.to_u64()].next_sibling = nid
+        } else {
+            dst.nodes[parent.to_u64()].first_child = nid
+        }
+        last_child.insert(parent, nid)
+
+        let kids = src.node_children(sid)
+        for i in 0..kids.len() {
+            stack.push((kids[kids.len() - 1u64 - i], nid))
+        }
+    }
+}
+
+priv fn dom_find_id(dom: DomTree, id: str) -> u32 {
+    for i in 0..dom.nodes.len() {
+        if dom.node_get_attr(i.to_u32(), "id") is .Some(v) {
+            if v == id { return i.to_u32() }
+        }
+    }
+    DOM_NONE
+}
+
+priv fn class_list_has(value: str, name: str) -> bool {
+    let start: u64 = 0
+    let n = value.len()
+    for i in 0..(n + 1u64) {
+        if i == n || value.byte(i) == 32u8 || value.byte(i) == 9u8 || value.byte(i) == 10u8 || value.byte(i) == 13u8 {
+            if i > start {
+                let word: view str = value[start..i]
+                if word == name { return true }
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+// Replaces everything inside `element` with one text node, and answers its id.
+priv fn dom_set_text(mut dom: DomTree, element: u32, text: str) -> u32 {
+    let nid = dom.nodes.len().to_u32()
+    dom.nodes.push(DomNode {
+        parent: element
+        first_child: DOM_NONE
+        next_sibling: DOM_NONE
+        data_start: dom.text_buf.len().to_u32()
+        data_len: text.len().to_u32()
+        tag_id: 0u16
+        kind: NodeKind.Text
+        is_svg: false
+    })
+    dom.text_buf.push(text)
+    dom.nodes[element.to_u64()].first_child = nid
+    nid
+}
+
+// Builds and styles the document for one page size and set of margins.
+priv fn PageTemplates.build(
+    mut t: PageTemplates,
+    spec: ResolvedPageStyle,
+    mut fonts: FontRegistry,
+    register_faces: bool,
+    mut warnings: Vec<str>,
+) -> () {
+    t.width = spec.width
+    t.height = spec.height
+    t.margin_top = spec.margin_top
+    t.margin_bottom = spec.margin_bottom
+
+    let page = std.bytes.Bytes.new()
+    page.push_str("<!doctype html><html><head></head><body style=\"width:")
+    push_num(mut page, spec.width)
+    page.push_str("pt;height:")
+    push_num(mut page, spec.height)
+    page.push_str("pt\"><div id=\"header\" style=\"height:")
+    push_num(mut page, spec.margin_top)
+    page.push_str("pt\"></div><div id=\"content\"></div><div id=\"footer\" style=\"height:")
+    push_num(mut page, spec.margin_bottom)
+    page.push_str("pt\"></div></body></html>")
+    let dom = parse_html(page.into_str_lossy())
+    let header_host = dom_find_id(dom, "header")
+    let footer_host = dom_find_id(dom, "footer")
+    let header_src = parse_html(t.header)
+    let footer_src = parse_html(t.footer)
+    graft_template_body(mut dom, header_src, header_host)
+    graft_template_body(mut dom, footer_src, footer_host)
+
+    t.slots = []
+    t.numbers = []
+    for i in 0..dom.nodes.len() {
+        let nid = i.to_u32()
+        if dom.node_get_attr(nid, "class") is .Some(cls) {
+            if class_list_has(cls, "pageNumber") {
+                t.slots.push(PageNumberSlot { text_node: dom_set_text(mut dom, nid, ""), is_total: false })
+            } else if class_list_has(cls, "totalPages") {
+                t.slots.push(PageNumberSlot { text_node: dom_set_text(mut dom, nid, ""), is_total: true })
+            } else if class_list_has(cls, "title") {
+                let _ = dom_set_text(mut dom, nid, t.title)
+            }
+        }
+    }
+
+    let sheets: Vec<Stylesheet> = []
+    let order: u32 = 1000u32
+    let (base, base_order) = parse_stylesheet_with_order_vp(PAGE_TEMPLATE_CSS, order, spec.width, spec.height)
+    sheets.push(move base)
+    order = base_order
+    for i in 0..header_src.styles.len() {
+        let (sh, next) = parse_stylesheet_with_order_vp(header_src.styles[i], order, spec.width, spec.height)
+        sheets.push(move sh)
+        order = next
+    }
+    for i in 0..footer_src.styles.len() {
+        let (sh, next) = parse_stylesheet_with_order_vp(footer_src.styles[i], order, spec.width, spec.height)
+        sheets.push(move sh)
+        order = next
+    }
+    let _ = order
+    let sheet = merge_stylesheets(sheets)
+    if register_faces {
+        let face_warnings = fonts.register_font_faces(sheet.font_faces)
+        for w in move face_warnings { warnings.push(move w) }
+    }
+    t.styled = compute_styles(dom, sheet, spec.width, spec.height)
+    t.dom = move dom
+}
+
+// A link out of the document. One to an #anchor has no target in here.
+priv fn collect_template_links(
+    b: LayoutBox,
+    extras: [LayoutExtra],
+    page_index: u32,
+    mut links: Vec<RawLink>,
+    depth: u32,
+) -> () {
+    if depth >= MAX_PAGINATE_DEPTH {
+        return
+    }
+    let eidx = b.extra_id.to_u64()
+    if b.extra_id != BOX_EXTRA_NONE && eidx < extras.len() {
+        if box_carries_link(b, extras[eidx]) && !extras[eidx].link_href.starts_with("#") {
+            links.push(RawLink { page_index, rect: b.rect, href: extras[eidx].link_href.clone() })
+        }
+    }
+    for i in 0..b.children.len() {
+        collect_template_links(b.children[i], extras, page_index, mut links, depth + 1u32)
+    }
+}
+
+// Lays the document out for the page its text nodes currently name, and appends its commands.
+// Image ids in `cmds` count from `image_base`, so they follow the page's own images.
+priv fn PageTemplates.paint_current(
+    mut t: PageTemplates,
+    image_base: u32,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+    page_index: u32,
+    mut cmds: Vec<DrawCommand>,
+    mut links: Vec<RawLink>,
+    mut warnings: Vec<str>,
+) -> () {
+    let body_id = dom_find_body(t.dom)
+    let state = new_layout_state(
+        std.mem.replace(mut t.dom, empty_dom_tree()),
+        std.mem.replace(mut t.styled, empty_styled_tree()),
+        std.mem.replace(mut ext_images, ImageCache.new()),
+        t.width,
+        t.height,
+    )
+    state.images = std.mem.take(mut t.images)
+    state.image_cache = std.mem.replace(mut t.image_cache, Map.new<str, u32>())
+    let root = layout_element(mut state, mut fonts, body_id, t.width, t.height, "", .None)
+
+    collect_template_links(root, state.extras.view_of(), page_index, mut links, 0u32)
+    for i in 0..state.fixed_boxes.len() {
+        collect_template_links(state.fixed_boxes[i], state.extras.view_of(), page_index, mut links, 0u32)
+    }
+
+    let first = cmds.len()
+    let boxes: Vec<LayoutBox> = [move root]
+    for fb in move state.fixed_boxes { boxes.push(move fb) }
+    paint_children_z_ordered(
+        mut cmds, move boxes, state.styled.pool, state.edges, state.runs, mut state.extras, fonts, state.images.view_of(),
+    )
+    for i in first..cmds.len() {
+        if cmds[i] is DrawCommand.DrawImage { image_id, rect } {
+            cmds[i] = DrawCommand.DrawImage { image_id: image_id + image_base, rect }
+        }
+    }
+
+    report_unresolved_images(state.unresolved, mut warnings)
+    for w in move state.warnings { warnings.push(move w) }
+    ext_images = move state.ext_images
+    t.dom = move state.dom
+    t.styled = move state.styled
+    t.images = move state.images
+    t.image_cache = move state.image_cache
+}
+
+/// Templates that draw nothing.
+pub fn PageTemplates.none() -> PageTemplates {
+    PageTemplates {
+        header: ""
+        footer: ""
+        title: ""
+        width: 0.0
+        height: 0.0
+        margin_top: 0.0
+        margin_bottom: 0.0
+        dom: empty_dom_tree()
+        styled: empty_styled_tree()
+        slots: []
+        numbers: []
+        images: []
+        image_cache: Map.new<str, u32>()
+    }
+}
+
+/// The templates of `options`, ready to paint.
+/// `spec` is the first page's geometry. A page with another size or margins restyles them.
+pub fn PageTemplates.prepare(
+    options: RenderOptions,
+    title: str,
+    spec: ResolvedPageStyle,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+    mut warnings: Vec<str>,
+) -> PageTemplates {
+    let t = PageTemplates.none()
+    if options.has_page_templates() {
+        t.header = options.header_template.clone()
+        t.footer = options.footer_template.clone()
+        t.title = title.clone()
+        t.build(spec, mut fonts, true, mut warnings)
+        // One layout with the numbers still empty, which decodes the images.
+        let no_cmds: Vec<DrawCommand> = []
+        let no_links: Vec<RawLink> = []
+        t.paint_current(0u32, mut fonts, mut ext_images, 0u32, mut no_cmds, mut no_links, mut warnings)
+    }
+    t
+}
+
+priv fn may_need_writer_objects(template: str) -> bool {
+    template.contains("opacity")
+        || template.contains("gradient")
+        || template.contains("Gradient")
+        || template.contains("image/svg")
+}
+
+/// Whether a template may draw an opacity group or a gradient, which the page-by-page writer
+/// cannot. Asked before any of the document is read, so it goes by the template's text: a wrong
+/// yes only costs the streaming.
+pub fn RenderOptions.templates_need_writer_objects(options: RenderOptions) -> bool {
+    may_need_writer_objects(options.header_template) || may_need_writer_objects(options.footer_template)
+}
+
+/// Whether a template may hold a link, asked before a page is written so it keeps room for one.
+pub fn RenderOptions.templates_may_hold_links(options: RenderOptions) -> bool {
+    options.header_template.contains("href") || options.footer_template.contains("href")
+}
+
+/// Appends the header and footer of page `page_num` of `total_pages` to `cmds`, and their links to `links`.
+pub fn PageTemplates.paint(
+    mut t: PageTemplates,
+    spec: ResolvedPageStyle,
+    page_num: u32,
+    total_pages: u32,
+    image_base: u32,
+    mut fonts: FontRegistry,
+    mut cmds: Vec<DrawCommand>,
+    mut links: Vec<RawLink>,
+) -> () {
+    if t.header.is_empty() && t.footer.is_empty() {
+        return
+    }
+    let ignored: Vec<str> = []
+    if spec.width != t.width || spec.height != t.height || spec.margin_top != t.margin_top || spec.margin_bottom != t.margin_bottom {
+        t.build(spec, mut fonts, false, mut ignored)
+    }
+    if t.numbers.len() != total_pages.to_u64() {
+        t.numbers = Vec.with_capacity<(u32, u32)>(total_pages.to_u64())
+        let base = t.dom.text_buf.len()
+        let digits = std.bytes.Bytes.new()
+        for i in 0..total_pages.to_u64() {
+            let start = digits.len()
+            digits.push_u64(i + 1u64)
+            t.numbers.push(((base + start).to_u32(), (digits.len() - start).to_u32()))
+        }
+        t.dom.text_buf.push(digits.into_str_lossy())
+    }
+    for i in 0..t.slots.len() {
+        let slot = t.slots[i]
+        let number = if slot.is_total { total_pages } else { page_num }
+        let (start, len) = t.numbers[(number - 1u32).to_u64()]
+        t.dom.nodes[slot.text_node.to_u64()].data_start = start
+        t.dom.nodes[slot.text_node.to_u64()].data_len = len
+    }
+    let no_images = ImageCache.new()
+    t.paint_current(image_base, mut fonts, mut no_images, page_num - 1u32, mut cmds, mut links, mut ignored)
+}
+
+/// Moves the templates' images after the page's own, for the writer to embed, once every page is painted.
+pub fn PageTemplates.embed_images(mut t: PageTemplates, mut images: Vec<DecodedImage>) -> () {
+    let base = highest_image_id(images.view_of())
+    for img in move std.mem.take(mut t.images) {
+        img.id = img.id + base
+        images.push(move img)
+    }
+}
+
+/// The id a document's images end at, which the templates' own images count on from.
+pub fn highest_image_id(images: [DecodedImage]) -> u32 {
+    let top = 0u32
+    for i in 0..images.len() {
+        top = std.num.max(top, images[i].id)
+    }
+    top
+}

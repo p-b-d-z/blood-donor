@@ -1,0 +1,29 @@
+namespace donor.secure_tests
+
+test "device key, machine seed, vault and kit files are owner-only (0600)" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-secure")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("data")?
+        let ident = donor.identity.create(dir, "m")?
+        let machine_path = donor.identity.identity_path(dir)
+        assert donor.secure.mode_bits(machine_path) == .Some(0o600)
+        donor.vault.initialize(dir, ident.machine_id, donor.model.VaultSecrets {})?
+        assert donor.secure.mode_bits(donor.vault.device_key_path(dir)) == .Some(0o600)
+        assert donor.secure.mode_bits(donor.vault.vault_path(dir)) == .Some(0o600)
+        donor.vault.save_secrets(dir, donor.model.VaultSecrets {})?
+        assert donor.secure.mode_bits(donor.vault.vault_path(dir)) == .Some(0o600)
+        // unlock repairs a device key whose permissions were loosened.
+        std.sys.Fs.write_atomic(donor.vault.device_key_path(dir), std.sys.Fs.read_text(donor.vault.device_key_path(dir))?)?
+        let loose = std.sys.Fs.open(donor.vault.device_key_path(dir), std.sys.OpenHow.Read)?
+        let _ = std.os.fchmod(loose.borrow().raw_fd(), 0o644u32) catch { std.os.Errno { .. } => {} }
+        std.sys.Fs.close_quiet(move loose)
+        assert donor.secure.mode_bits(donor.vault.device_key_path(dir)) == .Some(0o644)
+        let _ = donor.vault.unlock(dir)?
+        assert donor.secure.mode_bits(donor.vault.device_key_path(dir)) == .Some(0o600)
+        // restrict also works on an existing loose file.
+        std.sys.Fs.write_atomic(t.join("loose.txt")?, "x")?
+        assert donor.secure.restrict_private(t.join("loose.txt")?)
+        assert donor.secure.mode_bits(t.join("loose.txt")?) == .Some(0o600)
+    }
+}

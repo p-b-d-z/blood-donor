@@ -1,0 +1,221 @@
+/// Restore engine: verify a signed snapshot, fetch and verify chunks, and write files under a
+/// target directory.
+namespace donor.restore
+
+@derive(Copy, Eq, Show)
+pub enum RestoreError {
+    /// The snapshot's signature does not match the manifest's machine key, or the machine id differs.
+    UntrustedManifest
+    /// A chunk failed to decode or verify, or the file's own hash does not match.
+    Corrupt
+    /// The snapshot tries to write outside the target directory.
+    UnsafePath
+    /// Writing the restored files failed.
+    Io
+}
+
+@derive(Eq, Show)
+pub struct RestoreOptions {
+    pub target: str = ""
+    /// Overwrite existing files. When false, existing files are skipped.
+    pub overwrite: bool = true
+    /// Rebuild symlinks (otherwise they are skipped).
+    pub symlinks: bool = true
+    /// Restore only entries whose root label equals this (empty = every root).
+    pub only_root: str = ""
+    /// Restore only entries equal to or inside this path relative to the root (empty = all).
+    pub only_prefix: str = ""
+    /// When true (the default) files go directly under `target`; otherwise under `target/<root>/`.
+    pub strip_root: bool = true
+}
+
+@derive(Eq, Show)
+pub struct RestoreReport {
+    pub files: u64 = 0
+    pub dirs: u64 = 0
+    pub symlinks: u64 = 0
+    pub bytes: u64 = 0
+    pub skipped: u64 = 0
+    pub chunks: u64 = 0
+    pub errors: Vec<str> = []
+    pub elapsed_ms: u64 = 0
+}
+
+/// Whether a snapshot-relative path stays inside its root: no absolute path, no `..` or `.`
+/// segments, no empty segments and no backslash.
+pub fn safe_rel_path(p: str) -> bool {
+    if p.is_empty() || p.byte(0) == '/' || p.byte(p.len() - 1) == '/' {
+        return false
+    }
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c == 0 || c == '\\' {
+            return false
+        }
+    }
+    for seg in p.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether an entry passes the root/prefix filters in `opts`.
+pub fn selected(e: donor.model.Entry, opts: RestoreOptions) -> bool {
+    if !opts.only_root.is_empty() && e.root != opts.only_root {
+        return false
+    }
+    if !opts.only_prefix.is_empty() {
+        if e.path != opts.only_prefix && !donor.util.is_under(e.path, opts.only_prefix) {
+            return false
+        }
+    }
+    true
+}
+
+/// Destination path for an entry under `opts.target`.
+pub fn destination_path(e: donor.model.Entry, opts: RestoreOptions) -> str {
+    if opts.strip_root {
+        std.path.join(opts.target, e.path)
+    } else {
+        std.path.join(opts.target, "${e.root}/${e.path}")
+    }
+}
+
+/// Restores entries from `snap`. `signer_pub` must be the Ed25519 key of `snap.body.machine_id`
+/// taken from a verified manifest. Every chunk is authenticated against its BLAKE3 id.
+pub fn restore_snapshot(
+    dir: str,
+    snap: donor.model.SignedSnapshot,
+    signer_pub: str,
+    opts: RestoreOptions,
+) -> RestoreReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } fails { donor.store.StoreError, RestoreError } {
+    let start_ns = std.sys.Clock.now()
+    let report = RestoreReport {}
+    if snap.body.machine_id.is_empty() || !donor.manifest.snapshot_signature_ok(snap, signer_pub) {
+        fail .UntrustedManifest
+    }
+    if opts.target.trim().is_empty() {
+        fail RestoreError.Io
+    }
+    let target = std.path.normalize(opts.target)
+    std.sys.Fs.make_dir_all(target) catch { std.sys.IoError { .. } => fail RestoreError.Io }
+
+    for e in snap.body.entries {
+        if !selected(e, opts) {
+            continue
+        }
+        if !safe_rel_path(e.path) || !safe_rel_path(e.root) {
+            fail .UnsafePath
+        }
+        let dest = destination_path(e, opts)
+        match e.kind {
+            .Dir => {
+                std.sys.Fs.make_dir_all(dest) catch {
+                    std.sys.IoError { .. } => {
+                        report.errors.push("${e.root}/${e.path}: cannot create directory")
+                        continue
+                    }
+                }
+                report.dirs += 1
+            }
+            .Symlink => {
+                if !opts.symlinks {
+                    report.skipped += 1
+                    continue
+                }
+                let parent = std.path.parent(dest) ?? ""
+                if !parent.is_empty() {
+                    std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {} }
+                }
+                let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
+                if exists {
+                    if !opts.overwrite {
+                        report.skipped += 1
+                        continue
+                    }
+                    std.sys.Fs.remove(dest) catch {
+                        std.sys.IoError { .. } => {
+                            report.errors.push("${e.root}/${e.path}: cannot replace symlink")
+                            continue
+                        }
+                    }
+                }
+                std.sys.Fs.symlink(e.target, dest) catch {
+                    std.sys.IoError { .. } => {
+                        report.errors.push("${e.root}/${e.path}: cannot create symlink")
+                        continue
+                    }
+                }
+                report.symlinks += 1
+            }
+            .File => {
+                let parent = std.path.parent(dest) ?? ""
+                if !parent.is_empty() {
+                    std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {} }
+                }
+                let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
+                if exists && !opts.overwrite {
+                    report.skipped += 1
+                    continue
+                }
+                // Fetch and authenticate every chunk before touching the destination file.
+                let data = Vec.with_capacity<u8>(e.size)
+                for c in e.chunks {
+                    let key = donor.chunker.chunk_key("", c.hash)
+                    let stored = donor.store.BlobStore.get(key)?
+                    let raw = donor.chunker.decode_chunk(stored, c.hash) catch {
+                        donor.chunker.ChunkError.BadMagic | donor.chunker.ChunkError.BadVersion | donor.chunker.ChunkError.BadCodec | donor.chunker.ChunkError.BadLength | donor.chunker.ChunkError.Corrupt | donor.chunker.ChunkError.HashMismatch => fail .Corrupt,
+                    }
+                    if raw.len() != c.size {
+                        fail .Corrupt
+                    }
+                    data.push_bytes(raw)
+                    report.chunks += 1
+                }
+                if !e.hash.is_empty() && donor.chunker.file_hash_from_chunks(e.chunks) != e.hash {
+                    fail .Corrupt
+                }
+                std.sys.Fs.write_atomic(dest, data) catch {
+                    std.sys.IoError { .. } => {
+                        report.errors.push("${e.root}/${e.path}: write failed")
+                        continue
+                    }
+                }
+                report.files += 1
+                report.bytes += e.size
+            }
+        }
+    }
+    report.elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+    report
+}
+
+/// Fetches a snapshot from the store and verifies it against the machine's manifest key.
+pub fn fetch_verified_snapshot(
+    manifest: donor.model.SignedManifest,
+    snapshot_id: str,
+) -> donor.model.SignedSnapshot needs { donor.store.BlobStore } fails { donor.store.StoreError, RestoreError } {
+    if !donor.manifest.manifest_signature_ok(manifest) {
+        fail .UntrustedManifest
+    }
+    let snap = donor.manifest.get_snapshot("", manifest.body.machine_id, snapshot_id)?
+    if snap.body.machine_id != manifest.body.machine_id {
+        fail .UntrustedManifest
+    }
+    if !donor.manifest.snapshot_signature_ok(snap, manifest.body.ed25519_pub) {
+        fail .UntrustedManifest
+    }
+    snap
+}
+
+/// Looks up a snapshot summary in a manifest by id.
+pub fn find_snapshot_info(manifest: donor.model.ManifestBody, snapshot_id: str) -> Option<donor.model.SnapshotInfo> {
+    for s in manifest.snapshots {
+        if s.id == snapshot_id {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}

@@ -1,0 +1,36 @@
+namespace barcode
+
+/// Bar and space widths of one scanline. Even indexes are light, odd ones dark; the line always
+/// starts and ends light. `at[i]` is where run `i` starts.
+pub struct Runs { width: Vec<i64>, at: Vec<i64> }
+
+pub fn Runs.fill(mut r: Runs, b: Bitmap, line: i64, column: bool) {
+    r.width.clear()
+    r.at.clear()
+    let n = if column { b.h } else { b.w }.to_u64()
+    let stride = if column { b.w.to_u64() } else { 1 }
+    let i = if column { line } else { line * b.w }.to_u64()
+    let bits: [u8] = b.bits
+    // Three neighbouring lines vote on each pixel, which removes speckle.
+    let side = if column { 1 } else { b.w }.to_u64()
+    let lines = if column { b.w } else { b.h }
+    if line == 0 || line + 1 == lines { side = 0 }
+    let current: u8 = 0
+    let start: u64 = 0
+    for k in 0..n {
+        let v = (bits[i - side] + bits[i] + bits[i + side]) / 2
+        if v != current {
+            r.add(start.to_i64(), (k - start).to_i64())
+            start = k
+            current = v
+        }
+        i += stride
+    }
+    r.add(start.to_i64(), (n - start).to_i64())
+    if current == 1 { r.add(n.to_i64(), 0) }
+}
+
+priv fn Runs.add(mut r: Runs, at: i64, width: i64) {
+    r.width.push(width)
+    r.at.push(at)
+}

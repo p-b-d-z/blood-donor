@@ -1,0 +1,36 @@
+Package {
+    name: "donor"
+    version: "0.1.0"
+    entry: "donor.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    ffi: .Some { value: Ffi {
+        symbols: ["donor_*"]
+        linux: Link {
+            c_sources: ["host_icons.c"]
+            c_flags: ["-std=c23"]
+            libs: ["xcb", "dbus-1"]
+        }
+    } }
+    deps: [
+        Dep { name: "ml_kem", source: .Git { url: "https://github.com/wavey-ai/ml-kem-blood.git", tag: "v0.2.0" }, caps: [.Random] }
+        Dep { name: "blood_icons", source: .Git { url: "https://github.com/decocereus/blood-icons.git", tag: "v0.1.1" } }
+        Dep { name: "aws", source: .Git { url: "https://github.com/adonm/blood-aws.git", tag: "v0.2.3" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "bloodpdf", source: .Path { path: "vendor/bloodpdf" }, caps: [] }
+        Dep { name: "bqr", source: .Path { path: "vendor/bqr" }, caps: [] }
+        Dep { name: "barcode", source: .Path { path: "vendor/barcode" }, caps: [] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

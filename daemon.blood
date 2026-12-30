@@ -1,0 +1,405 @@
+/// Background daemon: runs scheduled backups and continuous/delayed sync in one user process,
+/// supervised by systemd. The daemon is the only writer of `daemon-status.json`; operations
+/// themselves take `dispatch`'s shared operation lock so manual UI/CLI runs never overlap it.
+namespace donor.daemon
+
+pub const STATUS_VERSION: u64 = 1
+pub const STATUS_LEAF: str = "daemon-status.json"
+
+/// Persisted daemon health/Runtime snapshot (`<data_dir>/daemon-status.json`). The UI and
+/// `donor-cli daemon-status` read it even when the service is stopped.
+@derive(Eq, Show, std.Json)
+pub struct DaemonStatus {
+    pub version: u64 = STATUS_VERSION
+    pub machine_id: str = ""
+    pub running: bool = false
+    pub pid: u32 = 0
+    pub started_at: i64 = 0
+    pub updated_at: i64 = 0
+    pub last_backup_at: i64 = 0
+    pub last_backup_attempt_at: i64 = 0
+    pub last_backup_error: str = ""
+    pub next_backup_at: i64 = 0
+    pub backup_failures: u64 = 0
+    pub next_backup_retry_at: i64 = 0
+    pub last_snapshot_id: str = ""
+    pub last_sync_at: i64 = 0
+    pub last_sync_attempt_at: i64 = 0
+    pub last_sync_error: str = ""
+    pub next_sync_at: i64 = 0
+    pub sync_failures: u64 = 0
+    pub next_sync_retry_at: i64 = 0
+    pub sync_synced_fingerprint: str = ""
+    pub sync_pending_fingerprint: str = ""
+    pub sync_pending_since: i64 = 0
+    pub conflict_count: u64 = 0
+    pub last_sync_pushed: u64 = 0
+    pub last_sync_pulled: u64 = 0
+    pub last_sync_conflicts: u64 = 0
+    pub watcher_active: bool = false
+    pub watch_dirs: u64 = 0
+}
+
+/// In-memory loop state: persisted status, the next fingerprint check/reconcile time and the
+/// inotify watcher (inactive by default; tests and non-Linux hosts fall back to polling).
+pub struct DaemonRuntime {
+    pub status: DaemonStatus = DaemonStatus {}
+    pub next_sync_check_at: i64 = 0
+    pub next_sync_reconcile_at: i64 = 0
+    pub watcher: donor.watcher.Watcher = donor.watcher.Watcher {}
+}
+
+pub fn status_path(dir: str) -> str {
+    std.path.join(dir, STATUS_LEAF)
+}
+
+pub fn load_status(dir: str) -> DaemonStatus needs { std.sys.Fs } {
+    let empty = DaemonStatus {}
+    let text = std.sys.Fs.read_text(status_path(dir)) catch { _ => return empty }
+    let st = std.json.decode<DaemonStatus>(text) ?? return empty
+    if st.version != STATUS_VERSION {
+        return empty
+    }
+    st
+}
+
+/// Saves status atomically; failures return false so callers can keep running.
+pub fn save_status(dir: str, st: DaemonStatus) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { _ => return false }
+    std.sys.Fs.write_atomic(status_path(dir), std.json.encode(st)) catch { _ => return false }
+    true
+}
+
+pub fn load_runtime(dir: str) -> DaemonRuntime needs { std.sys.Fs } {
+    let rt = DaemonRuntime { status: load_status(dir) }
+    rt.next_sync_check_at = 0
+    rt.next_sync_reconcile_at = 0
+    rt
+}
+
+/// Whether `pid` names a live process (signal 0 probe).
+pub fn pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// Acquires the singleton daemon lock (`<dir>/.daemon.lock`) without waiting. The lock is held
+/// for the daemon's whole lifetime and released automatically by the kernel if it crashes.
+pub fn try_acquire_daemon_lock(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .None }
+    std.sys.Fs.try_lock_path(std.path.join(dir, "daemon"), .Exclusive) catch { _ => return .None }
+}
+
+fn local_offset(now_ns: i64) -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: now_ns }) catch { _ => 0 }
+}
+
+fn sync_poll_ns(cfg: donor.model.MachineConfig) -> i64 {
+    (donor.schedule.sync_poll_secs(cfg.schedule.sync) * 1000u64).to_i64() * 1_000_000i64
+}
+
+fn sync_settle_ns(cfg: donor.model.MachineConfig) -> i64 {
+    (donor.schedule.sync_settle_secs(cfg.schedule.sync) * 1000u64).to_i64() * 1_000_000i64
+}
+
+fn sync_pull_ns(cfg: donor.model.MachineConfig) -> i64 {
+    (donor.schedule.sync_pull_interval_secs(cfg.schedule.sync) * 1000u64).to_i64() * 1_000_000i64
+}
+
+fn next_sync_at(cfg: donor.model.MachineConfig, st: DaemonStatus, last_sync_at: i64, now_ns: i64) -> i64 {
+    if cfg.schedule.sync.frequency == .Manual || cfg.sync.enabled.len() == 0 {
+        return 0
+    }
+    let pending = st.sync_pending_since > 0 && !st.sync_pending_fingerprint.is_empty()
+    let candidate: i64 = if pending {
+        let settle = sync_settle_ns(cfg)
+        let due = st.sync_pending_since + settle
+        if due <= now_ns { now_ns } else { due }
+    } else {
+        let iv = sync_pull_ns(cfg)
+        let due = if last_sync_at <= 0 { now_ns } else { last_sync_at + iv }
+        if due <= now_ns { now_ns } else { due }
+    }
+    if st.next_sync_retry_at > candidate { st.next_sync_retry_at } else { candidate }
+}
+
+/// Runs one daemon planning pass at `now_ns`: performs a due backup and/or sync, updates status
+/// and next-run timestamps, and returns whether an operation ran. Exposed for tests and
+/// `donor-cli daemon --once`.
+pub fn tick(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+    mut rt: DaemonRuntime,
+    now_ns: i64,
+) -> bool needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    let did_work = false
+    if rt.status.machine_id != cfg.machine_id {
+        rt.status.machine_id = cfg.machine_id.clone()
+    }
+    let tz = local_offset(now_ns)
+
+    // ── backup schedule ──────────────────────────────────────────────────────
+    let st0 = donor.state.load(dir, cfg.machine_id)
+    if donor.model.does_backups(cfg) && donor.schedule.backup_due(cfg.schedule.backup, st0.last_backup_at, now_ns, tz) {
+        if now_ns >= rt.status.next_backup_retry_at {
+            rt.status.last_backup_attempt_at = now_ns
+            let (ok, rep, msg) = donor.dispatch.backup_with_reason(dir, cfg, ident, "scheduled")
+            if ok {
+                let st_after = donor.state.load(dir, cfg.machine_id)
+                rt.status.last_backup_at = st_after.last_backup_at
+                rt.status.last_snapshot_id = rep.snapshot_id.clone()
+                rt.status.last_backup_error = ""
+                rt.status.backup_failures = 0
+                rt.status.next_backup_retry_at = 0
+            } else {
+                rt.status.backup_failures += 1
+                rt.status.last_backup_error = msg
+                let backoff: i64 = (donor.schedule.backoff_secs(rt.status.backup_failures) * 1000u64).to_i64() * 1_000_000i64
+                rt.status.next_backup_retry_at = now_ns + backoff
+            }
+            did_work = true
+        }
+    }
+
+    // ── sync schedule ────────────────────────────────────────────────────────
+    let sync_on = cfg.schedule.sync.frequency != .Manual && cfg.sync.enabled.len() > 0
+    if sync_on {
+        donor.watcher.ensure(mut rt.watcher, cfg, dir)
+        let watched = rt.watcher.active
+        rt.status.watcher_active = watched
+        rt.status.watch_dirs = rt.watcher.watch_count
+        let saw_event = if watched { donor.watcher.drain(mut rt.watcher) } else { false }
+        let poll_ns = sync_poll_ns(cfg)
+        let settle_ns = sync_settle_ns(cfg)
+        let reconcile_ns = (donor.schedule.sync_reconcile_secs(cfg.schedule.sync) * 1000u64).to_i64() * 1_000_000i64
+        let pending_local = rt.status.sync_pending_since > 0 && !rt.status.sync_pending_fingerprint.is_empty()
+        let reconcile_due = rt.next_sync_reconcile_at <= 0 || now_ns >= rt.next_sync_reconcile_at
+        let check_due = if watched {
+            saw_event || (rt.next_sync_check_at > 0 && now_ns >= rt.next_sync_check_at) || reconcile_due
+        } else {
+            rt.next_sync_check_at <= 0 || now_ns >= rt.next_sync_check_at
+        }
+        let st1 = donor.state.load(dir, cfg.machine_id)
+        let first_sync = rt.status.sync_synced_fingerprint.is_empty() && st1.last_sync_at <= 0
+        let changed = false
+        let pending = pending_local
+        let settle_due = false
+        let fp = ""
+        if check_due {
+            fp = donor.scan.sync_fingerprint(cfg, dir)
+            changed = fp != rt.status.sync_synced_fingerprint
+            // Track how long the current local fingerprint has been stable.
+            if changed {
+                if rt.status.sync_pending_fingerprint != fp || rt.status.sync_pending_since == 0 {
+                    rt.status.sync_pending_fingerprint = fp.clone()
+                    rt.status.sync_pending_since = now_ns
+                    did_work = true
+                }
+            } else if !rt.status.sync_pending_fingerprint.is_empty() || rt.status.sync_pending_since != 0 {
+                rt.status.sync_pending_fingerprint = ""
+                rt.status.sync_pending_since = 0
+                did_work = true
+            }
+            pending = rt.status.sync_pending_since > 0 && rt.status.sync_pending_fingerprint == fp
+            settle_due = pending && now_ns - rt.status.sync_pending_since >= settle_ns
+        }
+        let pull_due = donor.schedule.sync_pull_due(cfg.schedule.sync, st1.last_sync_at, now_ns)
+        // First sync on a machine that has never synced runs immediately. After that, while
+        // local changes are still settling, do not start a sync that could capture a
+        // half-written file; wait for the settle window first.
+        let due = if check_due {
+            if first_sync {
+                true
+            } else if changed {
+                settle_due
+            } else {
+                settle_due || pull_due
+            }
+        } else {
+            // Inotify saw no local event; only remote pulls need to wake sync. Local metadata is
+            // rescanned on the reconcile timer/events.
+            pull_due && !pending_local
+        }
+
+        let sync_ran_now = false
+        if due && now_ns >= rt.status.next_sync_retry_at {
+            sync_ran_now = true
+            rt.status.last_sync_attempt_at = now_ns
+            let (ok, rep, msg) = donor.dispatch.sync(dir, cfg, ident)
+            if ok {
+                let st_after = donor.state.load(dir, cfg.machine_id)
+                rt.status.last_sync_at = st_after.last_sync_at
+                rt.status.last_sync_error = ""
+                rt.status.sync_failures = 0
+                rt.status.next_sync_retry_at = 0
+                // Recompute after the run: a remote pull rewrites local files.
+                rt.status.sync_synced_fingerprint = donor.scan.sync_fingerprint(cfg, dir)
+                rt.status.sync_pending_fingerprint = ""
+                rt.status.sync_pending_since = 0
+                rt.status.conflict_count = st_after.conflicts.len()
+                rt.status.last_sync_pushed = rep.pushed
+                rt.status.last_sync_pulled = rep.pulled
+                rt.status.last_sync_conflicts = rep.conflicts
+            } else {
+                rt.status.sync_failures += 1
+                rt.status.last_sync_error = msg
+                let backoff: i64 = (donor.schedule.backoff_secs(rt.status.sync_failures) * 1000u64).to_i64() * 1_000_000i64
+                rt.status.next_sync_retry_at = now_ns + backoff
+            }
+            did_work = true
+            rt.next_sync_check_at = 0
+            rt.next_sync_reconcile_at = now_ns + reconcile_ns
+        }
+
+        let retry_wait = (sync_ran_now && !rt.status.last_sync_error.is_empty())
+            || (due && now_ns < rt.status.next_sync_retry_at)
+        if retry_wait {
+            let remaining = rt.status.next_sync_retry_at - now_ns
+            let step = if remaining < poll_ns { remaining } else { poll_ns }
+            let min_step: i64 = 250_000_000i64
+            let jump = if step < min_step { min_step } else { step }
+            rt.next_sync_check_at = now_ns + jump
+        } else if !sync_ran_now {
+            if pending && !settle_due {
+                let settle_at = rt.status.sync_pending_since + settle_ns
+                let remaining = settle_at - now_ns
+                let step = if remaining <= 0 {
+                    poll_ns
+                } else if remaining < poll_ns {
+                    remaining
+                } else {
+                    poll_ns
+                }
+                let min_step: i64 = 250_000_000i64
+                rt.next_sync_check_at = now_ns + (if step < min_step { min_step } else { step })
+            } else if watched {
+                rt.next_sync_check_at = 0
+                if reconcile_due || rt.next_sync_reconcile_at <= 0 {
+                    rt.next_sync_reconcile_at = now_ns + reconcile_ns
+                }
+            } else {
+                rt.next_sync_check_at = now_ns + poll_ns
+            }
+        }
+    } else {
+        if rt.watcher.active || rt.watcher.fd >= 0i32 || rt.watcher.ep >= 0i32 {
+            donor.watcher.close(mut rt.watcher)
+        }
+        rt.next_sync_check_at = 0
+        rt.next_sync_reconcile_at = 0
+        rt.status.watcher_active = false
+        rt.status.watch_dirs = 0
+    }
+
+    // ── next-run timestamps for status/UI ────────────────────────────────────
+    let stf = donor.state.load(dir, cfg.machine_id)
+    let backup_on = donor.model.does_backups(cfg) && cfg.schedule.backup.mode != .Manual
+    if backup_on {
+        let next = donor.schedule.next_backup_at(cfg.schedule.backup, stf.last_backup_at, now_ns, tz)
+        rt.status.next_backup_at = if rt.status.next_backup_retry_at > next { rt.status.next_backup_retry_at } else { next }
+    } else {
+        rt.status.next_backup_at = 0
+    }
+    rt.status.next_sync_at = next_sync_at(cfg, rt.status, stf.last_sync_at, now_ns)
+    did_work
+}
+
+/// Foreground daemon loop (systemd `Type=simple`). Catches SIGTERM/SIGINT for a clean status
+/// update, reloads config every couple of seconds, and wakes at least once per second (or
+/// immediately on a signal) to run due schedule work.
+pub fn run_forever(dir: str) -> u8 needs {
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals,
+    std.sys.Stdio, std.sys.Env, std.tasks.Tasks, http.HostLookup, tls.Tls
+} {
+    let lock_opt = try_acquire_daemon_lock(dir)
+    let .Some(lock) = lock_opt else {
+        std.sys.Stdio.eprintln("donor: daemon is already running (or the data directory cannot be locked)")
+        return 1u8
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) catch {
+        _ => {
+            std.sys.Stdio.eprintln("donor: cannot watch process signals")
+            return 1u8
+        }
+    }
+    defer {
+        std.sys.Signals.close(move watcher) catch { _ => {} }
+    }
+
+    let rt = load_runtime(dir)
+    let start_now = std.sys.Clock.wall().ns
+    rt.status.version = STATUS_VERSION
+    rt.status.running = true
+    rt.status.pid = std.sys.Process.pid()
+    rt.status.started_at = start_now
+    rt.status.updated_at = start_now
+    let _ = save_status(dir, rt.status.clone())
+    std.sys.Stdio.eprintln("donor: daemon started (pid ${rt.status.pid}) in $dir")
+
+    let cfg_opt: Option<donor.model.MachineConfig> = .None
+    let ident_opt: Option<donor.model.Identity> = .None
+    let next_reload: i64 = 0
+    let last_save: i64 = 0
+    let stop = false
+
+    while !stop {
+        let now = std.sys.Clock.wall().ns
+        if now >= next_reload || cfg_opt is .None {
+            next_reload = now + 2_000_000_000i64
+            if donor.config.try_load(dir) is .Some(cfg) {
+                let loaded_ident: donor.model.Identity = donor.identity.load(dir) catch { _ => donor.model.Identity {} }
+                if !loaded_ident.machine_id.is_empty() {
+                    cfg_opt = .Some(cfg)
+                    ident_opt = .Some(loaded_ident)
+                }
+            } else {
+                cfg_opt = .None
+            }
+        }
+        if cfg_opt is .Some(cfg) && ident_opt is .Some(ident) {
+            let did = tick(dir, cfg, ident, mut rt, now)
+            if did {
+                last_save = 0
+            }
+        }
+        if last_save == 0 || now - last_save >= 10_000_000_000i64 {
+            rt.status.updated_at = now
+            let _ = save_status(dir, rt.status.clone())
+            last_save = now
+        }
+        let slice_ns: u64 = if rt.watcher.active { 250_000_000u64 } else { 1_000_000_000u64 }
+        let sig: Option<std.sys.Signal> = std.sys.Signals.wait(watcher, std.Option.Some(slice_ns)) catch {
+            _ => std.Option.None
+        }
+        match sig {
+            .Some(.Term) | .Some(.Int) => {
+                stop = true
+            },
+            .Some(.Hup) => {
+                next_reload = 0
+            },
+            _ => {},
+        }
+    }
+
+    donor.watcher.close(mut rt.watcher)
+    let end_now = std.sys.Clock.wall().ns
+    rt.status.running = false
+    rt.status.pid = 0
+    rt.status.watcher_active = false
+    rt.status.watch_dirs = 0
+    rt.status.updated_at = end_now
+    let _ = save_status(dir, rt.status.clone())
+    std.sys.Stdio.eprintln("donor: daemon stopped")
+    0u8
+}

@@ -1,0 +1,241 @@
+/// End-to-end backup benchmarks on real files and a real (directory) store: compares chunking
+/// and compression options cold (fresh state), warm (nothing changed) and restore time.
+namespace donor.benchrun
+
+@derive(Eq, Show)
+pub struct BenchCase {
+    pub label: str = ""
+    pub options: donor.model.BackupOptions = donor.model.BackupOptions {}
+}
+
+pub fn cases() -> Vec<BenchCase> {
+    [
+        BenchCase { label: "fixed 256K · zstd", options: donor.model.BackupOptions { chunking: .Fixed, fixed_chunk_size: 262144, compression: .Zstd } },
+        BenchCase { label: "fixed 1M · zstd", options: donor.model.BackupOptions { chunking: .Fixed, fixed_chunk_size: 1048576, compression: .Zstd } },
+        BenchCase { label: "fixed 4M · zstd", options: donor.model.BackupOptions { chunking: .Fixed, fixed_chunk_size: 4194304, compression: .Zstd } },
+        BenchCase { label: "cdc 64K/256K/1M · zstd", options: donor.model.BackupOptions { chunking: .FastCdc, cdc_min: 65536, cdc_avg: 262144, cdc_max: 1048576, compression: .Zstd } },
+        BenchCase { label: "cdc 256K/1M/4M · zstd", options: donor.model.BackupOptions { chunking: .FastCdc, cdc_min: 262144, cdc_avg: 1048576, cdc_max: 4194304, compression: .Zstd } },
+        BenchCase { label: "cdc 256K/1M/4M · none", options: donor.model.BackupOptions { chunking: .FastCdc, cdc_min: 262144, cdc_avg: 1048576, cdc_max: 4194304, compression: .None } },
+        BenchCase { label: "fixed 1M · none", options: donor.model.BackupOptions { chunking: .Fixed, fixed_chunk_size: 1048576, compression: .None } },
+    ]
+}
+
+/// Writes a deterministic ~32 MiB corpus: text and binary files plus many small files.
+pub fn make_corpus(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let total: u64 = 0
+    // 4 MiB text documents (compressible).
+    for i in 0..4u64 {
+        let data = donor.bench.text_data(4 * 1024 * 1024, 1000 + i * 17)
+        let path = std.path.join(root, "docs/report-$i.txt")
+        std.sys.Fs.make_dir_all(std.path.join(root, "docs"))?
+        std.sys.Fs.write(path, data)?
+        total += 4 * 1024 * 1024
+    }
+    // 4 MiB incompressible media blobs.
+    for i in 0..4u64 {
+        let data = donor.bench.binary_data(4 * 1024 * 1024, 2000 + i * 31)
+        std.sys.Fs.make_dir_all(std.path.join(root, "media"))?
+        std.sys.Fs.write(std.path.join(root, "media/clip-$i.bin"), data)?
+        total += 4 * 1024 * 1024
+    }
+    // Many small source files.
+    for i in 0..48u64 {
+        let size = 2048 + (i % 9) * 1024
+        let data = donor.bench.text_data(size, 3000 + i * 13)
+        let dir = std.path.join(root, "src/pkg-${i % 6}")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(std.path.join(dir, "file-$i.blood"), data)?
+        total += size
+    }
+    total
+}
+
+fn make_cfg(corpus: str, bucket: str, opts: donor.model.BackupOptions) -> donor.model.MachineConfig {
+    let cfg = donor.model.MachineConfig { machine_id: "m_bench", name: "bench", mode: .Backup, onboarded: true }
+    cfg.sources = [donor.model.SourceRef { label: "corpus", path: corpus.clone() }]
+    cfg.destination = donor.model.Destination { name: "bench-bucket", kind: .LocalFolder, prefix: bucket.clone() }
+    cfg.backup = opts
+    cfg
+}
+
+struct Row {
+    label: str = ""
+    cold_ms: f64 = 0.0
+    warm_ms: f64 = 0.0
+    stored_bytes: u64 = 0
+    raw_bytes: u64 = 0
+    chunks: u64 = 0
+    warm_new_chunks: u64 = 0
+    shift_ms: f64 = 0.0
+    shift_new_bytes: u64 = 0
+    shift_new_chunks: u64 = 0
+}
+
+fn fmt1(v: f64) -> str {
+    let tenths = (v * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+fn pct(n: u64, d: u64) -> f64 {
+    if d == 0 {
+        return 0.0
+    }
+    n.to_f64() * 100.0 / d.to_f64()
+}
+
+/// Runs the comparison and prints the table. `corpus` empty generates a synthetic corpus.
+pub fn run_cli(corpus_arg: str) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    let tmp = std.r#test.TempDir.with_prefix("donor-bench") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("donor: cannot create a temporary directory")
+            return 1
+        }
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let corpus = if corpus_arg.is_empty() {
+        tmp.join("corpus") ?? ""
+    } else {
+        std.path.normalize(corpus_arg)
+    }
+    let exists = std.sys.Fs.exists(corpus) catch { _ => false }
+    if !exists {
+        make_corpus(corpus) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("donor: cannot create the synthetic corpus")
+                return 1
+            }
+        }
+        out_line("corpus: generated synthetic 32 MiB mix (text, binary, small files) in $corpus")
+    } else {
+        out_line("corpus: $corpus")
+    }
+    out_line("")
+    out_line("variant                        cold ms    MB/s   stored   ratio chunks  warm ms  warm new  shift ms  shift new")
+    out_line("----------------------------------------------------------------------------------------------------------------")
+    let rows: Vec<Row> = []
+    let idx: u64 = 0
+    for c in cases() {
+        idx += 1
+        let data_dir = tmp.join("data-$idx") ?? ""
+        let bucket = tmp.join("bucket-$idx") ?? ""
+        let ident = donor.identity.create(data_dir, "bench-$idx") catch {
+            _ => {
+                std.sys.Stdio.eprintln("donor: cannot create benchmark state")
+                return 1
+            }
+        }
+        let cfg = make_cfg(corpus, bucket, c.options)
+        // cold
+        let t0 = std.sys.Clock.now()
+        let (ok, rep, msg) = donor.dispatch.backup(data_dir, cfg, ident)
+        let cold_ns = std.sys.Clock.now() - t0
+        if !ok {
+            std.sys.Stdio.eprintln("donor: benchmark ${c.label} failed: $msg")
+            return 1
+        }
+        // warm (no changes)
+        let t1 = std.sys.Clock.now()
+        let (ok2, rep2, _) = donor.dispatch.backup(data_dir, cfg, ident)
+        let warm_ns = std.sys.Clock.now() - t1
+        if !ok2 {
+            std.sys.Stdio.eprintln("donor: warm benchmark ${c.label} failed")
+            return 1
+        }
+        let cold_ms = cold_ns.to_f64() / 1_000_000.0
+        let mbps = if cold_ns == 0 { 0.0 } else { rep.total_bytes.to_f64() * 1000.0 / cold_ns.to_f64() }
+        let ratio = pct(rep.new_bytes, rep.total_bytes)
+        // Shift scenario: insert text near the start of one 4 MiB document and back up again.
+        let doc_path = std.path.join(corpus, "docs/report-0.txt")
+        let original = std.sys.Fs.read(doc_path) catch { _ => [] }
+        let shifted = Vec.with_capacity<u8>(original.len() + 512)
+        shifted.push_bytes(std.bytes.of_str("inserted preface line for the shift benchmark\n"))
+        shifted.push_bytes(std.bytes.of_str("second inserted line to move every boundary after it\n"))
+        shifted.push_bytes(original)
+        let _ = std.sys.Fs.write(doc_path, shifted) catch { _ => {} }
+        let t3 = std.sys.Clock.now()
+        let (ok3, rep3, _) = donor.dispatch.backup(data_dir, cfg, ident)
+        let shift_ns = std.sys.Clock.now() - t3
+        let _ = std.sys.Fs.write(doc_path, original) catch { _ => {} }
+        if !ok3 {
+            std.sys.Stdio.eprintln("donor: shift benchmark ${c.label} failed")
+            return 1
+        }
+        let line = pad(c.label, 29)
+        line.push(pad(fmt1(cold_ms), 9))
+        line.push(pad(fmt1(mbps), 8))
+        line.push(pad(donor.util.format_bytes(rep.new_bytes), 10))
+        line.push(pad("${fmt1(ratio)}%", 8))
+        line.push(pad("${rep.new_chunks}", 7))
+        line.push(pad(fmt1(warm_ns.to_f64() / 1_000_000.0), 9))
+        line.push(pad("${rep2.new_chunks}", 10))
+        line.push(pad(fmt1(shift_ns.to_f64() / 1_000_000.0), 10))
+        line.push(pad(donor.util.format_bytes(rep3.new_bytes), 11))
+        out_line(line)
+        rows.push(Row {
+            label: c.label.clone()
+            cold_ms
+            warm_ms: warm_ns.to_f64() / 1_000_000.0
+            stored_bytes: rep.new_bytes
+            raw_bytes: rep.total_bytes
+            chunks: rep.new_chunks
+            warm_new_chunks: rep2.new_chunks
+            shift_ms: shift_ns.to_f64() / 1_000_000.0
+            shift_new_bytes: rep3.new_bytes
+            shift_new_chunks: rep3.new_chunks
+        })
+        // Time a restore of the newest snapshot on the default CDC+zstd case.
+        if c.label.starts_with("cdc 256K/1M/4M · zstd") {
+            let target = tmp.join("restore-$idx") ?? ""
+            let opts = donor.restore.RestoreOptions { target: target.clone() }
+            let t2 = std.sys.Clock.now()
+            let (rok, rrep, rmsg) = donor.dispatch.restore(data_dir, cfg, ident, cfg.machine_id, rep.snapshot_id, opts)
+            let rns = std.sys.Clock.now() - t2
+            if rok {
+                let rmbps = if rns == 0 { 0.0 } else { rrep.bytes.to_f64() * 1000.0 / rns.to_f64() }
+                out_line("restore (${c.label}): ${fmt1(rns.to_f64() / 1_000_000.0)} ms, ${fmt1(rmbps)} MB/s, ${rrep.files} files, ${rrep.chunks} chunks")
+            } else {
+                out_line("restore failed: $rmsg")
+            }
+        }
+    }
+    out_line("")
+    // Recommend the cold-fastest option whose stored size is within 10% of the smallest.
+    let smallest = rows[0].stored_bytes
+    for r in rows {
+        if r.stored_bytes < smallest {
+            smallest = r.stored_bytes
+        }
+    }
+    let best = ""
+    let best_ms = 0.0
+    for r in rows {
+        let within = r.stored_bytes.to_f64() <= smallest.to_f64() * 1.10
+        if within && (best.is_empty() || r.cold_ms < best_ms) {
+            best = r.label.clone()
+            best_ms = r.cold_ms
+        }
+    }
+    if !best.is_empty() {
+        out_line("fastest within 10% of the smallest store: $best (${fmt1(best_ms)} ms cold)")
+    }
+    let _ = smallest
+    0
+}
+
+fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    if out.len() > width {
+        let v: view str = out[0..width]
+        v.to_owned()
+    } else {
+        out
+    }
+}
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$s\n") catch { _ => {} }
+}

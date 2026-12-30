@@ -1,0 +1,3798 @@
+namespace bloodpdf
+
+// ============================================================================
+// bloodpdf v1.0.0 — Canonical Shared Types & Interfaces (caps: [], zero unsafe)
+// Coordinate convention:
+//   - All layout, SVG, and PageDisplayList coordinates are in PDF points (1px = 0.75pt)
+//     in top-down page space: origin (0, 0) at top-left, +X right, +Y down.
+//   - `pdf.blood` handles the Y-axis flip to PDF bottom-left space (pdf_y = page_height - y).
+// ============================================================================
+
+pub const BLOODPDF_VERSION: str = "1.4.0"
+pub const BLOODPDF_CREATOR: str = "bloodpdf 1.4.0"
+pub const BLOODPDF_PRODUCER: str = "bloodpdf 1.4.0 (Pure Blood)"
+
+// Standard page dimensions in PDF points (1 in = 72 pt, 1 mm = 2.834645669 pt)
+pub const PAGE_A4_WIDTH: f64 = 595.28
+pub const PAGE_A4_HEIGHT: f64 = 841.89
+pub const PAGE_LETTER_WIDTH: f64 = 612.0
+pub const PAGE_LETTER_HEIGHT: f64 = 792.0
+pub const PAGE_LEGAL_WIDTH: f64 = 612.0
+pub const PAGE_LEGAL_HEIGHT: f64 = 1008.0
+
+pub struct PdfError {
+    pub message: str
+}
+
+// ============================================================================
+// Geometry & Color Primitives
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 255 }
+}
+
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+pub fn Color.transparent() -> Color {
+    Color { r: 0, g: 0, b: 0, a: 0 }
+}
+
+pub fn Color.black() -> Color {
+    Color { r: 0, g: 0, b: 0, a: 255 }
+}
+
+pub fn Color.white() -> Color {
+    Color { r: 255, g: 255, b: 255, a: 255 }
+}
+
+pub fn Color.is_transparent(c: Color) -> bool {
+    c.a == 0
+}
+
+pub fn Color.alpha_f64(c: Color) -> f64 {
+    c.a.to_f64() / 255.0
+}
+
+@derive(Copy)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy)
+pub struct Rect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+pub fn Rect.zero() -> Rect {
+    Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+@derive(Copy)
+pub struct EdgeValues {
+    pub top: f64
+    pub right: f64
+    pub bottom: f64
+    pub left: f64
+}
+
+pub fn EdgeValues.zero() -> EdgeValues {
+    EdgeValues { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+}
+
+pub fn EdgeValues.uniform(v: f64) -> EdgeValues {
+    EdgeValues { top: v, right: v, bottom: v, left: v }
+}
+
+// Bitmask constants for CornerRadii.pct_mask (1 = value is percentage of box width/height)
+pub const RADII_PCT_TL_X: u8 = 1u8
+pub const RADII_PCT_TR_X: u8 = 2u8
+pub const RADII_PCT_BR_X: u8 = 4u8
+pub const RADII_PCT_BL_X: u8 = 8u8
+pub const RADII_PCT_TL_Y: u8 = 16u8
+pub const RADII_PCT_TR_Y: u8 = 32u8
+pub const RADII_PCT_BR_Y: u8 = 64u8
+pub const RADII_PCT_BL_Y: u8 = 128u8
+
+@derive(Copy)
+pub struct CornerRadii {
+    pub tl: f64
+    pub tr: f64
+    pub br: f64
+    pub bl: f64
+    // Vertical corner radii for elliptical border-radius (< 0.0 means circular: ry = rx)
+    pub tl_y: f32 = -1.0f32
+    pub tr_y: f32 = -1.0f32
+    pub br_y: f32 = -1.0f32
+    pub bl_y: f32 = -1.0f32
+    // Bitmask of RADII_PCT_* flags (bits 0..3 = X pct, bits 4..7 = Y pct)
+    pub pct_mask: u8 = 0u8
+}
+
+pub fn CornerRadii.zero() -> CornerRadii {
+    CornerRadii { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 }
+}
+
+pub fn CornerRadii.uniform(r: f64) -> CornerRadii {
+    CornerRadii { tl: r, tr: r, br: r, bl: r }
+}
+
+pub fn CornerRadii.elliptical(
+    tl_x: f64, tr_x: f64, br_x: f64, bl_x: f64,
+    tl_y: f64, tr_y: f64, br_y: f64, bl_y: f64
+) -> CornerRadii {
+    CornerRadii {
+        tl: tl_x, tr: tr_x, br: br_x, bl: bl_x,
+        tl_y: tl_y.to_f32(), tr_y: tr_y.to_f32(), br_y: br_y.to_f32(), bl_y: bl_y.to_f32()
+    }
+}
+
+pub fn CornerRadii.with_pct(
+    tl_x: f64, tr_x: f64, br_x: f64, bl_x: f64,
+    tl_y: f64, tr_y: f64, br_y: f64, bl_y: f64,
+    pct_mask: u8
+) -> CornerRadii {
+    CornerRadii {
+        tl: tl_x, tr: tr_x, br: br_x, bl: bl_x,
+        tl_y: tl_y.to_f32(), tr_y: tr_y.to_f32(), br_y: br_y.to_f32(), bl_y: bl_y.to_f32(),
+        pct_mask
+    }
+}
+
+pub fn CornerRadii.is_zero(c: CornerRadii) -> bool {
+    let tl_z = c.tl <= 0.0 || c.tl_y == 0.0f32
+    let tr_z = c.tr <= 0.0 || c.tr_y == 0.0f32
+    let br_z = c.br <= 0.0 || c.br_y == 0.0f32
+    let bl_z = c.bl <= 0.0 || c.bl_y == 0.0f32
+    tl_z && tr_z && br_z && bl_z
+}
+
+pub fn CornerRadii.has_pct(c: CornerRadii) -> bool {
+    c.pct_mask != 0u8
+}
+
+pub fn CornerRadii.resolve(c: CornerRadii, w: f64, h: f64) -> CornerRadii {
+    let tl_x_pct = (c.pct_mask & RADII_PCT_TL_X) != 0u8
+    let tr_x_pct = (c.pct_mask & RADII_PCT_TR_X) != 0u8
+    let br_x_pct = (c.pct_mask & RADII_PCT_BR_X) != 0u8
+    let bl_x_pct = (c.pct_mask & RADII_PCT_BL_X) != 0u8
+    let tl_y_pct = (c.pct_mask & RADII_PCT_TL_Y) != 0u8
+    let tr_y_pct = (c.pct_mask & RADII_PCT_TR_Y) != 0u8
+    let br_y_pct = (c.pct_mask & RADII_PCT_BR_Y) != 0u8
+    let bl_y_pct = (c.pct_mask & RADII_PCT_BL_Y) != 0u8
+
+    let rx_tl = if tl_x_pct { (c.tl / 100.0) * w } else { c.tl }
+    let rx_tr = if tr_x_pct { (c.tr / 100.0) * w } else { c.tr }
+    let rx_br = if br_x_pct { (c.br / 100.0) * w } else { c.br }
+    let rx_bl = if bl_x_pct { (c.bl / 100.0) * w } else { c.bl }
+
+    let ty_f = c.tl_y.to_f64()
+    let try_f = c.tr_y.to_f64()
+    let bry_f = c.br_y.to_f64()
+    let bly_f = c.bl_y.to_f64()
+
+    let ry_tl = if ty_f < 0.0 {
+        if tl_x_pct { (c.tl / 100.0) * h } else { c.tl }
+    } else if tl_y_pct {
+        (ty_f / 100.0) * h
+    } else {
+        ty_f
+    }
+    let ry_tr = if try_f < 0.0 {
+        if tr_x_pct { (c.tr / 100.0) * h } else { c.tr }
+    } else if tr_y_pct {
+        (try_f / 100.0) * h
+    } else {
+        try_f
+    }
+    let ry_br = if bry_f < 0.0 {
+        if br_x_pct { (c.br / 100.0) * h } else { c.br }
+    } else if br_y_pct {
+        (bry_f / 100.0) * h
+    } else {
+        bry_f
+    }
+    let ry_bl = if bly_f < 0.0 {
+        if bl_x_pct { (c.bl / 100.0) * h } else { c.bl }
+    } else if bl_y_pct {
+        (bly_f / 100.0) * h
+    } else {
+        bly_f
+    }
+
+    CornerRadii {
+        tl: if rx_tl > 0.0 && ry_tl > 0.0 { rx_tl } else { 0.0 }
+        tr: if rx_tr > 0.0 && ry_tr > 0.0 { rx_tr } else { 0.0 }
+        br: if rx_br > 0.0 && ry_br > 0.0 { rx_br } else { 0.0 }
+        bl: if rx_bl > 0.0 && ry_bl > 0.0 { rx_bl } else { 0.0 }
+        tl_y: if rx_tl > 0.0 && ry_tl > 0.0 { ry_tl.to_f32() } else { 0.0f32 }
+        tr_y: if rx_tr > 0.0 && ry_tr > 0.0 { ry_tr.to_f32() } else { 0.0f32 }
+        br_y: if rx_br > 0.0 && ry_br > 0.0 { ry_br.to_f32() } else { 0.0f32 }
+        bl_y: if rx_bl > 0.0 && ry_bl > 0.0 { ry_bl.to_f32() } else { 0.0f32 }
+        pct_mask: 0u8
+    }
+}
+
+// 2D affine matrix: x' = a*x + c*y + e, y' = b*x + d*y + f
+@derive(Copy)
+pub struct Matrix2D {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+pub fn Matrix2D.identity() -> Matrix2D {
+    Matrix2D { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+pub fn Matrix2D.translate(tx: f64, ty: f64) -> Matrix2D {
+    Matrix2D { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: ty }
+}
+
+pub fn Matrix2D.scale(sx: f64, sy: f64) -> Matrix2D {
+    Matrix2D { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 }
+}
+
+pub fn Matrix2D.mul(m1: Matrix2D, m2: Matrix2D) -> Matrix2D {
+    Matrix2D {
+        a: m1.a * m2.a + m1.c * m2.b
+        b: m1.b * m2.a + m1.d * m2.b
+        c: m1.a * m2.c + m1.c * m2.d
+        d: m1.b * m2.c + m1.d * m2.d
+        e: m1.a * m2.e + m1.c * m2.f + m1.e
+        f: m1.b * m2.e + m1.d * m2.f + m1.f
+    }
+}
+
+pub fn Matrix2D.apply(m: Matrix2D, p: Point) -> Point {
+    Point {
+        x: m.a * p.x + m.c * p.y + m.e
+        y: m.b * p.x + m.d * p.y + m.f
+    }
+}
+
+// ============================================================================
+// DOM Types (Arena-Indexed HTML5 / Inline SVG Tree)
+// ============================================================================
+
+pub const DOM_NONE: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Document
+    Element
+    Text
+    Comment
+}
+
+pub struct Attr {
+    pub name: str
+    pub value: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct DomAttr {
+    pub name_id: u32
+    pub val_start: u32
+    pub val_len: u32
+}
+
+@derive(Copy)
+pub struct DomNode {
+    pub parent: u32
+    pub first_child: u32
+    pub next_sibling: u32
+    pub data_start: u32
+    pub data_len: u32
+    pub tag_id: u16
+    pub kind: NodeKind
+    pub is_svg: bool
+    // PDF structure owner, independent of the interned HTML tag above.
+    // Zero denotes untagged content or an artifact.
+    pub pdf_tag_id: u32 = 0u32
+}
+
+pub struct DocumentMeta {
+    pub title: str
+    pub author: str
+    pub subject: str
+    pub keywords: str = ""
+    pub creator: str
+    pub producer: str
+}
+
+pub fn DocumentMeta.default() -> DocumentMeta {
+    DocumentMeta {
+        title: ""
+        author: ""
+        subject: ""
+        keywords: ""
+        creator: BLOODPDF_CREATOR
+        producer: BLOODPDF_PRODUCER
+    }
+}
+
+pub struct DomTree {
+    pub nodes: Vec<DomNode>
+    pub root: u32
+    pub attrs: Vec<DomAttr>
+    pub text_buf: str
+    pub tag_pool: Vec<str>
+    pub styles: Vec<str>
+    pub meta: DocumentMeta
+}
+
+pub fn DomTree.node_tag(tree: DomTree, node_id: u32) -> str {
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return ""
+    }
+    let tid = tree.nodes[idx].tag_id.to_u64()
+    if tid < tree.tag_pool.len() {
+        tree.tag_pool[tid].clone()
+    } else {
+        ""
+    }
+}
+
+pub fn DomTree.node_tag_is(tree: DomTree, node_id: u32, name: str) -> bool {
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return false
+    }
+    let tid = tree.nodes[idx].tag_id.to_u64()
+    tid < tree.tag_pool.len() && tree.tag_pool[tid] == name
+}
+
+pub fn DomTree.node_text(tree: DomTree, node_id: u32) -> str {
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return ""
+    }
+    let n = tree.nodes[idx]
+    if (n.kind != NodeKind.Text && n.kind != NodeKind.Comment) || n.data_len == 0 {
+        return ""
+    }
+    let s = n.data_start.to_u64()
+    let e = s + n.data_len.to_u64()
+    if e <= tree.text_buf.len() {
+        let v: view str = tree.text_buf[s..e]
+        v.to_owned()
+    } else {
+        ""
+    }
+}
+
+pub fn DomTree.node_has_text(tree: DomTree, node_id: u32) -> bool {
+    let idx = node_id.to_u64()
+    idx < tree.nodes.len()
+        && (tree.nodes[idx].kind == NodeKind.Text || tree.nodes[idx].kind == NodeKind.Comment)
+        && tree.nodes[idx].data_len > 0
+}
+
+pub fn DomTree.attr_name(tree: DomTree, attr_idx: u64) -> str {
+    if attr_idx >= tree.attrs.len() {
+        return ""
+    }
+    let nid = tree.attrs[attr_idx].name_id.to_u64()
+    if nid < tree.tag_pool.len() {
+        tree.tag_pool[nid].clone()
+    } else {
+        ""
+    }
+}
+
+pub fn DomTree.attr_value(tree: DomTree, attr_idx: u64) -> str {
+    if attr_idx >= tree.attrs.len() {
+        return ""
+    }
+    let a = tree.attrs[attr_idx]
+    if a.val_len == 0 {
+        return ""
+    }
+    let vs = a.val_start.to_u64()
+    let ve = vs + a.val_len.to_u64()
+    if ve <= tree.text_buf.len() {
+        let v: view str = tree.text_buf[vs..ve]
+        v.to_owned()
+    } else {
+        ""
+    }
+}
+
+pub fn DomTree.node_get_attr(tree: DomTree, node_id: u32, name: str) -> Option<str> {
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() || tree.nodes[idx].kind != NodeKind.Element || tree.nodes[idx].data_len == 0 {
+        return .None
+    }
+    let start = tree.nodes[idx].data_start.to_u64()
+    let end = start + tree.nodes[idx].data_len.to_u64()
+    let i = start
+    while i < end && i < tree.attrs.len() {
+        let a = tree.attrs[i]
+        let nid = a.name_id.to_u64()
+        if nid < tree.tag_pool.len() && tree.tag_pool[nid] == name {
+            if a.val_len == 0 {
+                return .Some("")
+            }
+            let vs = a.val_start.to_u64()
+            let ve = vs + a.val_len.to_u64()
+            if ve <= tree.text_buf.len() {
+                let v: view str = tree.text_buf[vs..ve]
+                return .Some(v.to_owned())
+            }
+            return .Some("")
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn DomTree.node_has_attr(tree: DomTree, node_id: u32, name: str) -> bool {
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() || tree.nodes[idx].kind != NodeKind.Element || tree.nodes[idx].data_len == 0 {
+        return false
+    }
+    let start = tree.nodes[idx].data_start.to_u64()
+    let end = start + tree.nodes[idx].data_len.to_u64()
+    let i = start
+    while i < end && i < tree.attrs.len() {
+        let nid = tree.attrs[i].name_id.to_u64()
+        if nid < tree.tag_pool.len() && tree.tag_pool[nid] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn DomTree.node_parent(tree: DomTree, node_id: u32) -> Option<u32> {
+    let idx = node_id.to_u64()
+    if idx >= tree.nodes.len() {
+        return .None
+    }
+    let p = tree.nodes[idx].parent
+    if p == DOM_NONE { .None } else { .Some(p) }
+}
+
+pub fn DomTree.first_child(tree: DomTree, node_id: u32) -> u32 {
+    let idx = node_id.to_u64()
+    if idx < tree.nodes.len() { tree.nodes[idx].first_child } else { DOM_NONE }
+}
+
+pub fn DomTree.next_sibling(tree: DomTree, node_id: u32) -> u32 {
+    let idx = node_id.to_u64()
+    if idx < tree.nodes.len() { tree.nodes[idx].next_sibling } else { DOM_NONE }
+}
+
+pub fn DomTree.child_count(tree: DomTree, node_id: u32) -> u64 {
+    let c: u64 = 0
+    let cur = tree.first_child(node_id)
+    while cur != DOM_NONE {
+        c += 1
+        cur = tree.nodes[cur.to_u64()].next_sibling
+    }
+    c
+}
+
+pub fn DomTree.node_children(tree: DomTree, node_id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let cur = tree.first_child(node_id)
+    while cur != DOM_NONE {
+        out.push(cur)
+        cur = tree.nodes[cur.to_u64()].next_sibling
+    }
+    out
+}
+
+// ============================================================================
+// CSS Values, Rules, @page, @font-face & ComputedStyle
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum LengthKind {
+    Auto
+    Pt
+    Percent
+    Calc
+    None
+    MinContent
+    MaxContent
+    FitContent
+    FitContentBound
+    Content
+}
+
+// Linear length representation:
+//   - Auto / None / MinContent / MaxContent / FitContent / Content: ignore value & pct
+//   - Pt: absolute length in PDF points (1px = 0.75pt)
+//   - Percent: percentage of reference base (50.0 = 50%)
+//   - Calc / FitContentBound: value (pt) + (pct / 100.0) * base
+@derive(Copy)
+pub struct Length {
+    pub kind: LengthKind
+    pub value: f64
+    pub pct: f64
+}
+
+pub fn Length.auto() -> Length {
+    Length { kind: LengthKind.Auto, value: 0.0, pct: 0.0 }
+}
+
+pub fn Length.none() -> Length {
+    Length { kind: LengthKind.None, value: 0.0, pct: 0.0 }
+}
+
+pub fn Length.pt(v: f64) -> Length {
+    Length { kind: LengthKind.Pt, value: v, pct: 0.0 }
+}
+
+pub fn Length.px(v: f64) -> Length {
+    Length { kind: LengthKind.Pt, value: v * 0.75, pct: 0.0 }
+}
+
+pub fn Length.percent(p: f64) -> Length {
+    Length { kind: LengthKind.Percent, value: 0.0, pct: p }
+}
+
+pub fn Length.calc(pt_val: f64, pct_val: f64) -> Length {
+    Length { kind: LengthKind.Calc, value: pt_val, pct: pct_val }
+}
+
+pub fn Length.min_content() -> Length {
+    Length { kind: LengthKind.MinContent, value: 0.0, pct: 0.0 }
+}
+
+pub fn Length.max_content() -> Length {
+    Length { kind: LengthKind.MaxContent, value: 0.0, pct: 0.0 }
+}
+
+pub fn Length.fit_content() -> Length {
+    Length { kind: LengthKind.FitContent, value: 0.0, pct: 0.0 }
+}
+
+pub fn Length.fit_content_bound(pt_val: f64, pct_val: f64) -> Length {
+    Length { kind: LengthKind.FitContentBound, value: pt_val, pct: pct_val }
+}
+
+pub fn Length.content() -> Length {
+    Length { kind: LengthKind.Content, value: 0.0, pct: 0.0 }
+}
+
+pub fn Length.is_auto(l: Length) -> bool {
+    l.kind == LengthKind.Auto
+}
+
+pub fn Length.is_none(l: Length) -> bool {
+    l.kind == LengthKind.None
+}
+
+pub fn Length.is_intrinsic(l: Length) -> bool {
+    l.kind == LengthKind.MinContent
+        || l.kind == LengthKind.MaxContent
+        || l.kind == LengthKind.FitContent
+        || l.kind == LengthKind.FitContentBound
+        || l.kind == LengthKind.Content
+}
+
+pub fn Length.resolve(l: Length, base: f64) -> f64 {
+    match l.kind {
+        LengthKind.Pt => l.value
+        LengthKind.Percent => if base < 0.0 { 0.0 } else { (l.pct / 100.0) * base }
+        LengthKind.Calc => if base < 0.0 {
+            if l.pct == 0.0 { l.value } else { 0.0 }
+        } else {
+            l.value + (l.pct / 100.0) * base
+        }
+        LengthKind.Auto => 0.0
+        LengthKind.None => 0.0
+        LengthKind.MinContent => 0.0
+        LengthKind.MaxContent => 0.0
+        LengthKind.FitContent => 0.0
+        LengthKind.FitContentBound => 0.0
+        LengthKind.Content => 0.0
+    }
+}
+
+pub fn Length.resolve_signed(l: Length, base: f64) -> f64 {
+    match l.kind {
+        LengthKind.Pt => l.value
+        LengthKind.Percent => (l.pct / 100.0) * base
+        LengthKind.Calc => l.value + (l.pct / 100.0) * base
+        LengthKind.Auto => 0.0
+        LengthKind.None => 0.0
+        LengthKind.MinContent => 0.0
+        LengthKind.MaxContent => 0.0
+        LengthKind.FitContent => 0.0
+        LengthKind.FitContentBound => 0.0
+        LengthKind.Content => 0.0
+    }
+}
+
+pub fn Length.resolve_opt(l: Length, base: f64) -> Option<f64> {
+    match l.kind {
+        LengthKind.Pt => .Some(l.value)
+        LengthKind.Percent => if base < 0.0 { .None } else { .Some((l.pct / 100.0) * base) }
+        LengthKind.Calc => if base < 0.0 {
+            if l.pct == 0.0 { .Some(l.value) } else { .None }
+        } else {
+            .Some(l.value + (l.pct / 100.0) * base)
+        }
+        LengthKind.Auto => .None
+        LengthKind.None => .None
+        LengthKind.MinContent => .None
+        LengthKind.MaxContent => .None
+        LengthKind.FitContent => .None
+        LengthKind.FitContentBound => .None
+        LengthKind.Content => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Display {
+    Block
+    FlowRoot
+    Inline
+    InlineBlock
+    Flex
+    InlineFlex
+    Grid
+    InlineGrid
+    Table
+    InlineTable
+    TableRowGroup
+    TableHeaderGroup
+    TableFooterGroup
+    TableRow
+    TableCell
+    TableColumn
+    TableColumnGroup
+    TableCaption
+    ListItem
+    None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Position {
+    Static
+    Relative
+    Absolute
+    Fixed
+    Sticky
+}
+
+@derive(Copy, Eq, Show)
+pub enum BoxSizing {
+    ContentBox
+    BorderBox
+}
+
+@derive(Copy, Eq, Show)
+pub enum Overflow {
+    Visible
+    Hidden
+    Scroll
+    Auto
+    Clip
+}
+
+@derive(Copy, Eq, Show)
+pub enum Visibility {
+    Visible
+    Hidden
+}
+
+@derive(Copy, Eq, Show)
+pub enum FontStyle {
+    Normal
+    Italic
+    Oblique
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Left
+    Center
+    Right
+    Justify
+    Start
+    End
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextTransform {
+    None
+    Uppercase
+    Lowercase
+    Capitalize
+}
+
+@derive(Copy, Eq, Show)
+pub enum WhiteSpace {
+    Normal
+    Nowrap
+    Pre
+    PreWrap
+    PreLine
+    BreakSpaces
+}
+
+@derive(Copy, Eq, Show)
+pub enum VerticalAlign {
+    Baseline
+    Top
+    TextTop
+    Middle
+    Bottom
+    TextBottom
+    Sub
+    Super
+}
+
+@derive(Copy, Eq, Show)
+pub enum BorderStyle {
+    None
+    Hidden
+    Solid
+    Dashed
+    Dotted
+    Double
+    Groove
+    Ridge
+    Inset
+    Outset
+}
+
+@derive(Copy, Eq, Show)
+pub enum EmptyCells {
+    Show
+    Hide
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextDecorationStyle {
+    Solid
+    Double
+    Dotted
+    Dashed
+    Wavy
+}
+
+@derive(Copy, Eq, Show)
+pub enum FloatKind {
+    None
+    Left
+    Right
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClearKind {
+    None
+    Left
+    Right
+    Both
+}
+
+@derive(Copy, Eq, Show)
+pub enum ObjectFit {
+    Fill
+    Contain
+    Cover
+    None
+    ScaleDown
+}
+
+@derive(Copy, Eq, Show)
+pub enum AlignContent {
+    Normal
+    Stretch
+    FlexStart
+    FlexEnd
+    Start
+    End
+    Center
+    SpaceBetween
+    SpaceAround
+    SpaceEvenly
+}
+
+@derive(Copy, Eq, Show)
+pub enum JustifyItems {
+    Stretch
+    Start
+    End
+    Center
+    Auto
+}
+
+@derive(Copy, Eq, Show)
+pub enum GridAutoFlow {
+    Row
+    Column
+    RowDense
+    ColumnDense
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptionSide {
+    Top
+    Bottom
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Ltr
+    Rtl
+}
+
+@derive(Copy, Eq)
+pub enum UnicodeBidi {
+    Normal
+    Embed
+    Isolate
+    BidiOverride
+    IsolateOverride
+    Plaintext
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextOverflow {
+    Clip
+    Ellipsis
+}
+
+@derive(Copy, Eq, Show)
+pub enum FontVariant {
+    Normal
+    SmallCaps
+}
+
+@derive(Copy, Eq, Show)
+pub enum FontLigatures {
+    Normal
+    None
+    Unsupported
+}
+
+pub fn FontLigatures.enabled(ligatures: FontLigatures, letter_spacing: f64) -> bool {
+    ligatures != FontLigatures.None && letter_spacing == 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAlignLast {
+    Auto
+    Left
+    Center
+    Right
+    Justify
+}
+
+@derive(Copy, Eq, Show)
+pub enum StringPolicy {
+    First
+    Start
+    Last
+    FirstExcept
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackgroundClip {
+    BorderBox
+    PaddingBox
+    ContentBox
+    Text
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackgroundOrigin {
+    BorderBox
+    PaddingBox
+    ContentBox
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackgroundRepeat {
+    Repeat
+    RepeatX
+    RepeatY
+    NoRepeat
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackgroundSizeKind {
+    Auto
+    Cover
+    Contain
+    Explicit
+}
+
+@derive(Copy)
+pub struct BackgroundSize {
+    pub kind: BackgroundSizeKind
+    pub width: Length
+    pub height: Length
+}
+
+pub fn BackgroundSize.auto() -> BackgroundSize {
+    BackgroundSize { kind: BackgroundSizeKind.Auto, width: Length.auto(), height: Length.auto() }
+}
+
+@derive(Copy)
+pub struct BackgroundPosition {
+    pub x: Length
+    pub y: Length
+}
+
+pub fn BackgroundPosition.zero() -> BackgroundPosition {
+    BackgroundPosition { x: Length.percent(0.0), y: Length.percent(0.0) }
+}
+
+pub struct BackgroundImage {
+    pub url: str
+    pub linear_gradient: Option<LinearGradient> = .None
+    pub radial_gradient: Option<RadialGradient> = .None
+    pub conic_gradient: Option<ConicGradient> = .None
+    pub size: BackgroundSize
+    pub position: BackgroundPosition
+    pub repeat: BackgroundRepeat
+    pub origin: BackgroundOrigin = BackgroundOrigin.PaddingBox
+    pub clip: BackgroundClip = BackgroundClip.BorderBox
+}
+
+pub fn BackgroundImage.none() -> BackgroundImage {
+    BackgroundImage {
+        url: ""
+        size: BackgroundSize.auto()
+        position: BackgroundPosition.zero()
+        repeat: BackgroundRepeat.Repeat
+    }
+}
+
+@derive(Copy)
+pub struct ObjectPosition {
+    pub x: Length
+    pub y: Length
+}
+
+pub fn ObjectPosition.center() -> ObjectPosition {
+    ObjectPosition { x: Length.percent(50.0), y: Length.percent(50.0) }
+}
+
+@derive(Copy)
+pub struct TransformOrigin {
+    pub x: Length
+    pub y: Length
+}
+
+pub fn TransformOrigin.center() -> TransformOrigin {
+    TransformOrigin { x: Length.percent(50.0), y: Length.percent(50.0) }
+}
+
+@derive(Copy)
+pub struct LengthPoint {
+    pub x: Length
+    pub y: Length
+}
+
+pub enum ClipPathSpec {
+    None
+    Inset {
+        top: Length
+        right: Length
+        bottom: Length
+        left: Length
+        radii: CornerRadii
+    }
+    Circle {
+        radius: Length
+        cx: Length
+        cy: Length
+    }
+    Ellipse {
+        rx: Length
+        ry: Length
+        cx: Length
+        cy: Length
+    }
+    Polygon {
+        points: Vec<LengthPoint>
+        fill_rule: FillRule
+    }
+}
+
+@derive(Copy)
+pub struct OutlineSide {
+    pub width: f64
+    pub style: BorderStyle
+    pub color: Color
+    pub width_set: bool = false
+    pub color_set: bool = false
+}
+
+pub fn OutlineSide.none() -> OutlineSide {
+    OutlineSide { width: 0.0, style: BorderStyle.None, color: Color.transparent() }
+}
+
+pub struct CounterOp {
+    pub name: str
+    pub value: i32
+}
+
+pub struct StringSetOp {
+    pub name: str
+    pub content: Vec<ContentToken>
+}
+
+@derive(Copy, Eq, Show)
+pub enum BorderCollapse {
+    Separate
+    Collapse
+}
+
+@derive(Copy, Eq, Show)
+pub enum TableLayout {
+    Auto
+    Fixed
+}
+
+@derive(Copy, Eq, Show)
+pub enum ListStyleType {
+    None
+    Disc
+    Circle
+    Square
+    Decimal
+    DecimalLeadingZero
+    LowerAlpha
+    UpperAlpha
+    LowerRoman
+    UpperRoman
+    LowerGreek
+    DisclosureOpen
+    DisclosureClosed
+    Custom
+}
+
+@derive(Copy, Eq, Show)
+pub enum FlexDirection {
+    Row
+    RowReverse
+    Column
+    ColumnReverse
+}
+
+@derive(Copy, Eq, Show)
+pub enum FlexWrap {
+    Nowrap
+    Wrap
+    WrapReverse
+}
+
+@derive(Copy, Eq, Show)
+pub enum JustifyContent {
+    Normal
+    Stretch
+    FlexStart
+    FlexEnd
+    Start
+    End
+    Center
+    SpaceBetween
+    SpaceAround
+    SpaceEvenly
+}
+
+@derive(Copy, Eq, Show)
+pub enum AlignItems {
+    Stretch
+    FlexStart
+    FlexEnd
+    Center
+    Baseline
+}
+
+@derive(Copy, Eq, Show)
+pub enum AlignSelf {
+    Auto
+    Stretch
+    FlexStart
+    FlexEnd
+    Center
+    Baseline
+}
+
+@derive(Copy, Eq, Show)
+pub enum BreakValue {
+    Auto
+    Always
+    Avoid
+    Left
+    Right
+    Recto
+    Verso
+    Column
+    AvoidColumn
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackBreadthKind {
+    Auto
+    Pt
+    Percent
+    Fr
+    MinContent
+    MaxContent
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackSizeKind {
+    Auto
+    Pt
+    Percent
+    Fr
+    MinMax
+    MinContent
+    MaxContent
+    FitContent
+}
+
+@derive(Copy)
+pub struct GridTrackSize {
+    pub kind: TrackSizeKind
+    pub value: f64
+    pub min_pt: f64
+    pub max_val: f64
+    pub max_is_fr: bool
+    pub repeat_auto_fill: bool = false
+    pub repeat_auto_fit: bool = false
+    pub min_is_pct: bool = false
+    pub max_is_pct: bool = false
+    pub min_kind: TrackBreadthKind = TrackBreadthKind.Pt
+    pub max_kind: TrackBreadthKind = TrackBreadthKind.Pt
+    pub is_pct: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct GridPlacement {
+    pub start: i32
+    pub span: u32
+    pub end: i32 = 0
+}
+
+pub fn GridPlacement.auto() -> GridPlacement {
+    GridPlacement { start: 0, span: 1 }
+}
+
+@derive(Copy)
+pub struct BorderSide {
+    pub width: f64
+    pub style: BorderStyle
+    pub color: Color
+    pub width_set: bool = false
+    pub color_set: bool = false
+}
+
+pub fn BorderSide.none() -> BorderSide {
+    BorderSide { width: 0.0, style: BorderStyle.None, color: Color.transparent() }
+}
+
+@derive(Copy)
+pub struct GradientStop {
+    pub offset: f64
+    pub color: Color
+    // Keep length and percentage terms separate until the gradient line is known.
+    pub offset_pt: f64 = 0.0
+    pub auto_offset: bool = false
+    pub has_hint: bool = false
+    pub hint_offset: f64 = 0.0
+    pub hint_pt: f64 = 0.0
+}
+
+priv fn grad_lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    let v = a.to_f64() + (b.to_f64() - a.to_f64()) * t
+    std.f64.floor(std.f64.clamp(v + 0.5, 0.0, 255.0)).to_u8()
+}
+
+// CSS Images 3/4 color stop fixup. Resolve explicit positions in order,
+// evenly space any intervening unpositioned stops, and expand color hints.
+pub fn resolve_gradient_stops(mut stops: Vec<GradientStop>, line_length: f64) -> () {
+    let span = std.f64.max(0.000001, line_length)
+    let prev: u64 = 0
+    let any_hint = false
+    for i in 0..stops.len() {
+        if stops[i].has_hint { any_hint = true }
+        if stops[i].auto_offset { continue }
+        let pos = stops[i].offset + stops[i].offset_pt / span
+        stops[i].offset_pt = 0.0
+        stops[i].offset = if i == 0 { pos } else { std.f64.max(pos, stops[prev].offset) }
+        if i > prev + 1 {
+            let step = (stops[i].offset - stops[prev].offset) / (i - prev).to_f64()
+            for j in (prev + 1)..i {
+                stops[j].offset = stops[prev].offset + step * (j - prev).to_f64()
+                stops[j].auto_offset = false
+            }
+        }
+        prev = i
+    }
+    if any_hint && stops.len() >= 2 {
+        let expanded: Vec<GradientStop> = Vec.with_capacity<GradientStop>(stops.len() * 4u64)
+        expanded.push(GradientStop { offset: stops[0].offset, color: stops[0].color })
+        let ts: [f64; 13] = [0.015, 0.04, 0.08, 0.14, 0.22, 0.32, 0.42, 0.52, 0.64, 0.75, 0.85, 0.92, 0.97]
+        for i in 1..stops.len() {
+            let cur = stops[i]
+            if cur.has_hint {
+                let p0 = stops[i - 1].offset
+                let p1 = cur.offset
+                let c0 = stops[i - 1].color
+                let c1 = cur.color
+                let hint_pos = cur.hint_offset + cur.hint_pt / span
+                let seg = p1 - p0
+                if seg > 1.0e-6 {
+                    let h = (hint_pos - p0) / seg
+                    if h <= 0.0001 {
+                        expanded.push(GradientStop { offset: p0 + seg * 0.0001, color: c1 })
+                    } else if h >= 0.9999 {
+                        expanded.push(GradientStop { offset: p1 - seg * 0.0001, color: c0 })
+                    } else if std.f64.abs(h - 0.5) > 0.001 {
+                        let exp = -1.0 / std.f64.log2(h)
+                        for k in 0..13u64 {
+                            let t = ts[k]
+                            let w = std.f64.clamp(std.f64.exp2(exp * std.f64.log2(t)), 0.0, 1.0)
+                            let col = Color.rgba(
+                                grad_lerp_u8(c0.r, c1.r, w),
+                                grad_lerp_u8(c0.g, c1.g, w),
+                                grad_lerp_u8(c0.b, c1.b, w),
+                                grad_lerp_u8(c0.a, c1.a, w),
+                            )
+                            expanded.push(GradientStop { offset: p0 + t * seg, color: col })
+                        }
+                    }
+                }
+            }
+            expanded.push(GradientStop { offset: cur.offset, color: cur.color })
+        }
+        stops = move expanded
+    }
+}
+
+pub struct LinearGradient {
+    pub angle_deg: f64
+    pub stops: Vec<GradientStop>
+    pub repeating: bool = false
+    pub corner_dir: u8 = 0u8
+    pub has_coords: bool = false
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub x2: f64 = 1.0
+    pub y2: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum RadialShape {
+    Ellipse
+    Circle
+}
+
+@derive(Copy, Eq, Show)
+pub enum RadialExtent {
+    ClosestSide
+    FarthestSide
+    ClosestCorner
+    FarthestCorner
+    Explicit
+}
+
+pub struct RadialGradient {
+    pub cx: f64 = 0.5
+    pub cy: f64 = 0.5
+    pub rx: f64 = 0.5
+    pub ry: f64 = 0.5
+    pub fx: f64 = 0.5
+    pub fy: f64 = 0.5
+    pub r0: f64 = 0.0
+    pub is_pct: bool = true
+    pub cx_is_pct: bool = true
+    pub cy_is_pct: bool = true
+    pub rx_is_pct: bool = true
+    pub ry_is_pct: bool = true
+    pub shape: RadialShape = RadialShape.Ellipse
+    pub extent: RadialExtent = RadialExtent.Explicit
+    pub repeating: bool = false
+    pub stops: Vec<GradientStop>
+    pub grad_matrix: Option<Matrix2D> = .None
+}
+
+pub struct ConicGradient {
+    pub from_deg: f64 = 0.0
+    pub cx: f64 = 0.5
+    pub cy: f64 = 0.5
+    pub cx_is_pct: bool = true
+    pub cy_is_pct: bool = true
+    pub repeating: bool = false
+    pub stops: Vec<GradientStop>
+}
+
+@derive(Copy)
+pub struct BoxShadow {
+    pub offset_x: f64
+    pub offset_y: f64
+    pub blur: f64
+    pub spread: f64
+    pub color: Color
+    pub inset: bool
+}
+
+@derive(Copy)
+pub enum TransformOp {
+    Translate { x: f64, y: f64, x_pct: f64 = 0.0, y_pct: f64 = 0.0 }
+    Scale { x: f64, y: f64 }
+    Rotate { deg: f64 }
+    SkewX { deg: f64 }
+    SkewY { deg: f64 }
+    Matrix { m: Matrix2D }
+}
+
+pub struct CssDeclaration {
+    pub property: str
+    pub value: str
+    pub important: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Specificity {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+pub struct CssRule {
+    pub selector: str
+    pub declarations: Vec<CssDeclaration>
+    pub order: u32
+    pub layer: u32 = 0
+    pub layer_name: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum MarginBoxKind {
+    TopLeftCorner
+    TopLeft
+    TopCenter
+    TopRight
+    TopRightCorner
+    BottomLeftCorner
+    BottomLeft
+    BottomCenter
+    BottomRight
+    BottomRightCorner
+    LeftTop
+    LeftMiddle
+    LeftBottom
+    RightTop
+    RightMiddle
+    RightBottom
+}
+
+pub enum ContentToken {
+    Text { value: str }
+    CounterPage
+    CounterPages
+    Attr { name: str }
+    StringRef { name: str, policy: StringPolicy = StringPolicy.First }
+    Counter { name: str, style: ListStyleType = ListStyleType.Decimal }
+    Counters { name: str, separator: str, style: ListStyleType = ListStyleType.Decimal }
+}
+
+pub struct MarginBackground {
+    pub image: BackgroundImage
+    pub image_id: Option<u32> = .None
+    pub gradient: str = ""
+}
+
+pub struct PageMarginBox {
+    pub kind: MarginBoxKind
+    pub content: Vec<ContentToken>
+    pub declarations: Vec<CssDeclaration>
+    pub font_family: str
+    pub font_size: f64
+    pub font_weight: u16
+    pub font_style: FontStyle
+    pub color: Color
+    pub text_align: TextAlign
+    pub vertical_align: VerticalAlign
+    pub border_top: BorderSide
+    pub border_bottom: BorderSide
+    pub padding: EdgeValues
+    pub border_left: BorderSide = BorderSide.none()
+    pub border_right: BorderSide = BorderSide.none()
+    pub background_color: Color = Color.transparent()
+    pub backgrounds: Vec<MarginBackground> = []
+    pub width: Length = Length.auto()
+    pub height: Length = Length.auto()
+    pub min_width: Length = Length.pt(0.0)
+    pub max_width: Length = Length.none()
+    pub min_height: Length = Length.pt(0.0)
+    pub max_height: Length = Length.none()
+    pub box_sizing: BoxSizing = BoxSizing.ContentBox
+    pub margins: [Length; 4] = [Length.pt(0.0), Length.pt(0.0), Length.pt(0.0), Length.pt(0.0)]
+    pub padding_pct: EdgeValues = EdgeValues.zero()
+    pub families: Vec<str> = []
+    pub ligatures: FontLigatures = FontLigatures.Normal
+    pub line_height: f64 = 1.3
+    pub line_height_is_mult: bool = true
+    pub line_height_is_normal: bool = true
+    pub letter_spacing: f64 = 0.0
+    pub word_spacing: f64 = 0.0
+    pub white_space: WhiteSpace = WhiteSpace.Normal
+    pub text_transform: TextTransform = TextTransform.None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PageSelector {
+    All
+    First
+    Left
+    Right
+    Blank
+}
+
+pub struct PageRule {
+    pub selector: PageSelector
+    pub width: Option<f64>
+    pub height: Option<f64>
+    pub landscape: Option<bool>
+    pub margin_top: Option<f64>
+    pub margin_right: Option<f64>
+    pub margin_bottom: Option<f64>
+    pub margin_left: Option<f64>
+    pub background: Option<Color>
+    pub margin_boxes: Vec<PageMarginBox>
+    pub name: str = ""
+    pub border_top: BorderSide = BorderSide.none()
+    pub border_right: BorderSide = BorderSide.none()
+    pub border_bottom: BorderSide = BorderSide.none()
+    pub border_left: BorderSide = BorderSide.none()
+    pub has_border: bool = false
+    pub page_inherited: Vec<CssDeclaration> = []
+    pub root_font_size: f64 = 12.0
+    pub raw_prelude: str = ""
+    pub raw_body: str = ""
+    pub pseudo_mask: u8 = 0u8
+    pub valid: bool = true
+    pub padding_top: Option<f64> = .None
+    pub padding_right: Option<f64> = .None
+    pub padding_bottom: Option<f64> = .None
+    pub padding_left: Option<f64> = .None
+    pub box_width: Option<f64> = .None
+    pub box_height: Option<f64> = .None
+    pub box_sizing: Option<BoxSizing> = .None
+    pub margin_top_auto: bool = false
+    pub margin_right_auto: bool = false
+    pub margin_bottom_auto: bool = false
+    pub margin_left_auto: bool = false
+}
+
+pub struct FontFaceRule {
+    pub family: str
+    pub weight: u16
+    pub style: FontStyle
+    pub src_data_uri: str
+    pub src_bytes: Vec<u8>
+}
+
+pub struct Stylesheet {
+    pub rules: Vec<CssRule>
+    pub page_rules: Vec<PageRule>
+    pub font_faces: Vec<FontFaceRule>
+    pub layer_order: Vec<str> = []
+}
+
+// calc-size(auto, ...) needs the intrinsic size from layout, plus the unit
+// conversion context from the declaration (including inherited font units).
+@derive(Eq)
+pub struct CalcSize {
+    pub expr: str
+    pub em_pt: f64
+    pub rem_pt: f64
+    pub vw_pt: f64
+    pub vh_pt: f64
+    pub ch_pt: f64
+    pub lh_pt: f64 = 15.6
+    pub rlh_pt: f64 = 15.6
+}
+
+// Positioning expressions whose value depends on the final containing
+// block or an anchor's laid-out border box.
+pub struct PositionExpr {
+    pub property: str
+    pub value: str
+    pub rem_pt: f64
+    pub ch_pt: f64
+    pub lh_pt: f64 = 15.6
+    pub rlh_pt: f64 = 15.6
+}
+
+pub struct ComputedStyle {
+    pub unsupported_function: str = ""
+    pub anchor_name: str = ""
+    pub position_exprs: Vec<PositionExpr> = []
+    pub display: Display
+    pub position: Position
+    pub box_sizing: BoxSizing
+    pub overflow: Overflow
+    pub overflow_x: Overflow = Overflow.Visible
+    pub overflow_y: Overflow = Overflow.Visible
+    pub visibility: Visibility
+    pub z_index: i32
+    pub opacity: f64
+
+    pub top: Length
+    pub right: Length
+    pub bottom: Length
+    pub left: Length
+
+    pub width: Length
+    pub height: Length
+    pub calc_height: Option<CalcSize> = .None
+    pub min_width: Length
+    pub max_width: Length
+    pub min_height: Length
+    pub max_height: Length
+
+    pub margin_top: Length
+    pub margin_right: Length
+    pub margin_bottom: Length
+    pub margin_left: Length
+
+    pub padding_top: Length
+    pub padding_right: Length
+    pub padding_bottom: Length
+    pub padding_left: Length
+
+    pub border_top: BorderSide
+    pub border_right: BorderSide
+    pub border_bottom: BorderSide
+    pub border_left: BorderSide
+    pub border_radius: CornerRadii
+
+    pub background_color: Color
+    pub background_gradient: Option<LinearGradient>
+    pub box_shadows: Vec<BoxShadow>
+    pub transforms: Vec<TransformOp>
+
+    pub color: Color
+    pub font_family: Vec<str>
+    pub font_size: f64
+    pub font_weight: u16
+    pub font_style: FontStyle
+    pub line_height: f64
+    pub line_height_is_mult: bool
+    pub line_height_is_normal: bool = true
+    pub letter_spacing: f64
+    pub word_spacing: f64
+    pub text_align: TextAlign
+    pub text_transform: TextTransform
+    pub text_indent: f64
+    pub white_space: WhiteSpace
+    pub tab_size: f64
+    pub tab_size_is_length: bool = false
+    pub vertical_align: VerticalAlign
+    pub text_underline: bool
+    pub text_line_through: bool
+    pub text_overline: bool
+    // Nearest ancestor that establishes a decoration, in this style pool.
+    pub decoration_parent: u32
+    pub word_break_all: bool
+    pub word_break_keep_all: bool
+    pub hyphens_none: bool
+    pub hyphens_auto: bool = false
+    pub overflow_wrap_break: bool
+    pub overflow_wrap_anywhere: bool = false
+
+    pub list_style_type: ListStyleType
+    pub list_style_inside: bool
+    pub list_style_custom: str = ""
+
+    pub flex_direction: FlexDirection
+    pub flex_wrap: FlexWrap
+    pub justify_content: JustifyContent
+    pub align_items: AlignItems
+    pub align_self: AlignSelf
+    pub flex_grow: f64
+    pub flex_shrink: f64
+    pub flex_basis: Length
+    pub order: i32
+    pub row_gap: f64
+    pub column_gap: f64
+    pub row_gap_pct: f64 = 0.0
+    pub column_gap_pct: f64 = 0.0
+
+    pub grid_template_columns: Vec<GridTrackSize>
+    pub grid_template_rows: Vec<GridTrackSize>
+    pub grid_column: GridPlacement
+    pub grid_row: GridPlacement
+
+    pub border_collapse: BorderCollapse
+    pub border_spacing_h: f64
+    pub border_spacing_v: f64
+    pub table_layout: TableLayout
+    pub empty_cells: EmptyCells = EmptyCells.Show
+
+    pub break_before: BreakValue
+    pub break_after: BreakValue
+    pub break_inside: BreakValue
+    pub clone_decoration: bool
+    pub orphans: u32
+    pub widows: u32
+
+    pub content: Vec<ContentToken>
+    pub has_content: bool
+
+    // Wave 2 HTML5 + CSS3 conformance fields
+    pub float: FloatKind
+    pub clear: ClearKind
+    pub outline: OutlineSide
+    pub outline_offset: f64
+    pub aspect_ratio: f64
+    pub object_fit: ObjectFit
+    pub object_position: ObjectPosition
+    pub clip_path: ClipPathSpec
+    pub transform_origin: TransformOrigin
+    pub align_content: AlignContent
+    pub justify_items: JustifyItems
+    pub justify_self: JustifyItems
+    pub grid_template_areas: Vec<Vec<str>>
+    pub grid_area: str
+    pub grid_auto_flow: GridAutoFlow
+    pub grid_auto_rows: Vec<GridTrackSize>
+    pub grid_auto_columns: Vec<GridTrackSize>
+    pub caption_side: CaptionSide
+    pub column_count: u32
+    pub column_width: Length
+    pub column_rule: BorderSide
+    pub column_span_all: bool = false
+    pub column_fill_auto: bool = false
+    pub text_overflow: TextOverflow
+    pub text_align_last: TextAlignLast
+    pub text_decoration_color: Option<Color>
+    pub text_decoration_style: TextDecorationStyle
+    pub text_decoration_thickness: f64
+    pub text_decoration_thickness_from_font: bool = false
+    pub text_decoration_thickness_pct: f64 = 0.0
+    pub text_underline_offset: Length = Length.auto()
+    pub font_variant: FontVariant
+    pub ligatures: FontLigatures = FontLigatures.Normal
+    // Explicit SVG text declarations, in CSS_SVG_TEXT_ATTRS order.
+    pub svg_text_props: u8 = 0u8
+    pub direction: Direction
+    pub dir_auto: bool
+    pub unicode_bidi: UnicodeBidi
+    pub lang: str
+    pub page_name: str
+    pub string_set: Vec<StringSetOp>
+    pub counter_reset: Vec<CounterOp>
+    pub counter_increment: Vec<CounterOp>
+    pub background_radial_gradient: Option<RadialGradient>
+    pub background_conic_gradient: Option<ConicGradient> = .None
+    pub background_image_url: str
+    pub background_clip: BackgroundClip = BackgroundClip.BorderBox
+    pub background_origin: BackgroundOrigin = BackgroundOrigin.PaddingBox
+    pub additional_backgrounds: Vec<BackgroundImage> = []
+    pub background_size: BackgroundSize
+    pub background_position: BackgroundPosition
+    pub background_repeat: BackgroundRepeat
+    pub isolation_isolate: bool = false
+    pub vertical_align_offset: Length
+    pub text_indent_pct: f64
+}
+
+pub const Z_INDEX_AUTO: i32 = -2_000_000_000i32
+
+pub fn ComputedStyle.default() -> ComputedStyle {
+    ComputedStyle {
+        display: Display.Inline
+        position: Position.Static
+        box_sizing: BoxSizing.ContentBox
+        overflow: Overflow.Visible
+        visibility: Visibility.Visible
+        z_index: Z_INDEX_AUTO
+        opacity: 1.0
+
+        top: Length.auto()
+        right: Length.auto()
+        bottom: Length.auto()
+        left: Length.auto()
+
+        width: Length.auto()
+        height: Length.auto()
+        min_width: Length.auto()
+        max_width: Length.none()
+        min_height: Length.auto()
+        max_height: Length.none()
+
+        margin_top: Length.pt(0.0)
+        margin_right: Length.pt(0.0)
+        margin_bottom: Length.pt(0.0)
+        margin_left: Length.pt(0.0)
+
+        padding_top: Length.pt(0.0)
+        padding_right: Length.pt(0.0)
+        padding_bottom: Length.pt(0.0)
+        padding_left: Length.pt(0.0)
+
+        border_top: BorderSide.none()
+        border_right: BorderSide.none()
+        border_bottom: BorderSide.none()
+        border_left: BorderSide.none()
+        border_radius: CornerRadii.zero()
+
+        background_color: Color.transparent()
+        background_gradient: .None
+        box_shadows: []
+        transforms: []
+
+        color: Color.black()
+        font_family: []
+        font_size: 12.0
+        font_weight: 400
+        font_style: FontStyle.Normal
+        line_height: 1.3
+        line_height_is_mult: true
+        line_height_is_normal: true
+        letter_spacing: 0.0
+        word_spacing: 0.0
+        text_align: TextAlign.Start
+        text_transform: TextTransform.None
+        text_indent: 0.0
+        white_space: WhiteSpace.Normal
+        tab_size: 8.0
+        vertical_align: VerticalAlign.Baseline
+        text_underline: false
+        text_line_through: false
+        text_overline: false
+        decoration_parent: STYLE_NONE
+        word_break_all: false
+        word_break_keep_all: false
+        hyphens_none: false
+        overflow_wrap_break: false
+
+        list_style_type: ListStyleType.Disc
+        list_style_inside: false
+
+        flex_direction: FlexDirection.Row
+        flex_wrap: FlexWrap.Nowrap
+        justify_content: JustifyContent.Normal
+        align_items: AlignItems.Stretch
+        align_self: AlignSelf.Auto
+        flex_grow: 0.0
+        flex_shrink: 1.0
+        flex_basis: Length.auto()
+        order: 0
+        row_gap: 0.0
+        column_gap: 0.0
+
+        grid_template_columns: []
+        grid_template_rows: []
+        grid_column: GridPlacement.auto()
+        grid_row: GridPlacement.auto()
+
+        border_collapse: BorderCollapse.Separate
+        border_spacing_h: 0.0
+        border_spacing_v: 0.0
+        table_layout: TableLayout.Auto
+
+        break_before: BreakValue.Auto
+        break_after: BreakValue.Auto
+        break_inside: BreakValue.Auto
+        clone_decoration: false
+        orphans: 2
+        widows: 2
+
+        content: []
+        has_content: false
+
+        float: FloatKind.None
+        clear: ClearKind.None
+        outline: OutlineSide.none()
+        outline_offset: 0.0
+        aspect_ratio: 0.0
+        object_fit: ObjectFit.Fill
+        object_position: ObjectPosition.center()
+        clip_path: ClipPathSpec.None
+        transform_origin: TransformOrigin.center()
+        align_content: AlignContent.Normal
+        justify_items: JustifyItems.Stretch
+        justify_self: JustifyItems.Auto
+        grid_template_areas: []
+        grid_area: ""
+        grid_auto_flow: GridAutoFlow.Row
+        grid_auto_rows: []
+        grid_auto_columns: []
+        caption_side: CaptionSide.Top
+        column_count: 0
+        column_width: Length.auto()
+        column_rule: BorderSide.none()
+        column_span_all: false
+        column_fill_auto: false
+        text_overflow: TextOverflow.Clip
+        text_align_last: TextAlignLast.Auto
+        text_decoration_color: .None
+        text_decoration_style: TextDecorationStyle.Solid
+        text_decoration_thickness: 0.0
+        font_variant: FontVariant.Normal
+        direction: Direction.Ltr
+        dir_auto: false
+        unicode_bidi: UnicodeBidi.Normal
+        lang: ""
+        page_name: ""
+        string_set: []
+        counter_reset: []
+        counter_increment: []
+        background_radial_gradient: .None
+        background_image_url: ""
+        background_size: BackgroundSize.auto()
+        background_position: BackgroundPosition.zero()
+        background_repeat: BackgroundRepeat.Repeat
+        vertical_align_offset: Length.auto()
+        text_indent_pct: 0.0
+    }
+}
+
+pub fn ComputedStyle.has_own_decoration(s: ComputedStyle) -> bool {
+    s.text_underline || s.text_line_through || s.text_overline
+}
+
+pub fn ComputedStyle.has_decoration(s: ComputedStyle) -> bool {
+    s.decoration_parent != STYLE_NONE || s.has_own_decoration()
+}
+
+pub fn ComputedStyle.resolved_line_height(s: ComputedStyle) -> f64 {
+    if s.line_height_is_mult {
+        s.font_size * s.line_height
+    } else {
+        s.line_height
+    }
+}
+
+// ============================================================================
+// StylePool — Structural Deduplication of ComputedStyle (u32 Style IDs)
+// ============================================================================
+
+pub const STYLE_NONE: u32 = 0xFFFF_FFFFu32
+
+@overflow(wrap)
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001B3u64
+}
+
+@overflow(wrap)
+priv fn fnv_mix_f64(h: u64, v: f64) -> u64 {
+    let clamped = if std.f64.is_nan(v) || std.f64.is_infinite(v) { 0.0 } else { std.f64.clamp(v, -1.0e9, 1.0e9) }
+    let q = (clamped * 1024.0).to_i64().to_u64()
+    fnv_mix_u64(h, q)
+}
+
+@overflow(wrap)
+priv fn fnv_mix_color(h: u64, c: Color) -> u64 {
+    let packed = (c.r.to_u64() << 24) | (c.g.to_u64() << 16) | (c.b.to_u64() << 8) | c.a.to_u64()
+    fnv_mix_u64(h, packed)
+}
+
+priv fn fnv_mix_len(h: u64, l: Length) -> u64 {
+    let k: u64 = match l.kind {
+        LengthKind.Auto => 0
+        LengthKind.Pt => 1
+        LengthKind.Percent => 2
+        LengthKind.Calc => 3
+        LengthKind.None => 4
+        LengthKind.MinContent => 5
+        LengthKind.MaxContent => 6
+        LengthKind.FitContent => 7
+        LengthKind.FitContentBound => 8
+        LengthKind.Content => 9
+    }
+    let h1 = fnv_mix_u64(h, k)
+    let h2 = fnv_mix_f64(h1, l.value)
+    fnv_mix_f64(h2, l.pct)
+}
+
+@overflow(wrap)
+priv fn fnv_mix_str(h: u64, s: str) -> u64 {
+    let out = fnv_mix_u64(h, s.len())
+    let limit = if s.len() < 32 { s.len() } else { 32 }
+    for i in 0..limit {
+        out = fnv_mix_u64(out, s.byte(i).to_u64())
+    }
+    out
+}
+
+priv fn len_eq(a: Length, b: Length) -> bool {
+    a.kind == b.kind && a.value == b.value && a.pct == b.pct
+}
+
+priv fn border_side_eq(a: BorderSide, b: BorderSide) -> bool {
+    a.width == b.width && a.style == b.style && a.color == b.color
+        && a.width_set == b.width_set && a.color_set == b.color_set
+}
+
+priv fn outline_side_eq(a: OutlineSide, b: OutlineSide) -> bool {
+    a.width == b.width && a.style == b.style && a.color == b.color
+        && a.width_set == b.width_set && a.color_set == b.color_set
+}
+
+priv fn corner_radii_eq(a: CornerRadii, b: CornerRadii) -> bool {
+    a.tl == b.tl && a.tr == b.tr && a.br == b.br && a.bl == b.bl
+        && a.tl_y == b.tl_y && a.tr_y == b.tr_y && a.br_y == b.br_y && a.bl_y == b.bl_y
+        && a.pct_mask == b.pct_mask
+}
+
+priv fn stops_eq(a: [GradientStop], b: [GradientStop]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].offset != b[i].offset || a[i].color != b[i].color
+            || a[i].offset_pt != b[i].offset_pt || a[i].auto_offset != b[i].auto_offset
+            || a[i].has_hint != b[i].has_hint || a[i].hint_offset != b[i].hint_offset
+            || a[i].hint_pt != b[i].hint_pt
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_lin_grad_eq(a: Option<LinearGradient>, b: Option<LinearGradient>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(ga) => match b {
+            .None => false
+            .Some(gb) => ga.angle_deg == gb.angle_deg
+                && ga.repeating == gb.repeating
+                && ga.corner_dir == gb.corner_dir
+                && stops_eq(ga.stops.view_of(), gb.stops.view_of())
+        }
+    }
+}
+
+priv fn opt_rad_grad_eq(a: Option<RadialGradient>, b: Option<RadialGradient>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(ga) => match b {
+            .None => false
+            .Some(gb) => ga.cx == gb.cx && ga.cy == gb.cy && ga.rx == gb.rx && ga.ry == gb.ry
+                && ga.fx == gb.fx && ga.fy == gb.fy && ga.r0 == gb.r0
+                && ga.is_pct == gb.is_pct && ga.cx_is_pct == gb.cx_is_pct && ga.cy_is_pct == gb.cy_is_pct
+                && ga.rx_is_pct == gb.rx_is_pct && ga.ry_is_pct == gb.ry_is_pct
+                && ga.shape == gb.shape && ga.extent == gb.extent
+                && ga.repeating == gb.repeating
+                && stops_eq(ga.stops.view_of(), gb.stops.view_of())
+        }
+    }
+}
+
+priv fn opt_conic_grad_eq(a: Option<ConicGradient>, b: Option<ConicGradient>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(ga) => match b {
+            .None => false
+            .Some(gb) => ga.from_deg == gb.from_deg && ga.cx == gb.cx && ga.cy == gb.cy
+                && ga.cx_is_pct == gb.cx_is_pct && ga.cy_is_pct == gb.cy_is_pct
+                && ga.repeating == gb.repeating
+                && stops_eq(ga.stops.view_of(), gb.stops.view_of())
+        }
+    }
+}
+
+priv fn shadows_eq(a: [BoxShadow], b: [BoxShadow]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].offset_x != b[i].offset_x || a[i].offset_y != b[i].offset_y
+            || a[i].blur != b[i].blur || a[i].spread != b[i].spread
+            || a[i].color != b[i].color || a[i].inset != b[i].inset
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn transform_op_eq(a: TransformOp, b: TransformOp) -> bool {
+    match a {
+        TransformOp.Translate { x, y, x_pct, y_pct } => match b {
+            TransformOp.Translate { x: bx, y: by, x_pct: bxp, y_pct: byp } =>
+                x == bx && y == by && x_pct == bxp && y_pct == byp
+            _ => false
+        }
+        TransformOp.Scale { x, y } => match b {
+            TransformOp.Scale { x: bx, y: by } => x == bx && y == by
+            _ => false
+        }
+        TransformOp.Rotate { deg } => match b {
+            TransformOp.Rotate { deg: bd } => deg == bd
+            _ => false
+        }
+        TransformOp.SkewX { deg } => match b {
+            TransformOp.SkewX { deg: bd } => deg == bd
+            _ => false
+        }
+        TransformOp.SkewY { deg } => match b {
+            TransformOp.SkewY { deg: bd } => deg == bd
+            _ => false
+        }
+        TransformOp.Matrix { m } => match b {
+            TransformOp.Matrix { m: bm } =>
+                m.a == bm.a && m.b == bm.b && m.c == bm.c && m.d == bm.d && m.e == bm.e && m.f == bm.f
+            _ => false
+        }
+    }
+}
+
+priv fn transforms_eq(a: [TransformOp], b: [TransformOp]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !transform_op_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn grid_tracks_eq(a: [GridTrackSize], b: [GridTrackSize]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].kind != b[i].kind || a[i].value != b[i].value
+            || a[i].min_pt != b[i].min_pt || a[i].max_val != b[i].max_val
+            || a[i].max_is_fr != b[i].max_is_fr
+            || a[i].repeat_auto_fill != b[i].repeat_auto_fill
+            || a[i].repeat_auto_fit != b[i].repeat_auto_fit
+            || a[i].min_is_pct != b[i].min_is_pct || a[i].max_is_pct != b[i].max_is_pct
+            || a[i].min_kind != b[i].min_kind || a[i].max_kind != b[i].max_kind
+            || a[i].is_pct != b[i].is_pct
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn content_tok_eq(a: ContentToken, b: ContentToken) -> bool {
+    match a {
+        ContentToken.Text { value } => match b {
+            ContentToken.Text { value: bv } => value == bv
+            _ => false
+        }
+        ContentToken.CounterPage => match b { ContentToken.CounterPage => true, _ => false }
+        ContentToken.CounterPages => match b { ContentToken.CounterPages => true, _ => false }
+        ContentToken.Attr { name } => match b {
+            ContentToken.Attr { name: bn } => name == bn
+            _ => false
+        }
+        ContentToken.StringRef { name, policy } => match b {
+            ContentToken.StringRef { name: bn, policy: bp } => name == bn && policy == bp
+            _ => false
+        }
+        ContentToken.Counter { name, style } => match b {
+            ContentToken.Counter { name: bn, style: bs } => name == bn && style == bs
+            _ => false
+        }
+        ContentToken.Counters { name, separator, style } => match b {
+            ContentToken.Counters { name: bn, separator: bsep, style: bs } =>
+                name == bn && separator == bsep && style == bs
+            _ => false
+        }
+    }
+}
+
+priv fn content_vec_eq(a: [ContentToken], b: [ContentToken]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !content_tok_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn clip_path_eq(a: ClipPathSpec, b: ClipPathSpec) -> bool {
+    match a {
+        ClipPathSpec.None => match b { ClipPathSpec.None => true, _ => false }
+        ClipPathSpec.Inset { top, right, bottom, left, radii } => match b {
+            ClipPathSpec.Inset { top: bt, right: br, bottom: bb, left: bl, radii: brd } =>
+                len_eq(top, bt) && len_eq(right, br) && len_eq(bottom, bb) && len_eq(left, bl)
+                    && corner_radii_eq(radii, brd)
+            _ => false
+        }
+        ClipPathSpec.Circle { radius, cx, cy } => match b {
+            ClipPathSpec.Circle { radius: br, cx: bcx, cy: bcy } =>
+                len_eq(radius, br) && len_eq(cx, bcx) && len_eq(cy, bcy)
+            _ => false
+        }
+        ClipPathSpec.Ellipse { rx, ry, cx, cy } => match b {
+            ClipPathSpec.Ellipse { rx: brx, ry: bry, cx: bcx, cy: bcy } =>
+                len_eq(rx, brx) && len_eq(ry, bry) && len_eq(cx, bcx) && len_eq(cy, bcy)
+            _ => false
+        }
+        ClipPathSpec.Polygon { points, fill_rule } => match b {
+            ClipPathSpec.Polygon { points: bp, fill_rule: bf } => {
+                if fill_rule != bf || points.len() != bp.len() { return false }
+                for i in 0..points.len() {
+                    if !len_eq(points[i].x, bp[i].x) || !len_eq(points[i].y, bp[i].y) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+priv fn counter_ops_eq(a: [CounterOp], b: [CounterOp]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].value != b[i].value { return false }
+    }
+    true
+}
+
+priv fn string_sets_eq(a: [StringSetOp], b: [StringSetOp]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || !content_vec_eq(a[i].content.view_of(), b[i].content.view_of()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn grid_areas_eq(a: [Vec<str>], b: [Vec<str>]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !str_vec_eq(a[i].view_of(), b[i].view_of()) { return false }
+    }
+    true
+}
+
+pub fn computed_style_eq(a: ComputedStyle, b: ComputedStyle) -> bool {
+    if a.unsupported_function != b.unsupported_function { return false }
+    if a.display != b.display || a.position != b.position || a.box_sizing != b.box_sizing
+        || a.overflow != b.overflow || a.visibility != b.visibility
+        || a.z_index != b.z_index || a.opacity != b.opacity
+        || a.color != b.color || a.background_color != b.background_color
+        || a.font_size != b.font_size || a.font_weight != b.font_weight || a.font_style != b.font_style
+        || a.text_align != b.text_align || a.vertical_align != b.vertical_align
+    {
+        return false
+    }
+    if a.anchor_name != b.anchor_name || a.position_exprs.len() != b.position_exprs.len() {
+        return false
+    }
+    for i in 0..a.position_exprs.len() {
+        let x = a.position_exprs[i]
+        let y = b.position_exprs[i]
+        if x.property != y.property || x.value != y.value || x.rem_pt != y.rem_pt || x.ch_pt != y.ch_pt
+            || x.lh_pt != y.lh_pt || x.rlh_pt != y.rlh_pt
+        {
+            return false
+        }
+    }
+    if !len_eq(a.width, b.width) || !len_eq(a.height, b.height) || a.calc_height != b.calc_height
+        || !len_eq(a.min_width, b.min_width) || !len_eq(a.max_width, b.max_width)
+        || !len_eq(a.min_height, b.min_height) || !len_eq(a.max_height, b.max_height)
+        || !len_eq(a.top, b.top) || !len_eq(a.right, b.right)
+        || !len_eq(a.bottom, b.bottom) || !len_eq(a.left, b.left)
+    {
+        return false
+    }
+    if !len_eq(a.margin_top, b.margin_top) || !len_eq(a.margin_right, b.margin_right)
+        || !len_eq(a.margin_bottom, b.margin_bottom) || !len_eq(a.margin_left, b.margin_left)
+        || !len_eq(a.padding_top, b.padding_top) || !len_eq(a.padding_right, b.padding_right)
+        || !len_eq(a.padding_bottom, b.padding_bottom) || !len_eq(a.padding_left, b.padding_left)
+    {
+        return false
+    }
+    if !border_side_eq(a.border_top, b.border_top) || !border_side_eq(a.border_right, b.border_right)
+        || !border_side_eq(a.border_bottom, b.border_bottom) || !border_side_eq(a.border_left, b.border_left)
+        || !corner_radii_eq(a.border_radius, b.border_radius)
+    {
+        return false
+    }
+    if a.line_height != b.line_height || a.line_height_is_mult != b.line_height_is_mult
+        || a.line_height_is_normal != b.line_height_is_normal
+        || a.letter_spacing != b.letter_spacing || a.word_spacing != b.word_spacing
+        || a.text_transform != b.text_transform || a.text_indent != b.text_indent
+        || a.text_indent_pct != b.text_indent_pct || a.white_space != b.white_space
+        || a.tab_size != b.tab_size || a.tab_size_is_length != b.tab_size_is_length
+        || a.overflow_x != b.overflow_x || a.overflow_y != b.overflow_y
+        || a.decoration_parent != b.decoration_parent
+        || a.text_underline != b.text_underline || a.text_line_through != b.text_line_through
+        || a.text_overline != b.text_overline || a.word_break_all != b.word_break_all
+        || a.word_break_keep_all != b.word_break_keep_all || a.hyphens_none != b.hyphens_none
+        || a.hyphens_auto != b.hyphens_auto
+        || a.overflow_wrap_break != b.overflow_wrap_break
+        || a.overflow_wrap_anywhere != b.overflow_wrap_anywhere
+        || a.list_style_type != b.list_style_type || a.list_style_inside != b.list_style_inside
+        || a.list_style_custom != b.list_style_custom
+    {
+        return false
+    }
+    if a.flex_direction != b.flex_direction || a.flex_wrap != b.flex_wrap
+        || a.justify_content != b.justify_content || a.align_items != b.align_items
+        || a.align_self != b.align_self || a.flex_grow != b.flex_grow || a.flex_shrink != b.flex_shrink
+        || !len_eq(a.flex_basis, b.flex_basis) || a.order != b.order
+        || a.row_gap != b.row_gap || a.column_gap != b.column_gap
+        || a.row_gap_pct != b.row_gap_pct || a.column_gap_pct != b.column_gap_pct
+        || a.grid_column != b.grid_column || a.grid_row != b.grid_row
+    {
+        return false
+    }
+    if a.border_collapse != b.border_collapse || a.border_spacing_h != b.border_spacing_h
+        || a.border_spacing_v != b.border_spacing_v || a.table_layout != b.table_layout
+        || a.empty_cells != b.empty_cells
+        || a.break_before != b.break_before || a.break_after != b.break_after
+        || a.clone_decoration != b.clone_decoration
+        || a.break_inside != b.break_inside || a.orphans != b.orphans || a.widows != b.widows
+        || a.has_content != b.has_content
+    {
+        return false
+    }
+    if a.float != b.float || a.clear != b.clear
+        || !outline_side_eq(a.outline, b.outline) || a.outline_offset != b.outline_offset
+        || a.aspect_ratio != b.aspect_ratio || a.object_fit != b.object_fit
+        || !len_eq(a.object_position.x, b.object_position.x) || !len_eq(a.object_position.y, b.object_position.y)
+        || !len_eq(a.transform_origin.x, b.transform_origin.x) || !len_eq(a.transform_origin.y, b.transform_origin.y)
+        || a.align_content != b.align_content || a.justify_items != b.justify_items
+        || a.justify_self != b.justify_self || a.grid_auto_flow != b.grid_auto_flow
+        || a.caption_side != b.caption_side || a.column_count != b.column_count
+        || !len_eq(a.column_width, b.column_width) || !border_side_eq(a.column_rule, b.column_rule)
+        || a.column_span_all != b.column_span_all || a.column_fill_auto != b.column_fill_auto
+        || a.text_overflow != b.text_overflow || a.text_align_last != b.text_align_last
+        || a.text_decoration_color != b.text_decoration_color
+        || a.text_decoration_style != b.text_decoration_style
+        || a.text_decoration_thickness != b.text_decoration_thickness
+        || a.text_decoration_thickness_from_font != b.text_decoration_thickness_from_font
+        || a.text_decoration_thickness_pct != b.text_decoration_thickness_pct
+        || !len_eq(a.text_underline_offset, b.text_underline_offset)
+        || a.svg_text_props != b.svg_text_props
+        || a.font_variant != b.font_variant || a.ligatures != b.ligatures || a.direction != b.direction
+        || a.dir_auto != b.dir_auto || a.unicode_bidi != b.unicode_bidi
+        || a.background_size.kind != b.background_size.kind
+        || !len_eq(a.background_size.width, b.background_size.width)
+        || !len_eq(a.background_size.height, b.background_size.height)
+        || !len_eq(a.background_position.x, b.background_position.x)
+        || !len_eq(a.background_position.y, b.background_position.y)
+        || a.background_repeat != b.background_repeat
+        || !len_eq(a.vertical_align_offset, b.vertical_align_offset)
+    {
+        return false
+    }
+    if a.grid_area != b.grid_area || a.lang != b.lang || a.page_name != b.page_name
+        || a.background_image_url != b.background_image_url
+    {
+        return false
+    }
+    if a.background_clip != b.background_clip || a.background_origin != b.background_origin
+        || a.isolation_isolate != b.isolation_isolate
+        || a.additional_backgrounds.len() != b.additional_backgrounds.len() {
+        return false
+    }
+    for i in 0..a.additional_backgrounds.len() {
+        let x = a.additional_backgrounds[i]
+        let y = b.additional_backgrounds[i]
+        if x.url != y.url || x.repeat != y.repeat || x.origin != y.origin || x.clip != y.clip
+            || x.size.kind != y.size.kind
+            || !len_eq(x.size.width, y.size.width) || !len_eq(x.size.height, y.size.height)
+            || !len_eq(x.position.x, y.position.x) || !len_eq(x.position.y, y.position.y)
+            || !opt_lin_grad_eq(x.linear_gradient, y.linear_gradient)
+            || !opt_rad_grad_eq(x.radial_gradient, y.radial_gradient)
+            || !opt_conic_grad_eq(x.conic_gradient, y.conic_gradient) {
+            return false
+        }
+    }
+    str_vec_eq(a.font_family.view_of(), b.font_family.view_of())
+        && opt_lin_grad_eq(a.background_gradient, b.background_gradient)
+        && opt_rad_grad_eq(a.background_radial_gradient, b.background_radial_gradient)
+        && opt_conic_grad_eq(a.background_conic_gradient, b.background_conic_gradient)
+        && shadows_eq(a.box_shadows.view_of(), b.box_shadows.view_of())
+        && transforms_eq(a.transforms.view_of(), b.transforms.view_of())
+        && grid_tracks_eq(a.grid_template_columns.view_of(), b.grid_template_columns.view_of())
+        && grid_tracks_eq(a.grid_template_rows.view_of(), b.grid_template_rows.view_of())
+        && grid_areas_eq(a.grid_template_areas.view_of(), b.grid_template_areas.view_of())
+        && grid_tracks_eq(a.grid_auto_rows.view_of(), b.grid_auto_rows.view_of())
+        && grid_tracks_eq(a.grid_auto_columns.view_of(), b.grid_auto_columns.view_of())
+        && content_vec_eq(a.content.view_of(), b.content.view_of())
+        && clip_path_eq(a.clip_path, b.clip_path)
+        && string_sets_eq(a.string_set.view_of(), b.string_set.view_of())
+        && counter_ops_eq(a.counter_reset.view_of(), b.counter_reset.view_of())
+        && counter_ops_eq(a.counter_increment.view_of(), b.counter_increment.view_of())
+}
+
+priv fn computed_style_hash(s: ComputedStyle) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let disp_u: u64 = match s.display {
+        Display.Block => 1, Display.FlowRoot => 2, Display.Inline => 3, Display.InlineBlock => 4
+        Display.Flex => 5, Display.InlineFlex => 6, Display.Grid => 7, Display.InlineGrid => 8
+        Display.Table => 9, Display.InlineTable => 20, Display.TableRowGroup => 10, Display.TableHeaderGroup => 11
+        Display.TableFooterGroup => 12, Display.TableRow => 13, Display.TableCell => 14
+        Display.TableColumn => 15, Display.TableColumnGroup => 16, Display.TableCaption => 17
+        Display.ListItem => 18, Display.None => 19
+    }
+    h = fnv_mix_u64(h, disp_u)
+    h = fnv_mix_u64(h, s.decoration_parent.to_u64())
+    h = fnv_mix_color(h, s.color)
+    h = fnv_mix_color(h, s.background_color)
+    h = fnv_mix_f64(h, s.font_size)
+    h = fnv_mix_u64(h, s.font_weight.to_u64())
+    h = fnv_mix_f64(h, s.line_height)
+    let ta_u: u64 = match s.text_align {
+        TextAlign.Left => 0, TextAlign.Center => 1, TextAlign.Right => 2, TextAlign.Justify => 3
+        TextAlign.Start => 4, TextAlign.End => 5
+    }
+    h = fnv_mix_u64(h, ta_u)
+    h = fnv_mix_len(h, s.width)
+    h = fnv_mix_len(h, s.height)
+    h = fnv_mix_len(h, s.margin_top)
+    h = fnv_mix_len(h, s.margin_bottom)
+    h = fnv_mix_len(h, s.padding_top)
+    h = fnv_mix_len(h, s.padding_left)
+    h = fnv_mix_f64(h, s.border_top.width)
+    h = fnv_mix_color(h, s.border_top.color)
+    h = fnv_mix_f64(h, s.border_bottom.width)
+    h = fnv_mix_color(h, s.border_bottom.color)
+    h = fnv_mix_f64(h, s.border_left.width)
+    h = fnv_mix_f64(h, s.border_right.width)
+    h = fnv_mix_f64(h, s.border_radius.tl)
+    h = fnv_mix_f64(h, s.opacity)
+    h = fnv_mix_u64(h, s.font_family.len())
+    if !s.font_family.is_empty() {
+        h = fnv_mix_str(h, s.font_family[0])
+    }
+    h = fnv_mix_u64(h, if s.has_content { 1 } else { 0 })
+    h = fnv_mix_u64(h, s.content.len())
+    h = fnv_mix_u64(h, s.box_shadows.len())
+    h = fnv_mix_u64(h, s.transforms.len())
+    h = fnv_mix_u64(h, s.grid_template_columns.len())
+    h = fnv_mix_str(h, s.page_name)
+    h = fnv_mix_u64(h, (if s.column_span_all { 1u64 } else { 0u64 }) | (if s.column_fill_auto { 2u64 } else { 0u64 }))
+    h
+}
+
+pub struct StylePool {
+    pub styles: Vec<ComputedStyle>
+    pub minimal_line_style_id: u32
+    pub svg_node_decls: Map<u32, Vec<(str, str)>>
+    priv buckets: Map<u32, u32>
+    priv next: Vec<u32>
+}
+
+pub fn StylePool.empty() -> StylePool {
+    StylePool {
+        styles: []
+        minimal_line_style_id: 0u32
+        svg_node_decls: Map.new<u32, Vec<(str, str)>>()
+        buckets: Map.new<u32, u32>()
+        next: []
+    }
+}
+
+pub fn StylePool.new() -> StylePool {
+    let pool = StylePool {
+        styles: []
+        minimal_line_style_id: 1u32
+        svg_node_decls: Map.new<u32, Vec<(str, str)>>()
+        buckets: Map.new<u32, u32>()
+        next: []
+    }
+    let _ = pool.intern(ComputedStyle.default())
+    let min_line = ComputedStyle.default()
+    min_line.display = Display.Block
+    pool.minimal_line_style_id = pool.intern(move min_line)
+    pool
+}
+
+pub fn StylePool.get(pool: StylePool, id: u32) -> ComputedStyle {
+    let idx = id.to_u64()
+    if idx < pool.styles.len() {
+        pool.styles[idx].clone()
+    } else {
+        ComputedStyle.default()
+    }
+}
+
+pub fn StylePool.intern(mut pool: StylePool, move s: ComputedStyle) -> u32 {
+    let h64 = computed_style_hash(s)
+    let h = (h64 ^ (h64 >> 32)).to_u32()
+    let head = pool.buckets.lookup(h) ?? DOM_NONE
+    let cur = head
+    while cur != DOM_NONE {
+        if computed_style_eq(pool.styles[cur.to_u64()], s) {
+            return cur
+        }
+        cur = pool.next[cur.to_u64()]
+    }
+    let new_id = pool.styles.len().to_u32()
+    pool.styles.push(move s)
+    pool.next.push(head)
+    pool.buckets.insert(h, new_id)
+    new_id
+}
+
+// ============================================================================
+// Blink Fixed-Point (LayoutUnit 1/64px) & Pixel-Snapping Helpers
+// 100% deterministic across Native CLI and Wasm (uses floor(x + 0.5) only).
+// ============================================================================
+
+// Blink StyleBuilderConverter::ClampLineWidth (style_builder_converter.cc:1961-1968):
+// non-zero CSS border widths in (0, 1px) snap to 1px (0.75pt); >= 1px floor to integer CSS px.
+pub fn blink_clamp_line_width(w_pt: f64) -> f64 {
+    if w_pt <= 0.0 {
+        return 0.0
+    }
+    let w_px = w_pt * (96.0 / 72.0)
+    if w_px < 1.0 {
+        0.75
+    } else {
+        std.f64.floor(w_px + 1.0e-6) * 0.75
+    }
+}
+
+// Blink LayoutUnit::FromFloatRound(px) quantized to 1/64 CSS px, returned in PDF points.
+pub fn blink_layout_unit_pt(pt: f64) -> f64 {
+    let raw_64 = std.f64.floor(pt * (96.0 / 72.0) * 64.0 + 0.5)
+    (raw_64 / 64.0) * 0.75
+}
+
+// Blink LayoutUnit(float) truncating conversion (layout_unit.h:166 SaturatedSet):
+// truncates positive CSS px * 64 toward zero (exact match for @page mm margins & CSS padding).
+pub fn blink_layout_unit_trunc_pt(pt: f64) -> f64 {
+    if pt <= 0.0 {
+        return 0.0
+    }
+    let raw_64 = std.f64.floor(pt * (96.0 / 72.0) * 64.0 + 1.0e-7)
+    (raw_64 / 64.0) * 0.75
+}
+
+// Blink integer CSS pixel rounding (round(px) * 0.75pt).
+pub fn blink_snap_px_pt(pt: f64) -> f64 {
+    std.f64.floor(pt * (96.0 / 72.0) + 0.5) * 0.75
+}
+
+// Blink LayoutUnit::Ceil() to integer CSS px (pagination_utils / page_border_box_layout_algorithm).
+pub fn blink_ceil_px_pt(pt: f64) -> f64 {
+    std.f64.ceil(pt * (96.0 / 72.0) - 1.0e-6) * 0.75
+}
+
+// ============================================================================
+// Font & Glyph Types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum Standard14Font {
+    Helvetica
+    HelveticaBold
+    HelveticaOblique
+    HelveticaBoldOblique
+    TimesRoman
+    TimesBold
+    TimesItalic
+    TimesBoldItalic
+    Courier
+    CourierBold
+    CourierOblique
+    CourierBoldOblique
+    Symbol
+    ZapfDingbats
+}
+
+@derive(Copy)
+pub struct FontMetrics {
+    pub units_per_em: u16
+    pub ascent: i16
+    pub descent: i16
+    pub line_gap: i16
+    pub cap_height: i16
+    pub x_height: i16
+    pub italic_angle: f64
+    pub bbox_min_x: i16
+    pub bbox_min_y: i16
+    pub bbox_max_x: i16
+    pub bbox_max_y: i16
+    pub flags: u32
+    pub stem_v: i16
+    pub underline_position: i16 = -100i16
+    pub underline_thickness: i16 = 50i16
+}
+
+pub fn FontMetrics.default_sans() -> FontMetrics {
+    FontMetrics {
+        units_per_em: 1000
+        ascent: 718
+        descent: -207
+        line_gap: 0
+        cap_height: 718
+        x_height: 523
+        italic_angle: 0.0
+        bbox_min_x: -166
+        bbox_min_y: -225
+        bbox_max_x: 1000
+        bbox_max_y: 931
+        flags: 32
+        stem_v: 88
+    }
+}
+
+pub struct FontInput {
+    pub family: str
+    pub weight: u16
+    pub style: FontStyle
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlyphWidthEntry {
+    pub gid: u16
+    pub width: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlyphUnicodeEntry {
+    pub gid: u16
+    pub codepoint: u32
+}
+
+@derive(Copy)
+pub struct PositionedGlyph {
+    pub gid: u16
+    pub codepoint: u32
+    pub x_advance: f64
+    pub x_offset: f64
+}
+
+pub struct PdfFontResource {
+    pub id: u32
+    pub name: str
+    pub is_truetype: bool
+    pub std14_name: str
+    pub metrics: FontMetrics
+    pub ttf_bytes: Vec<u8>
+    pub widths: Vec<GlyphWidthEntry>
+    pub to_unicode_entries: Vec<GlyphUnicodeEntry>
+    pub to_unicode_cmap: str
+}
+
+pub struct TextRun {
+    pub color_glyphs: Vec<bool> = []
+    pub color_layers: Vec<VectorPath> = []
+    pub x: f64
+    pub y: f64
+    pub font_id: u32
+    pub tag_id: u32 = 0u32
+    pub font_size: f64
+    pub color: Color
+    pub text: str
+    pub gids: Vec<u16>
+    pub letter_spacing: f64
+    pub word_spacing: f64
+    pub width: f64
+    pub kerns: Vec<f64> = []
+    pub snap_y: bool = true
+    pub actual_text: bool = false
+    pub y_offsets: Vec<f32> = []
+    pub pos_marks: bool = false
+    pub stroke_color: Option<Color> = .None
+    pub stroke_width: f64 = 0.0
+    pub stroke_line_join: LineJoin = LineJoin.Miter
+    pub paint_order_stroke_first: bool = false
+}
+
+// ============================================================================
+// Image Types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ImageFormat {
+    Jpeg
+    Png
+    Svg
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageColorSpace {
+    DeviceGray
+    DeviceRGB
+    DeviceCMYK
+}
+
+pub struct DecodedImage {
+    pub id: u32
+    pub format: ImageFormat
+    pub width: u32
+    pub height: u32
+    pub bits_per_component: u8
+    pub color_space: ImageColorSpace
+    pub data: Vec<u8>
+    pub alpha: Vec<u8>
+    pub invert_cmyk: bool = false
+    pub data_is_flate: bool = false
+    pub alpha_is_flate: bool = false
+    pub png_predictor: u8 = 0u8
+    pub png_colors: u8 = 0u8
+    pub palette: Vec<u8> = []
+}
+
+pub struct NamedImageEntry {
+    pub name: str
+    pub hash: u64
+    pub raw_len: u64
+    pub image: DecodedImage
+}
+
+pub enum ImageCacheKey {
+    Registered { bytes: Vec<u8> }
+    DataUri { uri: str }
+}
+
+pub struct CachedImageEntry {
+    pub key: ImageCacheKey
+    pub hash: u64
+    pub raw_len: u64
+    pub byte_cost: u64
+    pub image: DecodedImage
+}
+
+pub struct ImageCache {
+    pub named: Vec<NamedImageEntry>
+    pub cached: Vec<CachedImageEntry>
+    pub cached_bytes: u64
+    pub max_entries: u64
+    pub max_bytes: u64
+}
+
+// ============================================================================
+// SVG & Vector Graphics IR
+// ============================================================================
+
+@derive(Copy)
+pub enum PathOp {
+    MoveTo { x: f64, y: f64 }
+    LineTo { x: f64, y: f64 }
+    CurveTo { x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64 }
+    Close
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineCap {
+    Butt
+    Round
+    Square
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineJoin {
+    Miter
+    Round
+    Bevel
+}
+
+@derive(Copy, Eq, Show)
+pub enum FillRule {
+    NonZero
+    EvenOdd
+}
+
+pub struct VectorPath {
+    pub ops: Vec<PathOp>
+    pub fill_color: Option<Color>
+    pub fill_gradient: Option<LinearGradient>
+    pub fill_rule: FillRule
+    pub stroke_color: Option<Color>
+    pub stroke_width: f64
+    pub line_cap: LineCap
+    pub line_join: LineJoin
+    pub dash_array: Vec<f64>
+    pub dash_offset: f64
+    pub fill_opacity: f64
+    pub stroke_opacity: f64
+    pub fill_radial_gradient: Option<RadialGradient> = .None
+    pub stroke_gradient: Option<LinearGradient> = .None
+    pub stroke_radial_gradient: Option<RadialGradient> = .None
+    pub paint_order_stroke_first: bool = false
+}
+
+pub fn VectorPath.empty() -> VectorPath {
+    VectorPath {
+        ops: []
+        fill_color: .None
+        fill_gradient: .None
+        fill_rule: FillRule.NonZero
+        stroke_color: .None
+        stroke_width: 1.0
+        line_cap: LineCap.Butt
+        line_join: LineJoin.Miter
+        dash_array: []
+        dash_offset: 0.0
+        fill_opacity: 1.0
+        stroke_opacity: 1.0
+    }
+}
+
+// ============================================================================
+// Layout Box Tree & Page Display List
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum BoxKind {
+    Block
+    Inline
+    InlineBlock
+    TextLine
+    Flex
+    Grid
+    Table
+    TableHeaderGroup
+    TableBodyGroup
+    TableFooterGroup
+    TableRow
+    TableCell
+    Image
+    Svg
+    Anonymous
+}
+
+pub enum DrawCommand {
+    BeginFigure { tag_id: u32 }
+    EndFigure
+    SaveState
+    RestoreState
+    SetOpacity { fill_alpha: f64, stroke_alpha: f64 }
+    BeginOpacityGroup { alpha: f64 }
+    EndOpacityGroup
+    Transform { matrix: Matrix2D }
+    ClipRect { rect: Rect, radii: CornerRadii }
+    ClipPath { ops: Vec<PathOp>, fill_rule: FillRule }
+    ClipText { runs: Vec<TextRun> }
+    FillRect { rect: Rect, radii: CornerRadii, color: Color }
+    StrokeRect { rect: Rect, radii: CornerRadii, color: Color, width: f64, style: BorderStyle }
+    FillLinearGradient { rect: Rect, radii: CornerRadii, gradient: LinearGradient }
+    FillRadialGradient { rect: Rect, radii: CornerRadii, gradient: RadialGradient }
+    FillConicGradient { rect: Rect, radii: CornerRadii, gradient: ConicGradient }
+    DrawLine { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: BorderStyle }
+    DrawTextDecoration { x1: f64, y1: f64, x2: f64, y2: f64, color: Color, width: f64, style: TextDecorationStyle }
+    DrawPath { path: VectorPath }
+    DrawText { run: TextRun }
+    DrawImage { image_id: u32, rect: Rect }
+}
+
+pub const BOX_EXTRA_NONE: u32 = 0xFFFF_FFFFu32
+pub const COMPACT_RUN_FLAG_SNAP_Y: u16 = 1u16
+pub const COMPACT_RUN_FLAG_ACTUAL_TEXT: u16 = 2u16
+pub const COMPACT_RUN_FLAG_HAS_Y_OFF: u16 = 4u16
+pub const COMPACT_RUN_FLAG_POS_MARKS: u16 = 8u16
+pub const TEXT_KERN_NONE: u32 = 0xFFFF_FFFFu32
+
+const TEXT_RUN_CHUNK_SHIFT: u64 = 9u64
+const TEXT_RUN_CHUNK_SIZE: u64 = 512u64
+const TEXT_RUN_CHUNK_MASK: u64 = 511u64
+const TEXT_GID_CHUNK_SHIFT: u64 = 13u64
+const TEXT_GID_CHUNK_SIZE: u64 = 8192u64
+const TEXT_GID_CHUNK_MASK: u64 = 8191u64
+const TEXT_KERN_CHUNK_SHIFT: u64 = 11u64
+const TEXT_KERN_CHUNK_SIZE: u64 = 2048u64
+const TEXT_KERN_CHUNK_MASK: u64 = 2047u64
+
+pub struct BoxEdges {
+    pub margin: EdgeValues
+    pub padding: EdgeValues
+    pub border: EdgeValues
+}
+
+pub fn BoxEdges.zero() -> BoxEdges {
+    BoxEdges {
+        margin: EdgeValues.zero()
+        padding: EdgeValues.zero()
+        border: EdgeValues.zero()
+    }
+}
+
+priv fn edge_vals_eq(a: EdgeValues, b: EdgeValues) -> bool {
+    a.top == b.top && a.right == b.right && a.bottom == b.bottom && a.left == b.left
+}
+
+priv fn box_edges_eq(a: BoxEdges, b: BoxEdges) -> bool {
+    edge_vals_eq(a.margin, b.margin)
+        && edge_vals_eq(a.padding, b.padding)
+        && edge_vals_eq(a.border, b.border)
+}
+
+priv fn box_edges_hash(e: BoxEdges) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    h = fnv_mix_f64(h, e.margin.top)
+    h = fnv_mix_f64(h, e.margin.right)
+    h = fnv_mix_f64(h, e.margin.bottom)
+    h = fnv_mix_f64(h, e.margin.left)
+    h = fnv_mix_f64(h, e.padding.top)
+    h = fnv_mix_f64(h, e.padding.right)
+    h = fnv_mix_f64(h, e.padding.bottom)
+    h = fnv_mix_f64(h, e.padding.left)
+    h = fnv_mix_f64(h, e.border.top)
+    h = fnv_mix_f64(h, e.border.right)
+    h = fnv_mix_f64(h, e.border.bottom)
+    h = fnv_mix_f64(h, e.border.left)
+    h
+}
+
+pub struct EdgePool {
+    pub edges: Vec<BoxEdges>
+    priv buckets: Map<u32, u32>
+    priv next: Vec<u32>
+}
+
+pub fn EdgePool.empty() -> EdgePool {
+    EdgePool {
+        edges: []
+        buckets: Map.new<u32, u32>()
+        next: []
+    }
+}
+
+pub fn EdgePool.new() -> EdgePool {
+    let p = EdgePool {
+        edges: []
+        buckets: Map.new<u32, u32>()
+        next: []
+    }
+    let _ = p.intern(BoxEdges.zero())
+    p
+}
+
+pub fn EdgePool.get(pool: EdgePool, id: u32) -> BoxEdges {
+    let idx = id.to_u64()
+    if idx < pool.edges.len() { pool.edges[idx].clone() } else { BoxEdges.zero() }
+}
+
+pub fn EdgePool.intern(mut pool: EdgePool, e: BoxEdges) -> u32 {
+    if e.margin.top == 0.0 && e.margin.right == 0.0 && e.margin.bottom == 0.0 && e.margin.left == 0.0
+        && e.padding.top == 0.0 && e.padding.right == 0.0 && e.padding.bottom == 0.0 && e.padding.left == 0.0
+        && e.border.top == 0.0 && e.border.right == 0.0 && e.border.bottom == 0.0 && e.border.left == 0.0
+        && !pool.edges.is_empty()
+    {
+        return 0u32
+    }
+    let h64 = box_edges_hash(e)
+    let h = (h64 ^ (h64 >> 32)).to_u32()
+    let head = pool.buckets.lookup(h) ?? DOM_NONE
+    let cur = head
+    while cur != DOM_NONE {
+        if box_edges_eq(pool.edges[cur.to_u64()], e) {
+            return cur
+        }
+        cur = pool.next[cur.to_u64()]
+    }
+    let new_id = pool.edges.len().to_u32()
+    pool.edges.push(e.clone())
+    pool.next.push(head)
+    pool.buckets.insert(h, new_id)
+    new_id
+}
+
+@derive(Copy)
+pub struct TextSpacing {
+    pub letter_spacing: f64
+    pub word_spacing: f64
+}
+
+// Interned per-run visual style (~10 unique entries per document!)
+@derive(Copy)
+pub struct RunStyle {
+    pub font_size: f32
+    pub color: Color
+    pub font_id: u16
+    pub spacing_idx: u16
+    pub flags: u16
+}
+
+// Keep the structure owner on each run, separate from the shared visual style.
+@derive(Copy)
+pub struct CompactTextRun {
+    pub y: f64
+    pub x: f32
+    pub width: f32
+    pub gid_start: u32
+    pub kern_start: u32
+    pub gid_len: u16
+    pub run_style_idx: u16
+    pub tag_id: u32 = 0u32
+}
+
+// Chunked zero-doubling text run arena (512-run / 8,192-GID / 2,048-kern slabs + interned RunStyle + sparse text/y_offset)
+pub struct TextRunPool {
+    pub run_chunks: Vec<Vec<CompactTextRun>>
+    pub run_count: u64
+    pub gid_chunks: Vec<Vec<u16>>
+    pub gid_count: u64
+    pub kern_chunks: Vec<Vec<f32>>
+    pub kern_count: u64
+    pub text_bytes: Vec<u8>
+    pub text_spans: Vec<(u32, u32, u16)>
+    pub mark_y_offsets: Vec<f32>
+    pub mark_y_spans: Vec<(u32, u32, u16)>
+    pub spacings: Vec<TextSpacing>
+    pub run_styles: Vec<RunStyle>
+    pub last_rs_idx: u16 = 0u16
+    pub retain_all_text: bool
+}
+
+pub fn TextRunPool.new() -> TextRunPool {
+    TextRunPool {
+        run_chunks: []
+        run_count: 0u64
+        gid_chunks: []
+        gid_count: 0u64
+        kern_chunks: []
+        kern_count: 0u64
+        text_bytes: []
+        text_spans: []
+        mark_y_offsets: []
+        mark_y_spans: []
+        spacings: [TextSpacing { letter_spacing: 0.0, word_spacing: 0.0 }]
+        run_styles: []
+        last_rs_idx: 0u16
+        retain_all_text: false
+    }
+}
+
+pub fn TextRunPool.intern_run_style(
+    mut pool: TextRunPool,
+    font_size: f32,
+    color: Color,
+    font_id: u16,
+    spacing_idx: u16,
+    flags: u16,
+) -> u16 {
+    let n = pool.run_styles.len()
+    let mru = pool.last_rs_idx.to_u64()
+    if mru < n {
+        let s = pool.run_styles[mru]
+        if s.font_id == font_id && s.font_size == font_size && s.color == color
+            && s.spacing_idx == spacing_idx && s.flags == flags
+        {
+            return pool.last_rs_idx
+        }
+    }
+    for i in 0..n {
+        let s = pool.run_styles[i]
+        if s.font_id == font_id
+            && s.font_size == font_size
+            && s.color == color
+            && s.spacing_idx == spacing_idx
+            && s.flags == flags
+        {
+            pool.last_rs_idx = i.to_u16()
+            return pool.last_rs_idx
+        }
+    }
+    if n >= 65535 {
+        return 0u16
+    }
+    pool.run_styles.push(RunStyle { font_size, color, font_id, spacing_idx, flags })
+    pool.last_rs_idx = n.to_u16()
+    pool.last_rs_idx
+}
+
+pub fn TextRunPool.get_run_style(pool: TextRunPool, idx: u16) -> RunStyle {
+    if idx.to_u64() < pool.run_styles.len() {
+        pool.run_styles[idx.to_u64()]
+    } else {
+        RunStyle { font_size: 12.0f32, color: Color.black(), font_id: 0u16, spacing_idx: 0u16, flags: 0u16 }
+    }
+}
+
+pub fn TextRunPool.len(pool: TextRunPool) -> u64 {
+    pool.run_count
+}
+
+pub fn TextRunPool.get(pool: TextRunPool, idx: u64) -> CompactTextRun {
+    pool.run_chunks[idx >> TEXT_RUN_CHUNK_SHIFT][idx & TEXT_RUN_CHUNK_MASK]
+}
+
+pub fn TextRunPool.run_y(pool: TextRunPool, idx: u64) -> f64 {
+    if idx < pool.run_count {
+        pool.run_chunks[idx >> TEXT_RUN_CHUNK_SHIFT][idx & TEXT_RUN_CHUNK_MASK].y
+    } else {
+        0.0
+    }
+}
+
+pub fn TextRunPool.run_width(pool: TextRunPool, idx: u64) -> f64 {
+    if idx < pool.run_count {
+        pool.run_chunks[idx >> TEXT_RUN_CHUNK_SHIFT][idx & TEXT_RUN_CHUNK_MASK].width.to_f64()
+    } else {
+        0.0
+    }
+}
+
+pub fn TextRunPool.gid_at(pool: TextRunPool, idx: u64) -> u16 {
+    pool.gid_chunks[idx >> TEXT_GID_CHUNK_SHIFT][idx & TEXT_GID_CHUNK_MASK]
+}
+
+pub fn TextRunPool.push_gid(mut pool: TextRunPool, g: u16) {
+    let ci = pool.gid_count >> TEXT_GID_CHUNK_SHIFT
+    if ci >= pool.gid_chunks.len() {
+        let cap = if pool.gid_chunks.is_empty() { 256u64 } else { TEXT_GID_CHUNK_SIZE }
+        pool.gid_chunks.push(Vec.with_capacity<u16>(cap))
+    }
+    pool.gid_chunks[ci].push(g)
+    pool.gid_count += 1
+}
+
+pub fn TextRunPool.kern_at(pool: TextRunPool, idx: u64) -> f32 {
+    pool.kern_chunks[idx >> TEXT_KERN_CHUNK_SHIFT][idx & TEXT_KERN_CHUNK_MASK]
+}
+
+pub fn TextRunPool.push_kern(mut pool: TextRunPool, k: f32) {
+    let ci = pool.kern_count >> TEXT_KERN_CHUNK_SHIFT
+    if ci >= pool.kern_chunks.len() {
+        let cap = if pool.kern_chunks.is_empty() { 256u64 } else { TEXT_KERN_CHUNK_SIZE }
+        pool.kern_chunks.push(Vec.with_capacity<f32>(cap))
+    }
+    pool.kern_chunks[ci].push(k)
+    pool.kern_count += 1
+}
+
+pub fn TextRunPool.set_kern(mut pool: TextRunPool, idx: u64, k: f32) {
+    pool.kern_chunks[idx >> TEXT_KERN_CHUNK_SHIFT][idx & TEXT_KERN_CHUNK_MASK] = k
+}
+
+pub fn TextRunPool.push_compact(mut pool: TextRunPool, r: CompactTextRun) -> u32 {
+    let idx = pool.run_count.to_u32()
+    let ci = pool.run_count >> TEXT_RUN_CHUNK_SHIFT
+    if ci >= pool.run_chunks.len() {
+        let cap = if pool.run_chunks.is_empty() { 64u64 } else { TEXT_RUN_CHUNK_SIZE }
+        pool.run_chunks.push(Vec.with_capacity<CompactTextRun>(cap))
+    }
+    pool.run_chunks[ci].push(r)
+    pool.run_count += 1
+    idx
+}
+
+priv fn span_table_lookup(spans: [(u32, u32, u16)], run_idx: u32) -> Option<(u32, u16)> {
+    let lo: u64 = 0
+    let hi: u64 = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = spans[mid].0
+        if run_idx < k {
+            hi = mid
+        } else if run_idx > k {
+            lo = mid + 1
+        } else {
+            return .Some((spans[mid].1, spans[mid].2))
+        }
+    }
+    .None
+}
+
+pub fn TextRunPool.truncate(mut pool: TextRunPool, new_len: u64) {
+    if new_len >= pool.run_count {
+        return
+    }
+    let keep_chunks = if new_len == 0 { 0u64 } else { ((new_len - 1) >> TEXT_RUN_CHUNK_SHIFT) + 1 }
+    pool.run_chunks.truncate(keep_chunks)
+    if keep_chunks > 0 {
+        let rem = new_len - ((keep_chunks - 1) << TEXT_RUN_CHUNK_SHIFT)
+        pool.run_chunks[keep_chunks - 1].truncate(rem)
+    }
+    pool.run_count = new_len
+    let nl32 = new_len.to_u32()
+    while !pool.text_spans.is_empty() && pool.text_spans[pool.text_spans.len() - 1].0 >= nl32 {
+        pool.text_spans.truncate(pool.text_spans.len() - 1)
+    }
+    while !pool.mark_y_spans.is_empty() && pool.mark_y_spans[pool.mark_y_spans.len() - 1].0 >= nl32 {
+        pool.mark_y_spans.truncate(pool.mark_y_spans.len() - 1)
+    }
+}
+
+@derive(Copy)
+pub struct TextRunPoolMark {
+    pub run_count: u64
+    pub gid_count: u64
+    pub kern_count: u64
+    pub text_bytes_len: u64
+    pub text_spans_len: u64
+    pub mark_y_offsets_len: u64
+    pub mark_y_spans_len: u64
+}
+
+pub fn TextRunPool.mark(pool: TextRunPool) -> TextRunPoolMark {
+    TextRunPoolMark {
+        run_count: pool.run_count
+        gid_count: pool.gid_count
+        kern_count: pool.kern_count
+        text_bytes_len: pool.text_bytes.len()
+        text_spans_len: pool.text_spans.len()
+        mark_y_offsets_len: pool.mark_y_offsets.len()
+        mark_y_spans_len: pool.mark_y_spans.len()
+    }
+}
+
+pub fn TextRunPool.rewind(mut pool: TextRunPool, m: TextRunPoolMark) {
+    if m.run_count < pool.run_count {
+        let keep_r = if m.run_count == 0 { 0u64 } else { ((m.run_count - 1) >> TEXT_RUN_CHUNK_SHIFT) + 1 }
+        if keep_r == 0 && !pool.run_chunks.is_empty() {
+            pool.run_chunks.truncate(1)
+            pool.run_chunks[0].truncate(0)
+        } else {
+            pool.run_chunks.truncate(keep_r)
+            if keep_r > 0 {
+                pool.run_chunks[keep_r - 1].truncate(m.run_count - ((keep_r - 1) << TEXT_RUN_CHUNK_SHIFT))
+            }
+        }
+        pool.run_count = m.run_count
+    }
+    if m.gid_count < pool.gid_count {
+        let keep_g = if m.gid_count == 0 { 0u64 } else { ((m.gid_count - 1) >> TEXT_GID_CHUNK_SHIFT) + 1 }
+        if keep_g == 0 && !pool.gid_chunks.is_empty() {
+            pool.gid_chunks.truncate(1)
+            pool.gid_chunks[0].truncate(0)
+        } else {
+            pool.gid_chunks.truncate(keep_g)
+            if keep_g > 0 {
+                pool.gid_chunks[keep_g - 1].truncate(m.gid_count - ((keep_g - 1) << TEXT_GID_CHUNK_SHIFT))
+            }
+        }
+        pool.gid_count = m.gid_count
+    }
+    if m.kern_count < pool.kern_count {
+        let keep_k = if m.kern_count == 0 { 0u64 } else { ((m.kern_count - 1) >> TEXT_KERN_CHUNK_SHIFT) + 1 }
+        if keep_k == 0 && !pool.kern_chunks.is_empty() {
+            pool.kern_chunks.truncate(1)
+            pool.kern_chunks[0].truncate(0)
+        } else {
+            pool.kern_chunks.truncate(keep_k)
+            if keep_k > 0 {
+                pool.kern_chunks[keep_k - 1].truncate(m.kern_count - ((keep_k - 1) << TEXT_KERN_CHUNK_SHIFT))
+            }
+        }
+        pool.kern_count = m.kern_count
+    }
+    if m.text_bytes_len < pool.text_bytes.len() {
+        pool.text_bytes.truncate(m.text_bytes_len)
+    }
+    if m.text_spans_len < pool.text_spans.len() {
+        pool.text_spans.truncate(m.text_spans_len)
+    }
+    if m.mark_y_offsets_len < pool.mark_y_offsets.len() {
+        pool.mark_y_offsets.truncate(m.mark_y_offsets_len)
+    }
+    if m.mark_y_spans_len < pool.mark_y_spans.len() {
+        pool.mark_y_spans.truncate(m.mark_y_spans_len)
+    }
+}
+
+// Direct shaping appends an untagged run. Assign its owner before any clones.
+pub fn TextRunPool.tag_run(mut pool: TextRunPool, run_idx: u32, tag_id: u32) {
+    if tag_id != 0u32 {
+        let idx = run_idx.to_u64()
+        pool.run_chunks[idx >> TEXT_RUN_CHUNK_SHIFT][idx & TEXT_RUN_CHUNK_MASK].tag_id = tag_id
+    }
+}
+
+pub fn TextRunPool.clear_tag(mut pool: TextRunPool, idx: u64) -> () {
+    pool.run_chunks[idx >> TEXT_RUN_CHUNK_SHIFT][idx & TEXT_RUN_CHUNK_MASK].tag_id = 0u32
+}
+
+pub fn TextRunPool.shift_run(mut pool: TextRunPool, idx: u64, dx: f64, dy: f64) {
+    if idx < pool.run_count {
+        let ci = idx >> TEXT_RUN_CHUNK_SHIFT
+        let slot = idx & TEXT_RUN_CHUNK_MASK
+        let r = pool.run_chunks[ci][slot]
+        pool.run_chunks[ci][slot].x = (r.x.to_f64() + dx).to_f32()
+        pool.run_chunks[ci][slot].y = r.y + dy
+    }
+}
+
+pub fn TextRunPool.clone_run(mut pool: TextRunPool, idx: u64) -> u32 {
+    let r = pool.get(idx)
+    let new_idx = pool.push_compact(r)
+    let old32 = idx.to_u32()
+    if !pool.text_spans.is_empty() {
+        if span_table_lookup(pool.text_spans.view_of(), old32) is .Some((ts, tl)) {
+            pool.text_spans.push((new_idx, ts, tl))
+        }
+    }
+    if !pool.mark_y_spans.is_empty() {
+        if span_table_lookup(pool.mark_y_spans.view_of(), old32) is .Some((ys, yl)) {
+            pool.mark_y_spans.push((new_idx, ys, yl))
+        }
+    }
+    new_idx
+}
+
+pub fn TextRunPool.clone_run_at_x(mut pool: TextRunPool, idx: u64, new_x: f64) -> u32 {
+    let new_idx = pool.clone_run(idx)
+    let ni = new_idx.to_u64()
+    pool.run_chunks[ni >> TEXT_RUN_CHUNK_SHIFT][ni & TEXT_RUN_CHUNK_MASK].x = new_x.to_f32()
+    new_idx
+}
+
+pub fn TextRunPool.record_text_span(mut pool: TextRunPool, run_idx: u32, text: str) {
+    let tlen = if text.len() > 65535 { 65535u64 } else { text.len() }
+    if tlen == 0 {
+        return
+    }
+    let start = pool.text_bytes.len().to_u32()
+    for ti in 0..tlen {
+        pool.text_bytes.push(text.byte(ti))
+    }
+    pool.text_spans.push((run_idx, start, tlen.to_u16()))
+}
+
+pub fn TextRunPool.record_mark_y_offsets(mut pool: TextRunPool, run_idx: u32, y_offs: [f32]) {
+    let ylen = if y_offs.len() > 65535 { 65535u64 } else { y_offs.len() }
+    if ylen == 0 {
+        return
+    }
+    let start = pool.mark_y_offsets.len().to_u32()
+    for yi in 0..ylen {
+        pool.mark_y_offsets.push(y_offs[yi])
+    }
+    pool.mark_y_spans.push((run_idx, start, ylen.to_u16()))
+}
+
+pub fn TextRunPool.run_text_at(pool: TextRunPool, idx: u64) -> str {
+    if pool.text_spans.is_empty() || idx >= pool.run_count {
+        return ""
+    }
+    if span_table_lookup(pool.text_spans.view_of(), idx.to_u32()) is .Some((ts, tl)) {
+        let s = ts.to_u64()
+        let e = s + tl.to_u64()
+        if e <= pool.text_bytes.len() {
+            return std.text.from_utf8_lossy(pool.text_bytes.view_of()[s..e])
+        }
+    }
+    ""
+}
+
+pub fn TextRunPool.run_y_offsets_span(pool: TextRunPool, run_idx: u32) -> Option<(u32, u16)> {
+    if pool.mark_y_spans.is_empty() {
+        return .None
+    }
+    span_table_lookup(pool.mark_y_spans.view_of(), run_idx)
+}
+
+pub fn TextRunPool.get_spacing(pool: TextRunPool, spacing_idx: u16) -> TextSpacing {
+    if spacing_idx.to_u64() < pool.spacings.len() {
+        pool.spacings[spacing_idx.to_u64()]
+    } else {
+        TextSpacing { letter_spacing: 0.0, word_spacing: 0.0 }
+    }
+}
+
+pub fn TextRunPool.intern_spacing(mut pool: TextRunPool, ls: f64, ws: f64) -> u16 {
+    if ls == 0.0 && ws == 0.0 {
+        return 0u16
+    }
+    for i in 0..pool.spacings.len() {
+        if pool.spacings[i].letter_spacing == ls && pool.spacings[i].word_spacing == ws {
+            return i.to_u16()
+        }
+    }
+    if pool.spacings.len() >= 65535 {
+        return 0u16
+    }
+    let idx = pool.spacings.len().to_u16()
+    pool.spacings.push(TextSpacing { letter_spacing: ls, word_spacing: ws })
+    idx
+}
+
+pub fn TextRunPool.push_text_run(mut pool: TextRunPool, run: TextRun) -> u32 {
+    let gid_start = pool.gid_count.to_u32()
+    let gid_len = if run.gids.len() > 65535 { 65535u16 } else { run.gids.len().to_u16() }
+    for i in 0..gid_len.to_u64() {
+        pool.push_gid(run.gids[i])
+    }
+    let kern_start = if run.kerns.is_empty() || gid_len == 0 {
+        TEXT_KERN_NONE
+    } else {
+        let ks = pool.kern_count.to_u32()
+        for i in 0..gid_len.to_u64() {
+            let kv = if i < run.kerns.len() { run.kerns[i].to_f32() } else { 0.0f32 }
+            pool.push_kern(kv)
+        }
+        ks
+    }
+    let spacing_idx = pool.intern_spacing(run.letter_spacing, run.word_spacing)
+    let flags: u16 = (if run.snap_y { COMPACT_RUN_FLAG_SNAP_Y } else { 0u16 })
+        | (if run.actual_text { COMPACT_RUN_FLAG_ACTUAL_TEXT } else { 0u16 })
+        | (if !run.y_offsets.is_empty() { COMPACT_RUN_FLAG_HAS_Y_OFF } else { 0u16 })
+        | (if run.pos_marks { COMPACT_RUN_FLAG_POS_MARKS } else { 0u16 })
+    let run_style_idx = pool.intern_run_style(
+        run.font_size.to_f32(), run.color, run.font_id.to_u16(), spacing_idx, flags
+    )
+    let idx = pool.push_compact(CompactTextRun {
+        tag_id: run.tag_id
+        y: run.y
+        x: run.x.to_f32()
+        width: run.width.to_f32()
+        gid_start
+        kern_start
+        gid_len
+        run_style_idx
+    })
+    if pool.retain_all_text || run.font_id < 14 || run.actual_text {
+        pool.record_text_span(idx, run.text)
+    }
+    if !run.y_offsets.is_empty() {
+        pool.record_mark_y_offsets(idx, run.y_offsets.view_of())
+    }
+    idx
+}
+
+pub fn TextRunPool.materialize(pool: TextRunPool, run_idx: u64) -> TextRun {
+    let r = pool.get(run_idx)
+    let rs = pool.get_run_style(r.run_style_idx)
+    let gl = r.gid_len.to_u64()
+    let gids: Vec<u16> = Vec.with_capacity<u16>(gl)
+    let gs = r.gid_start.to_u64()
+    for i in 0..gl {
+        gids.push(pool.gid_at(gs + i))
+    }
+    let kerns: Vec<f64> = if r.kern_start != TEXT_KERN_NONE && gl > 0 {
+        let kv: Vec<f64> = Vec.with_capacity<f64>(gl)
+        let ks = r.kern_start.to_u64()
+        for i in 0..gl {
+            kv.push(pool.kern_at(ks + i).to_f64())
+        }
+        kv
+    } else {
+        []
+    }
+    let y_offsets: Vec<f32> = if (rs.flags & COMPACT_RUN_FLAG_HAS_Y_OFF) != 0u16 {
+        if pool.run_y_offsets_span(run_idx.to_u32()) is .Some((ys, yl)) {
+            let yv: Vec<f32> = Vec.with_capacity<f32>(yl.to_u64())
+            let ysu = ys.to_u64()
+            for i in 0..yl.to_u64() {
+                yv.push(pool.mark_y_offsets[ysu + i])
+            }
+            yv
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+    let sp = pool.get_spacing(rs.spacing_idx)
+    TextRun {
+        tag_id: r.tag_id
+        x: r.x.to_f64()
+        y: r.y
+        font_id: rs.font_id.to_u32()
+        font_size: rs.font_size.to_f64()
+        color: rs.color
+        text: pool.run_text_at(run_idx)
+        gids
+        letter_spacing: sp.letter_spacing
+        word_spacing: sp.word_spacing
+        width: r.width.to_f64()
+        kerns
+        snap_y: (rs.flags & COMPACT_RUN_FLAG_SNAP_Y) != 0u16
+        actual_text: (rs.flags & COMPACT_RUN_FLAG_ACTUAL_TEXT) != 0u16
+        y_offsets
+        pos_marks: (rs.flags & COMPACT_RUN_FLAG_POS_MARKS) != 0u16
+    }
+}
+
+// Adjacent layers with the same URL and size reuse a decoded tile.
+// Positions are applied at paint time, relative to each fragment.
+pub struct BackgroundTile {
+    pub image_id: Option<u32>
+    pub commands: Vec<DrawCommand>
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy)
+pub struct CollapsedGridEdge {
+    pub side: BorderSide
+    pub box_order: u32
+}
+
+pub struct TableRowCollapsedEdges {
+    pub col_xs: Vec<f64>
+    pub top_edges: Vec<CollapsedGridEdge>
+    pub bot_edges: Vec<CollapsedGridEdge>
+    pub vert_edges: Vec<CollapsedGridEdge>
+    pub frag_top_half: bool = false
+    pub frag_bot_half: bool = false
+}
+
+pub struct TablePartBgLayer {
+    pub style_id: u32
+    pub rect: Rect
+    pub origin: Rect
+    pub col_start: u32 = 0u32
+    pub col_end: u32 = 0xFFFF_FFFFu32
+    pub extra_id: u32 = BOX_EXTRA_NONE
+}
+
+pub struct LayoutExtra {
+    // Set on the root when printing required a wider layout viewport.
+    pub print_scale: f64 = 1.0
+    pub node_id: Option<u32>
+    pub content_rect_override: Option<Rect>
+    pub image_id: Option<u32>
+    pub background_tiles: Vec<BackgroundTile>
+    pub background_tile_ids: Vec<u32>
+    pub svg_commands: Vec<DrawCommand>
+    pub link_href: str
+    pub anchor_id: str
+    // CSS anchor positioning uses layout identities, independent of HTML ids.
+    // The target records its first fragment (page, y), the positioned box
+    // records (target extra id, block offset from that target).
+    pub anchor_fragment: Option<(u32, f64)> = .None
+    pub position_anchor: Option<(u32, f64)> = .None
+    pub heading_level: u8
+    pub heading_text: str
+    pub z_index: i32
+    pub column_rule_xs: Vec<f64>
+    pub column_rule_spans: Vec<(f64, f64, f64)> = []
+    pub mc_cols: u32 = 0u32
+    pub mc_col_w: f64 = 0.0
+    pub mc_gap: f64 = 0.0
+    pub slice_stitched_y_offset: f64 = 0.0
+    pub slice_stitched_total_h: f64 = 0.0
+    pub slice_cut_edges: u8 = 0u8
+    pub line_baseline_y: f64 = -1.0
+    pub table_grid_rect: Option<Rect> = .None
+    pub collapsed_row_edges: Option<TableRowCollapsedEdges> = .None
+    pub table_part_bgs: Vec<TablePartBgLayer> = []
+    pub cell_col_start: u32 = 0u32
+    pub cell_col_end: u32 = 0u32
+    pub canvas_bg_style_id: u32 = STYLE_NONE
+    pub canvas_bg_extra_id: u32 = BOX_EXTRA_NONE
+}
+
+pub fn LayoutExtra.empty() -> LayoutExtra {
+    LayoutExtra {
+        node_id: .None
+        content_rect_override: .None
+        image_id: .None
+        background_tiles: []
+        background_tile_ids: []
+        svg_commands: []
+        link_href: ""
+        anchor_id: ""
+        heading_level: 0u8
+        heading_text: ""
+        z_index: Z_INDEX_AUTO
+        column_rule_xs: []
+    }
+}
+
+pub struct LayoutBox {
+    pub kind: BoxKind
+    pub flags: u8
+    pub tag_id: u32 = 0u32
+    pub style_id: u32
+    pub edges_id: u32
+    pub extra_id: u32
+    pub rect: Rect
+    pub run_start: u32
+    pub run_len: u16
+    pub children: Vec<LayoutBox>
+}
+
+pub enum LinkTarget {
+    Uri { url: str }
+    Internal { page_index: u32, y: f64 }
+}
+
+pub struct LinkAnnotation {
+    pub tag_id: u32 = 0u32
+    pub rect: Rect
+    pub target: LinkTarget
+}
+
+pub struct OutlineEntry {
+    pub title: str
+    pub level: u8
+    pub page_index: u32
+    pub y: f64
+}
+
+pub struct PageDisplayList {
+    pub width: f64
+    pub height: f64
+    pub commands: Vec<DrawCommand>
+    pub links: Vec<LinkAnnotation>
+}
+
+pub struct PdfDocument {
+    pub meta: DocumentMeta
+    pub pages: Vec<PageDisplayList>
+    pub fonts: Vec<PdfFontResource>
+    pub images: Vec<DecodedImage>
+    pub outlines: Vec<OutlineEntry>
+    pub compress: bool
+}
+
+// ============================================================================
+// ISO PDF Standards (PDF/A-2, PDF/A-3, PDF/UA-1) & Embedded File Attachments
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum PdfStandard {
+    None
+    PdfA2b
+    PdfA2u
+    PdfA2a
+    PdfA3b
+    PdfA3u
+    PdfA3a
+    PdfUa1
+}
+
+pub fn PdfStandard.is_none(s: PdfStandard) -> bool {
+    s == PdfStandard.None
+}
+
+pub fn PdfStandard.is_pdfa2(s: PdfStandard) -> bool {
+    match s {
+        PdfStandard.PdfA2b | PdfStandard.PdfA2u | PdfStandard.PdfA2a => true
+        _ => false
+    }
+}
+
+pub fn PdfStandard.is_pdfa3(s: PdfStandard) -> bool {
+    match s {
+        PdfStandard.PdfA3b | PdfStandard.PdfA3u | PdfStandard.PdfA3a => true
+        _ => false
+    }
+}
+
+pub fn PdfStandard.is_pdfa(s: PdfStandard) -> bool {
+    s.is_pdfa2() || s.is_pdfa3()
+}
+
+pub fn PdfStandard.is_pdfua(s: PdfStandard) -> bool {
+    s == PdfStandard.PdfUa1
+}
+
+pub fn PdfStandard.requires_tagged(s: PdfStandard) -> bool {
+    match s {
+        PdfStandard.PdfA2a | PdfStandard.PdfA3a | PdfStandard.PdfUa1 => true
+        _ => false
+    }
+}
+
+pub fn PdfStandard.requires_embedded_fonts(s: PdfStandard) -> bool {
+    s != PdfStandard.None
+}
+
+pub fn PdfStandard.requires_unicode(s: PdfStandard) -> bool {
+    match s {
+        PdfStandard.PdfA2u
+        | PdfStandard.PdfA2a
+        | PdfStandard.PdfA3u
+        | PdfStandard.PdfA3a
+        | PdfStandard.PdfUa1 => true
+        _ => false
+    }
+}
+
+pub fn PdfStandard.pdfa_part(s: PdfStandard) -> u8 {
+    if s.is_pdfa2() { 2u8 } else if s.is_pdfa3() { 3u8 } else { 0u8 }
+}
+
+pub fn PdfStandard.pdfa_conformance(s: PdfStandard) -> str {
+    match s {
+        PdfStandard.PdfA2b | PdfStandard.PdfA3b => "B"
+        PdfStandard.PdfA2u | PdfStandard.PdfA3u => "U"
+        PdfStandard.PdfA2a | PdfStandard.PdfA3a => "A"
+        _ => ""
+    }
+}
+
+pub fn PdfStandard.to_u32(s: PdfStandard) -> u32 {
+    match s {
+        PdfStandard.None => 0u32
+        PdfStandard.PdfA2b => 1u32
+        PdfStandard.PdfA2u => 2u32
+        PdfStandard.PdfA2a => 3u32
+        PdfStandard.PdfA3b => 4u32
+        PdfStandard.PdfA3u => 5u32
+        PdfStandard.PdfA3a => 6u32
+        PdfStandard.PdfUa1 => 7u32
+    }
+}
+
+pub fn PdfStandard.from_u32(v: u32) -> PdfStandard {
+    match v {
+        1u32 => PdfStandard.PdfA2b
+        2u32 => PdfStandard.PdfA2u
+        3u32 => PdfStandard.PdfA2a
+        4u32 => PdfStandard.PdfA3b
+        5u32 => PdfStandard.PdfA3u
+        6u32 => PdfStandard.PdfA3a
+        7u32 => PdfStandard.PdfUa1
+        _ => PdfStandard.None
+    }
+}
+
+pub fn PdfStandard.parse(raw: str) -> Option<PdfStandard> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    match s {
+        "" | "none" => .Some(PdfStandard.None)
+        "pdfa-2b" | "pdf/a-2b" | "pdfa2b" | "2b" => .Some(PdfStandard.PdfA2b)
+        "pdfa-2u" | "pdf/a-2u" | "pdfa2u" | "2u" => .Some(PdfStandard.PdfA2u)
+        "pdfa-2a" | "pdf/a-2a" | "pdfa2a" | "2a" => .Some(PdfStandard.PdfA2a)
+        "pdfa-3b" | "pdf/a-3b" | "pdfa3b" | "3b" => .Some(PdfStandard.PdfA3b)
+        "pdfa-3u" | "pdf/a-3u" | "pdfa3u" | "3u" => .Some(PdfStandard.PdfA3u)
+        "pdfa-3a" | "pdf/a-3a" | "pdfa3a" | "3a" => .Some(PdfStandard.PdfA3a)
+        "pdfua-1" | "pdf/ua-1" | "pdfua1" | "ua1" | "ua-1" => .Some(PdfStandard.PdfUa1)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AfRelationship {
+    Data
+    Source
+    Alternative
+    Supplement
+    Unspecified
+}
+
+pub fn AfRelationship.pdf_name(r: AfRelationship) -> str {
+    match r {
+        AfRelationship.Data => "Data"
+        AfRelationship.Source => "Source"
+        AfRelationship.Alternative => "Alternative"
+        AfRelationship.Supplement => "Supplement"
+        AfRelationship.Unspecified => "Unspecified"
+    }
+}
+
+pub fn AfRelationship.to_u32(r: AfRelationship) -> u32 {
+    match r {
+        AfRelationship.Data => 0u32
+        AfRelationship.Source => 1u32
+        AfRelationship.Alternative => 2u32
+        AfRelationship.Supplement => 3u32
+        AfRelationship.Unspecified => 4u32
+    }
+}
+
+pub fn AfRelationship.from_u32(v: u32) -> AfRelationship {
+    match v {
+        1u32 => AfRelationship.Source
+        2u32 => AfRelationship.Alternative
+        3u32 => AfRelationship.Supplement
+        4u32 => AfRelationship.Unspecified
+        _ => AfRelationship.Data
+    }
+}
+
+pub fn AfRelationship.parse(raw: str) -> Option<AfRelationship> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    match s {
+        "" | "data" => .Some(AfRelationship.Data)
+        "source" => .Some(AfRelationship.Source)
+        "alternative" => .Some(AfRelationship.Alternative)
+        "supplement" => .Some(AfRelationship.Supplement)
+        "unspecified" => .Some(AfRelationship.Unspecified)
+        _ => .None
+    }
+}
+
+pub struct PdfAttachment {
+    pub name: str
+    pub mime_type: str
+    pub description: str
+    pub relationship: AfRelationship
+    pub bytes: Vec<u8>
+}
+
+pub struct PdfStandardConfig {
+    pub standard: PdfStandard = PdfStandard.None
+    pub attachments: Vec<PdfAttachment> = []
+    pub creation_date: str = ""
+    pub lang: str = ""
+}
+
+pub fn PdfStandardConfig.default() -> PdfStandardConfig {
+    PdfStandardConfig {
+        standard: PdfStandard.None
+        attachments: []
+        creation_date: ""
+        lang: ""
+    }
+}
+
+// ============================================================================
+// Top-Level Render Options & Result
+// ============================================================================
+
+pub struct RenderOptions {
+    pub tagged: bool = false
+    pub pdf_standard: PdfStandard = PdfStandard.None
+    pub attachments: Vec<PdfAttachment> = []
+    pub creation_date: str = ""
+    pub lang: str = ""
+    pub page_width: f64
+    pub page_height: f64
+    pub margin_top: f64
+    pub margin_right: f64
+    pub margin_bottom: f64
+    pub margin_left: f64
+    pub landscape: bool
+    pub extra_css: str
+    pub fonts: Vec<FontInput>
+    pub title: str
+    pub author: str
+    pub compress: bool
+    /// Print scale factor between 0.1 and 2.0 (default 1.0), matching Chrome's `Page.printToPDF({ scale })`.
+    pub scale: f64 = 1.0
+    /// HTML printed in the top margin of every page, as Chrome's `headerTemplate` (page_templates.blood)
+    pub header_template: str
+    /// HTML printed in the bottom margin of every page, as Chrome's `footerTemplate`
+    pub footer_template: str
+}
+
+pub fn normalize_print_scale(scale: f64) -> f64 {
+    if !(scale == scale) {
+        return 1.0
+    }
+    std.f64.clamp(scale, 0.1, 2.0)
+}
+
+pub fn RenderOptions.default() -> RenderOptions {
+    RenderOptions {
+        tagged: false
+        pdf_standard: PdfStandard.None
+        attachments: []
+        creation_date: ""
+        lang: ""
+        page_width: PAGE_A4_WIDTH
+        page_height: PAGE_A4_HEIGHT
+        margin_top: 42.52
+        margin_right: 42.52
+        margin_bottom: 42.52
+        margin_left: 42.52
+        landscape: false
+        extra_css: ""
+        fonts: []
+        title: ""
+        author: ""
+        compress: true
+        scale: 1.0
+        header_template: ""
+        footer_template: ""
+    }
+}
+
+pub struct RenderResult {
+    pub pdf_bytes: Vec<u8>
+    pub page_count: u32
+    pub warnings: Vec<str>
+}

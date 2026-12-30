@@ -1,0 +1,941 @@
+/// Headless command-line interface (`donor.cli.main`): setup, backup, sync, restore, trust,
+/// recovery kits and benchmarks. The desktop UI uses the same `donor.dispatch` functions.
+namespace donor.cli
+
+struct Args {
+    pub positional: Vec<str> = []
+    pub flags: Vec<(str, str)> = []
+}
+
+fn parse_args(all: Vec<str>) -> Args {
+    // `std.os.args()` lists only the arguments after the program name.
+    let a = Args {}
+    let i: u64 = 0
+    while i < all.len() {
+        let cur = all[i].clone()
+        if cur.starts_with("--") {
+            let body: view str = cur[2..]
+            if (try body.find("=")).ok() is .Some(eq) {
+                let k: view str = body[0..eq]
+                let v: view str = body[eq + 1..]
+                a.flags.push((k.to_owned(), v.to_owned()))
+            } else if i + 1 < all.len() && !all[i + 1].starts_with("--") {
+                a.flags.push((body.to_owned(), all[i + 1].clone()))
+                i += 1
+            } else {
+                a.flags.push((body.to_owned(), "true"))
+            }
+        } else {
+            a.positional.push(cur)
+        }
+        i += 1
+    }
+    a
+}
+
+fn flag(a: Args, name: str) -> Option<str> {
+    for p in a.flags {
+        if p.0 == name {
+            return .Some(p.1.clone())
+        }
+    }
+    .None
+}
+
+fn has_flag(a: Args, name: str) -> bool {
+    flag(a, name) is .Some(_)
+}
+
+fn flag_or_env(a: Args, name: str, env_name: str) -> Option<str> needs { std.sys.Env } {
+    if flag(a, name) is .Some(v) {
+        return .Some(v)
+    }
+    std.sys.Env.var(env_name)
+}
+
+fn out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch { _ => {} }
+}
+
+fn outln(s: str) needs { std.sys.Stdio } {
+    out("$s\n")
+}
+
+fn err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("donor: $s")
+}
+
+fn usage() needs { std.sys.Stdio } {
+    outln("Blood Donor — backup, sync and restore")
+    outln("")
+    outln("Usage: donor-cli <command> [options]")
+    outln("")
+    outln("  status                               show this machine's configuration")
+    outln("  init --name N --source DIR ...       first-run setup without the UI")
+    outln("       --dest-kind s3|r2|aws|aws-role|dir [--endpoint URL] [--bucket B]")
+    outln("       [--region R] [--prefix P] [--account-id A] [--role-arn ARN]")
+    outln("       [--external-id X] [--path-style true|false] [--mode backup|sync|restore]")
+    outln("       [--backup-schedule manual|continuous|every|hourly|nightly] [--backup-minutes N]")
+    outln("       [--nightly-at HH:MM] [--sync-frequency manual|immediate|delayed]")
+    outln("       [--sync-delay-secs N] [--sync-poll-secs N] [--sync-reconcile-secs N] [--service [--linger]]")
+    outln("       [--exclude folder:NAME|file:GLOB|ext:.EXT] ...")
+    outln("       credentials come from DONOR_ACCESS_KEY / DONOR_SECRET_KEY / DONOR_SESSION_TOKEN")
+    outln("  backup                               run a full incremental backup now")
+    outln("  sync                                 publish local changes and pull peers")
+    outln("  daemon [--once]                      run the scheduled backup/sync daemon (foreground)")
+    outln("  daemon-status                        show schedule, service state and last/next runs")
+    outln("  schedule                             show backup/sync automation settings")
+    outln("  backup-schedule MODE [--minutes N] [--at HH:MM]")
+    outln("                                       set automatic backups (manual|continuous|every|hourly|nightly)")
+    outln("  sync-frequency MODE [--delay-secs N] [--poll-secs N] [--reconcile-secs N]")
+    outln("                                       set sync cadence (manual|immediate|delayed)")
+    outln("  service install [--linger]           install and start the systemd --user service")
+    outln("  service uninstall|start|stop|restart|status")
+    outln("                                       manage the systemd --user service")
+    outln("  snapshots                            list machines and their snapshots")
+    outln("  restore SNAPSHOT --target DIR        restore (needs --machine ID for peers)")
+    outln("         [--machine ID] [--no-overwrite] [--with-root] [--only PATH]")
+    outln("  machines                             list machines in the destination")
+    outln("  trust MACHINE_ID PUBKEY_HEX          pin a peer's signing key")
+    outln("  sync-enable KEY   sync-disable KEY   toggle sync for '<root>/<path>'")
+    outln("  promote KEY       unpromote KEY      make local content the active set everywhere")
+    outln("  passphrase set --passphrase P | clear")
+    outln("  kit export FILE --passphrase P       write a recovery kit PDF")
+    outln("  kit import FILE --passphrase P       join from a recovery PDF, JSON or BDK1 code file")
+    outln("  check-destination                    test credentials and reachability")
+    outln("  bench [CORPUS_DIR]                   end-to-end benchmark of backup options")
+}
+
+fn load_ctx() -> Option<(str, donor.model.MachineConfig, donor.model.Identity)> needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir = donor.util.data_dir()
+    let cfg = donor.config.try_load(dir) ?? {
+        err("not set up yet: run `donor` (desktop UI) or `donor-cli init ...` first")
+        return .None
+    }
+    let ident = donor.identity.load(dir) catch {
+        _ => {
+            err("machine identity is missing or unreadable")
+            return .None
+        }
+    }
+    .Some((dir, cfg, ident))
+}
+
+fn save_cfg(dir: str, cfg: donor.model.MachineConfig) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    donor.config.save(dir, cfg) catch {
+        _ => {
+            err("cannot save configuration")
+            return false
+        }
+    }
+    true
+}
+
+// ── commands ─────────────────────────────────────────────────────────────────
+
+fn cmd_status() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    outln("machine      ${cfg.machine_id} (${cfg.name})")
+    outln("mode         ${mode_label(cfg.mode)}${mode_flags(cfg)}")
+    let vault_ok = donor.vault.exists(dir) catch { _ => false }
+    outln("vault        ${if vault_ok { "present" } else { "missing" }} · data ${dir}")
+    outln("sources      ${cfg.sources.len()}")
+    for s in cfg.sources {
+        outln("             ${s.label} -> ${s.path}")
+    }
+    outln("exclusions   ${cfg.exclusions.len()} rule(s)")
+    outln("destination  ${donor.config.destination_summary(cfg.destination)}")
+    outln("             id ${donor.config.destination_id(cfg.destination)}")
+    outln("sync paths   ${cfg.sync.enabled.len()} enabled, ${cfg.sync.active.len()} active everywhere")
+    for k in cfg.sync.enabled {
+        outln("             ${k}${if cfg.sync.active.contains(k) { "  [active everywhere]" } else { "" }}")
+    }
+    outln("backup sched ${donor.schedule.backup_summary(cfg.schedule.backup)}")
+    outln("sync frequency ${donor.schedule.sync_summary(cfg.schedule.sync)}")
+    let dstat = donor.daemon.load_status(dir)
+    let live = dstat.running && donor.daemon.pid_alive(dstat.pid)
+    outln("daemon       ${if live { "running (pid ${dstat.pid})" } else { "not running" }}")
+    outln("trusted keys ${cfg.trusted_keys.len()}")
+    0
+}
+
+fn mode_label(m: donor.model.MachineMode) -> str {
+    match m {
+        .Backup => "backup",
+        .Sync => "sync",
+        .Restore => "restore (receive only)",
+    }
+}
+
+fn mode_flags(cfg: donor.model.MachineConfig) -> str {
+    if cfg.receive_only {
+        " · never publishes"
+    } else if cfg.backup_source {
+        " · backup source"
+    } else {
+        " · sync only"
+    }
+}
+
+fn parse_secs(text: str, min: u64) -> Option<u64> {
+    let n = std.num.parse_u64(text.trim()) catch { _ => return .None }
+    if n < min { return .None }
+    .Some(n)
+}
+
+/// Applies `--backup-schedule`, `--backup-minutes`, `--nightly-at`, `--sync-frequency`,
+/// `--sync-delay-secs` and `--sync-poll-secs` flags to `cfg`. Returns an error message or `None`.
+fn apply_schedule_flags(mut cfg: donor.model.MachineConfig, a: Args) -> Option<str> {
+    if flag(a, "backup-schedule") is .Some(v) {
+        if donor.schedule.parse_backup_mode(v) is .Some(m) {
+            cfg.schedule.backup.mode = m
+        } else {
+            return .Some("--backup-schedule must be manual|continuous|every|hourly|nightly")
+        }
+    }
+    if flag(a, "backup-minutes") is .Some(v) {
+        if parse_secs(v, 1) is .Some(n) {
+            cfg.schedule.backup.interval_minutes = n
+        } else {
+            return .Some("--backup-minutes must be a positive whole number")
+        }
+    }
+    if flag(a, "nightly-at") is .Some(v) {
+        if donor.schedule.parse_hhmm(v) is .Some(hm) {
+            let (h, m) = hm
+            cfg.schedule.backup.nightly_hour = h
+            cfg.schedule.backup.nightly_minute = m
+        } else {
+            return .Some("--nightly-at must be HH:MM (24-hour)")
+        }
+    }
+    if flag(a, "sync-frequency") is .Some(v) {
+        if donor.schedule.parse_sync_frequency(v) is .Some(f) {
+            cfg.schedule.sync.frequency = f
+        } else {
+            return .Some("--sync-frequency must be manual|immediate|delayed")
+        }
+    }
+    if flag(a, "sync-delay-secs") is .Some(v) {
+        if parse_secs(v, 1) is .Some(n) {
+            cfg.schedule.sync.delay_secs = n
+        } else {
+            return .Some("--sync-delay-secs must be a positive whole number")
+        }
+    }
+    if flag(a, "sync-poll-secs") is .Some(v) {
+        if parse_secs(v, 1) is .Some(n) {
+            cfg.schedule.sync.poll_secs = n
+        } else {
+            return .Some("--sync-poll-secs must be a positive whole number")
+        }
+    }
+    if flag(a, "sync-reconcile-secs") is .Some(v) {
+        if parse_secs(v, 1) is .Some(n) {
+            cfg.schedule.sync.reconcile_secs = n
+        } else {
+            return .Some("--sync-reconcile-secs must be a positive whole number")
+        }
+    }
+    .None
+}
+
+fn fmt_time_ns(ns: i64) -> str {
+    if ns <= 0 {
+        return "never".clone()
+    }
+    donor.util.format_time(std.time.Timestamp { ns })
+}
+
+fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std.sys.Process } {
+    let dir = donor.util.data_dir()
+    let name = flag(a, "name") ?? "machine"
+    let ident = donor.identity.load_or_create(dir, name) catch {
+        _ => {
+            err("cannot create the machine identity")
+            return 1
+        }
+    }
+    let cfg = donor.config.default_config(ident.machine_id, name)
+    // Sources
+    let sources: Vec<str> = []
+    for p in a.flags {
+        if p.0 == "source" {
+            sources.push(p.1.clone())
+        }
+    }
+    for src in sources {
+        let _ = donor.config.add_source(mut cfg, src)
+    }
+    if cfg.sources.len() == 0 {
+        let _ = donor.config.add_source(mut cfg, donor.util.home_dir())
+    }
+    // Exclusions
+    for p in a.flags {
+        if p.0 == "exclude" {
+            if (try p.1.find(":")).ok() is .Some(colon) {
+                let kind: view str = p.1[0..colon]
+                let pat: view str = p.1[colon + 1..]
+                let k = match kind {
+                    "file" => donor.exclude.RuleKind.File,
+                    "ext" => donor.exclude.RuleKind.Extension,
+                    _ => donor.exclude.RuleKind.Folder,
+                }
+                cfg.exclusions.push(donor.exclude.Rule { kind: k, pattern: pat.to_owned(), enabled: true })
+            }
+        }
+    }
+    // Mode
+    let mode = (flag(a, "mode") ?? "backup").trim().clone()
+    match mode {
+        "sync" => donor.model.set_mode(mut cfg, .Sync),
+        "restore" => donor.model.set_mode(mut cfg, .Restore),
+        _ => donor.model.set_mode(mut cfg, .Backup),
+    }
+    if has_flag(a, "no-backup-source") {
+        cfg.backup_source = false
+    }
+    if apply_schedule_flags(mut cfg, a) is .Some(bad) {
+        err(bad)
+        return 1
+    }
+    // Destination
+    let kind_s = (flag(a, "dest-kind") ?? "dir").trim().clone()
+    let kind = match kind_s {
+        "s3" => donor.model.DestinationKind.S3Compatible,
+        "r2" => donor.model.DestinationKind.CloudflareR2,
+        "aws" => donor.model.DestinationKind.AwsIam,
+        "aws-role" => donor.model.DestinationKind.AwsAssumeRole,
+        _ => donor.model.DestinationKind.LocalFolder,
+    }
+    let dest = donor.model.Destination {
+        name: flag(a, "dest-name") ?? "default"
+        kind
+        bucket: flag(a, "bucket") ?? ""
+        aws_region: flag(a, "region") ?? "us-east-1"
+        endpoint: flag(a, "endpoint") ?? ""
+        path_style: (flag(a, "path-style") ?? "true") != "false"
+        account_id: flag(a, "account-id") ?? ""
+        role_arn: flag(a, "role-arn") ?? ""
+        external_id: flag(a, "external-id") ?? ""
+        prefix: flag(a, "prefix") ?? ""
+    }
+    cfg.destination = dest.clone()
+    cfg.onboarded = true
+    // Vault + credentials from the environment.
+    let ak = std.sys.Env.var("DONOR_ACCESS_KEY") ?? ""
+    let sk = std.sys.Env.var("DONOR_SECRET_KEY") ?? ""
+    let st = std.sys.Env.var("DONOR_SESSION_TOKEN") ?? ""
+    let creds = donor.model.VaultSecrets {
+        creds: if ak.is_empty() && sk.is_empty() {
+            []
+        } else {
+            [donor.model.DestinationCreds { name: dest.name.clone(), access_key_id: ak.clone(), secret_access_key: sk.clone(), session_token: st.clone() }]
+        }
+    }
+    if donor.vault.exists(dir) catch { _ => false } {
+        if !ak.is_empty() {
+            donor.vault.put_creds(dir, creds.creds[0].clone()) catch {
+                _ => {
+                    err("cannot update credentials in the vault")
+                    return 1
+                }
+            }
+        }
+    } else {
+        donor.vault.initialize(dir, ident.machine_id, creds) catch {
+            _ => {
+                err("cannot initialize the post-quantum vault")
+                return 1
+            }
+        }
+    }
+    // Optional recovery passphrase envelope.
+    if std.sys.Env.var("DONOR_PASSPHRASE") is .Some(p) {
+        if !p.is_empty() {
+            donor.vault.set_passphrase(dir, p) catch {
+                _ => err("warning: could not add the passphrase envelope")
+            }
+        }
+    }
+    if !save_cfg(dir, cfg) {
+        return 1
+    }
+    outln("initialized ${ident.machine_id} (${name}) in ${dir}")
+    outln("sources: ${cfg.sources.len()} · destination: ${donor.config.destination_summary(cfg.destination)}")
+    outln("schedule: backups ${donor.schedule.backup_summary(cfg.schedule.backup)} · sync ${donor.schedule.sync_summary(cfg.schedule.sync)}")
+    if has_flag(a, "service") {
+        let exe = flag(a, "exe") ?? donor.service.resolve_cli_exe()
+        let (ok, msg) = donor.service.install(exe, dir, has_flag(a, "linger"))
+        if ok {
+            outln(msg)
+        } else {
+            err(msg)
+            return 1
+        }
+    } else {
+        outln("daemon: install with `donor-cli service install` or the Settings page to run this schedule automatically")
+    }
+    0
+}
+
+fn cmd_backup() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    let (ok, rep, msg) = donor.dispatch.backup(dir, cfg, ident)
+    if !ok {
+        err(msg)
+        return 1
+    }
+    outln("snapshot ${rep.snapshot_id}  (${rep.elapsed_ms} ms)")
+    outln("  files ${rep.files}, dirs ${rep.dirs}, symlinks ${rep.symlinks}, ${donor.util.format_bytes(rep.total_bytes)}")
+    outln("  chunks ${rep.chunk_refs}: ${rep.new_chunks} new (${donor.util.format_bytes(rep.new_bytes)} stored), ${rep.dedup_chunks} reused, ${rep.compressed_chunks} zstd / ${rep.raw_chunks} raw")
+    outln("  files served from scan cache: ${rep.reused_files}")
+    for e in rep.errors {
+        err("skipped: $e")
+    }
+    if rep.errors.len() > 0 {
+        return 1
+    }
+    0
+}
+
+fn cmd_sync() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    let (ok, rep, msg) = donor.dispatch.sync(dir, cfg, ident)
+    if !ok {
+        err(msg)
+        return 1
+    }
+    outln("sync done  (${rep.elapsed_ms} ms)")
+    outln("  pushed ${rep.pushed}, pulled ${rep.pulled} (${donor.util.format_bytes(rep.pulled_bytes)}), deletions ${rep.deletions}")
+    outln("  uploaded ${rep.uploaded_chunks} chunks (${donor.util.format_bytes(rep.uploaded_bytes)}), dedup ${rep.dedup_chunks}")
+    outln("  promoted datasets applied ${rep.active_applied}, conflicts ${rep.conflicts}")
+    for k in rep.conflict_keys {
+        outln("  conflict: $k")
+    }
+    for u in rep.untrusted {
+        outln("  ignored untrusted machine: $u")
+    }
+    0
+}
+
+fn cmd_snapshots() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    let (ok, entries, msg) = donor.dispatch.machines(dir, cfg, ident)
+    if !ok {
+        err(msg)
+        return 1
+    }
+    if entries.len() == 0 {
+        outln("no machines with manifests in the destination yet")
+        return 0
+    }
+    for e in entries {
+        let tag = if e.is_self { "this machine" } else if e.trusted && e.signature_ok { "trusted" } else if !e.signature_ok { "BAD SIGNATURE" } else { "untrusted key ${donor.model.key_fingerprint(e.ed25519_pub)}".clone() }
+        outln("${e.machine_id}  ${e.name}  [$tag]  (${e.snapshots.len()} snapshots)")
+        for s in e.snapshots {
+            outln("  ${s.id}  ${donor.util.format_time(std.time.Timestamp { ns: s.created_at })}  ${s.files} files  ${donor.util.format_bytes(s.total_bytes)}  ${s.reason}")
+        }
+    }
+    0
+}
+
+fn cmd_restore(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    if a.positional.len() < 2 {
+        err("restore needs a snapshot id: donor-cli restore SNAPSHOT --target DIR")
+        return 1
+    }
+    let snapshot_id = a.positional[1].clone()
+    let .Some(target) = flag(a, "target") else {
+        err("restore needs --target DIR")
+        return 1
+    }
+    let machine_id = flag(a, "machine") ?? cfg.machine_id.clone()
+    let opts = donor.restore.RestoreOptions {
+        target: target.clone()
+        overwrite: !has_flag(a, "no-overwrite")
+        symlinks: !has_flag(a, "no-symlinks")
+        only_root: flag(a, "root") ?? ""
+        only_prefix: flag(a, "only") ?? ""
+        strip_root: !has_flag(a, "with-root")
+    }
+    let (ok, rep, msg) = donor.dispatch.restore(dir, cfg, ident, machine_id, snapshot_id, opts)
+    if !ok {
+        err(msg)
+        return 1
+    }
+    outln("restored to ${target}  (${rep.elapsed_ms} ms)")
+    outln("  files ${rep.files}, dirs ${rep.dirs}, symlinks ${rep.symlinks}, ${donor.util.format_bytes(rep.bytes)}, chunks ${rep.chunks}, skipped ${rep.skipped}")
+    for e in rep.errors {
+        err(e)
+    }
+    if rep.errors.len() > 0 {
+        return 1
+    }
+    0
+}
+
+fn cmd_machines() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    let (ok, entries, msg) = donor.dispatch.machines(dir, cfg, ident)
+    if !ok {
+        err(msg)
+        return 1
+    }
+    for e in entries {
+        let state = if e.is_self { "self" } else if !e.signature_ok { "invalid" } else if e.trusted { "trusted" } else { "untrusted" }
+        outln("${e.machine_id}  ${e.name}  $state  ${donor.model.key_fingerprint(e.ed25519_pub)}  snapshots=${e.snapshots.len()}")
+    }
+    0
+}
+
+fn cmd_trust(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    if a.positional.len() < 3 {
+        err("trust needs MACHINE_ID PUBKEY_HEX")
+        return 1
+    }
+    let mid = a.positional[1].clone()
+    let pk = a.positional[2].clone()
+    if donor.identity.hex_to_32(pk) is .None {
+        err("public key must be 64 hex characters")
+        return 1
+    }
+    let _ = ident
+    let added = donor.config.trust_machine(mut cfg, mid, pk)
+    if !save_cfg(dir, cfg) {
+        return 1
+    }
+    outln(if added { "pinned key for $mid" } else { "key for $mid was already pinned" })
+    0
+}
+
+fn cmd_sync_toggle(a: Args, enable: bool) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    let _ = ident
+    if a.positional.len() < 2 {
+        err("expected a key like root_label/path or root_label/.")
+        return 1
+    }
+    let key = a.positional[1].clone()
+    if (try key.find("/")).ok() is .None {
+        err("key must look like '<root_label>/<path>' (use '<root_label>/.' for the whole source)")
+        return 1
+    }
+    if enable {
+        donor.config.enable_sync(mut cfg, key)
+    } else {
+        donor.config.disable_sync(mut cfg, key)
+    }
+    if !save_cfg(dir, cfg) {
+        return 1
+    }
+    outln(if enable { "sync enabled for $key" } else { "sync disabled for $key" })
+    0
+}
+
+fn cmd_promote(a: Args, promote: bool) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    if a.positional.len() < 2 {
+        err("expected a sync key like root_label/path")
+        return 1
+    }
+    let key = a.positional[1].clone()
+    if promote {
+        let (ok, msg) = donor.dispatch.promote(dir, cfg, ident, key)
+        if !ok {
+            err(msg)
+            return 1
+        }
+        donor.config.mark_active(mut cfg, key.clone())
+        let _ = save_cfg(dir, cfg)
+        outln("$key is now active everywhere")
+    } else {
+        let (ok, msg) = donor.dispatch.unpromote(dir, cfg, key.clone())
+        if !ok {
+            // Still clear the local marker so the UI reflects the user's intent.
+            donor.config.clear_active(mut cfg, key.clone())
+            let _ = save_cfg(dir, cfg)
+            err(msg)
+            return 1
+        }
+        donor.config.clear_active(mut cfg, key.clone())
+        let _ = save_cfg(dir, cfg)
+        outln("$key is no longer active")
+    }
+    0
+}
+
+fn cmd_passphrase(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
+    let dir = donor.util.data_dir()
+    if a.positional.len() < 2 {
+        err("usage: passphrase set --passphrase P | clear")
+        return 1
+    }
+    let sub = a.positional[1].clone()
+    if sub == "clear" {
+        donor.vault.clear_passphrase(dir) catch {
+            _ => {
+                err("cannot clear the passphrase envelope")
+                return 1
+            }
+        }
+        outln("passphrase cleared (device key still unlocks the vault)")
+        return 0
+    }
+    let .Some(pass) = flag_or_env(a, "passphrase", "DONOR_PASSPHRASE") else {
+        err("passphrase set needs --passphrase P or DONOR_PASSPHRASE")
+        return 1
+    }
+    if pass.len() < 8 {
+        err("passphrase must be at least 8 characters")
+        return 1
+    }
+    donor.vault.set_passphrase(dir, pass) catch {
+        _ => {
+            err("cannot add the passphrase envelope")
+            return 1
+        }
+    }
+    outln("passphrase set")
+    0
+}
+
+fn cmd_kit(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
+    if a.positional.len() < 3 {
+        err("usage: kit export FILE --passphrase P | kit import FILE --passphrase P")
+        return 1
+    }
+    let sub = a.positional[1].clone()
+    let path = a.positional[2].clone()
+    let .Some(pass) = flag_or_env(a, "passphrase", "DONOR_PASSPHRASE") else {
+        err("kit needs --passphrase P or DONOR_PASSPHRASE")
+        return 1
+    }
+    if pass.len() < 8 {
+        err("passphrase must be at least 8 characters")
+        return 1
+    }
+    let dir = donor.util.data_dir()
+    if sub == "export" {
+        let .Some((_, cfg, ident)) = load_ctx() else { return 1 }
+        let kit = donor.vault.export_recovery(dir, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys, pass) catch {
+            _ => {
+                err("cannot build the recovery kit (is the vault unlocked by this device key?)")
+                return 1
+            }
+        }
+        let pdf = donor.kitpdf.render(kit, dir)
+        if pdf.is_empty() {
+            err("cannot render the recovery kit PDF")
+            return 1
+        }
+        let kit_path = std.path.normalize(path)
+        std.sys.Fs.write_atomic(kit_path, pdf) catch {
+            _ => {
+                err("cannot write the recovery kit file")
+                return 1
+            }
+        }
+        let _ = donor.secure.restrict_private(kit_path)
+        outln("recovery kit PDF written: $path")
+        return 0
+    }
+    if sub == "import" {
+        let bytes = std.sys.Fs.read(std.path.normalize(path)) catch {
+            _ => {
+                err("cannot read the recovery kit file")
+                return 1
+            }
+        }
+        let kit = donor.kitpdf.parse_kit(bytes) ?? {
+            err("recovery kit file is malformed")
+            return 1
+        }
+        let name = flag(a, "name") ?? "machine"
+        let ident = donor.identity.load_or_create(dir, name) catch {
+            _ => {
+                err("cannot create the local machine identity")
+                return 1
+            }
+        }
+        donor.vault.import_recovery(dir, kit, ident.machine_id, pass) catch {
+            _ => {
+                err("cannot import the recovery kit (wrong passphrase or damaged file?)")
+                return 1
+            }
+        }
+        // Pin the kit's keys and start from the imported config (if any) or a fresh one.
+        let cfg0 = donor.config.try_load(dir) ?? donor.config.default_config(ident.machine_id, name)
+        cfg0.machine_id = ident.machine_id.clone()
+        for k in kit.trusted_keys {
+            if donor.identity.split_trust_line(k) is .Some(pair) {
+                let _ = donor.config.trust_machine(mut cfg0, pair.0, pair.1)
+            }
+        }
+        let _ = save_cfg(dir, cfg0)
+        outln("recovery kit imported: keys pinned, vault re-keyed to this device")
+        outln("configure sources and destination in the app, then sync or restore")
+        return 0
+    }
+    err("unknown kit subcommand: $sub")
+    1
+}
+
+fn cmd_check() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    let _ = ident
+    let (ok, msg) = donor.dispatch.check_destination(dir, cfg)
+    if ok {
+        outln("ok: $msg")
+        0
+    } else {
+        err(msg)
+        1
+    }
+}
+
+fn print_daemon_status(dir: str, cfg: donor.model.MachineConfig, st: donor.daemon.DaemonStatus) needs { std.sys.Stdio, std.sys.Process } {
+    let live = st.running && donor.daemon.pid_alive(st.pid)
+    outln("backup schedule  ${donor.schedule.backup_summary(cfg.schedule.backup)}")
+    outln("sync frequency   ${donor.schedule.sync_summary(cfg.schedule.sync)}")
+    outln("change detection ${if st.watcher_active { "inotify (${st.watch_dirs} dir(s))" } else { "metadata polling" }}")
+    outln("daemon           ${if live { "running (pid ${st.pid})" } else { "not running" }}${if st.pid != 0 && st.running && !live { " (stale pid)" } else { "" }}")
+    outln("last backup      ${fmt_time_ns(st.last_backup_at)} · next ${fmt_time_ns(st.next_backup_at)}${if st.backup_failures > 0 { " · failures ${st.backup_failures} · retry ${fmt_time_ns(st.next_backup_retry_at)}" } else { "" }}")
+    if !st.last_backup_error.is_empty() {
+        outln("                 error: ${st.last_backup_error}")
+    }
+    outln("last sync        ${fmt_time_ns(st.last_sync_at)} · next ${fmt_time_ns(st.next_sync_at)}${if st.sync_failures > 0 { " · failures ${st.sync_failures} · retry ${fmt_time_ns(st.next_sync_retry_at)}" } else { "" }}")
+    if st.last_sync_attempt_at > 0 {
+        outln("                 last run pushed ${st.last_sync_pushed}, pulled ${st.last_sync_pulled}, conflicts ${st.last_sync_conflicts}, open conflicts ${st.conflict_count}")
+    }
+    if !st.last_sync_error.is_empty() {
+        outln("                 error: ${st.last_sync_error}")
+    }
+}
+
+fn cmd_schedule() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Host, std.sys.Process } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    let _ = ident
+    let st = donor.daemon.load_status(dir)
+    print_daemon_status(dir, cfg, st)
+    0
+}
+
+fn cmd_backup_schedule(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Host } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    let _ = ident
+    if a.positional.len() < 2 {
+        err("usage: donor-cli backup-schedule manual|continuous|every|hourly|nightly [--minutes N] [--at HH:MM]")
+        return 1
+    }
+    let .Some(mode) = donor.schedule.parse_backup_mode(a.positional[1].clone()) else {
+        err("unknown backup schedule mode: ${a.positional[1]} (use manual|continuous|every|hourly|nightly)")
+        return 1
+    }
+    cfg.schedule.backup.mode = mode
+    if flag(a, "minutes") is .Some(v) {
+        if parse_secs(v, 1) is .Some(n) {
+            cfg.schedule.backup.interval_minutes = n
+        } else {
+            err("--minutes must be a positive whole number")
+            return 1
+        }
+    }
+    if flag(a, "at") is .Some(v) {
+        if donor.schedule.parse_hhmm(v) is .Some(hm) {
+            let (h, m) = hm
+            cfg.schedule.backup.nightly_hour = h
+            cfg.schedule.backup.nightly_minute = m
+        } else {
+            err("--at must be HH:MM (24-hour)")
+            return 1
+        }
+    }
+    if !save_cfg(dir, cfg) {
+        return 1
+    }
+    outln("backup schedule: ${donor.schedule.backup_summary(cfg.schedule.backup)}")
+    0
+}
+
+fn cmd_sync_frequency(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Host } {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    let _ = ident
+    if a.positional.len() < 2 {
+        err("usage: donor-cli sync-frequency manual|immediate|delayed [--delay-secs N] [--poll-secs N]")
+        return 1
+    }
+    let .Some(freq) = donor.schedule.parse_sync_frequency(a.positional[1].clone()) else {
+        err("unknown sync frequency: ${a.positional[1]} (use manual|immediate|delayed)")
+        return 1
+    }
+    cfg.schedule.sync.frequency = freq
+    if flag(a, "delay-secs") is .Some(v) {
+        if parse_secs(v, 1) is .Some(n) {
+            cfg.schedule.sync.delay_secs = n
+        } else {
+            err("--delay-secs must be a positive whole number")
+            return 1
+        }
+    }
+    if flag(a, "poll-secs") is .Some(v) {
+        if parse_secs(v, 1) is .Some(n) {
+            cfg.schedule.sync.poll_secs = n
+        } else {
+            err("--poll-secs must be a positive whole number")
+            return 1
+        }
+    }
+    if flag(a, "reconcile-secs") is .Some(v) {
+        if parse_secs(v, 1) is .Some(n) {
+            cfg.schedule.sync.reconcile_secs = n
+        } else {
+            err("--reconcile-secs must be a positive whole number")
+            return 1
+        }
+    }
+    if !save_cfg(dir, cfg) {
+        return 1
+    }
+    outln("sync frequency: ${donor.schedule.sync_summary(cfg.schedule.sync)}")
+    0
+}
+
+fn cmd_daemon(a: Args) -> u8 needs {
+    std.os.Libc, std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock,
+    std.sys.Process, std.tasks.Tasks, http.HostLookup, tls.Tls
+} {
+    if !has_flag(a, "once") {
+        let dir = donor.util.data_dir()
+        return donor.daemon.run_forever(dir)
+    }
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    let now = std.sys.Clock.wall().ns
+    let rt = donor.daemon.load_runtime(dir)
+    let ran = donor.daemon.tick(dir, cfg, ident, mut rt, now)
+    rt.status.updated_at = now
+    let _ = donor.daemon.save_status(dir, rt.status.clone())
+    outln(if ran { "daemon tick: ran due work" } else { "daemon tick: nothing due" })
+    print_daemon_status(dir, cfg, rt.status)
+    if !rt.status.last_backup_error.is_empty() || !rt.status.last_sync_error.is_empty() {
+        return 1
+    }
+    0
+}
+
+fn cmd_daemon_status() -> u8 needs {
+    std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Host, std.sys.Process
+} {
+    let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
+    let _ = ident
+    let unit = donor.service.unit_path()
+    let unit_ok = std.sys.Fs.exists(unit) catch { _ => false }
+    outln("unit             ${if unit_ok { unit.clone() } else { "not installed".clone() }}")
+    if unit_ok {
+        outln("service          ${donor.service.active_state()}")
+    }
+    let st = donor.daemon.load_status(dir)
+    print_daemon_status(dir, cfg, st)
+    0
+}
+
+fn cmd_service(a: Args) -> u8 needs {
+    std.os.Libc, std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
+    std.sys.Clock, std.tasks.Tasks, http.HostLookup
+} {
+    if a.positional.len() < 2 {
+        err("usage: donor-cli service install [--linger] | uninstall | start | stop | restart | status")
+        return 1
+    }
+    let sub = a.positional[1].clone()
+    match sub {
+        "install" => {
+            let exe = flag(a, "exe") ?? donor.service.resolve_cli_exe()
+            if exe.trim().is_empty() {
+                err("cannot locate donor-cli; pass --exe /path/to/donor-cli")
+                return 1
+            }
+            let (ok, msg) = donor.service.install(exe, donor.util.data_dir(), has_flag(a, "linger"))
+            if ok {
+                outln(msg)
+                0
+            } else {
+                err(msg)
+                1
+            }
+        },
+        "uninstall" => {
+            let (ok, msg) = donor.service.uninstall()
+            if ok { outln(msg); 0 } else { err(msg); 1 }
+        },
+        "start" | "stop" | "restart" => {
+            let (ok, msg) = match sub {
+                "start" => donor.service.start(),
+                "stop" => donor.service.stop(),
+                _ => donor.service.restart(),
+            }
+            if ok { outln("${sub}: $msg"); 0 } else { err("${sub} failed: $msg"); 1 }
+        },
+        "status" => cmd_daemon_status(),
+        _ => {
+            err("unknown service subcommand: $sub")
+            1
+        },
+    }
+}
+
+fn cmd_bench(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let corpus = if a.positional.len() >= 2 { a.positional[1].clone() } else { "" }
+    donor.benchrun.run_cli(corpus)
+}
+
+fn run(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    if a.positional.is_empty() {
+        usage()
+        return 2
+    }
+    let cmd = a.positional[0].clone()
+    match cmd {
+        "status" => cmd_status(),
+        "init" => cmd_init(a),
+        "backup" => cmd_backup(),
+        "sync" => cmd_sync(),
+        "snapshots" => cmd_snapshots(),
+        "restore" => cmd_restore(a),
+        "machines" => cmd_machines(),
+        "trust" => cmd_trust(a),
+        "sync-enable" => cmd_sync_toggle(a, true),
+        "sync-disable" => cmd_sync_toggle(a, false),
+        "promote" => cmd_promote(a, true),
+        "unpromote" => cmd_promote(a, false),
+        "daemon" => cmd_daemon(a),
+        "daemon-status" => cmd_daemon_status(),
+        "schedule" => cmd_schedule(),
+        "backup-schedule" => cmd_backup_schedule(a),
+        "sync-frequency" => cmd_sync_frequency(a),
+        "service" => cmd_service(a),
+        "passphrase" => cmd_passphrase(a),
+        "kit" => cmd_kit(a),
+        "check-destination" => cmd_check(),
+        "bench" => cmd_bench(a),
+        "help" | "--help" | "-h" => {
+            usage()
+            0
+        }
+        _ => {
+            err("unknown command: $cmd (run with --help)")
+            2
+        }
+    }
+}
+
+/// CLI entry point.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let all = std.os.args()
+        let args = parse_args(all)
+        run(args)
+    }
+}

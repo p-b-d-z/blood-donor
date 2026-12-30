@@ -1,0 +1,16 @@
+name                                         median ns/iter  p95 ns/iter          MB/s  peak RSS
+------------------------------------------------------------------------------------------------
+donor.bench.bench_chunk_decode_zstd_1m               981478      1033396        1068.4   6.5 MiB
+donor.bench.bench_chunk_encode_zstd_1m              2732884      2871077         383.7   7.3 MiB
+donor.bench.bench_chunk_fastcdc_256_1m_4m           1651869      1788553        2539.1   6.1 MiB
+donor.bench.bench_chunk_fastcdc_64_256_1024         1795444      1952513        2336.1   6.0 MiB
+donor.bench.bench_chunk_fixed_1m                       2.46         3.46  1706231996.4   6.1 MiB
+donor.bench.bench_chunk_fixed_256k                     7.50         8.83   559572285.6   6.0 MiB
+donor.bench.bench_chunk_fixed_4m                       0.93         1.08  4490948804.2   6.1 MiB
+donor.bench.bench_hash_blake3_1m                     270625       277004        3874.6   3.1 MiB
+donor.bench.bench_hash_xxh64_1m                       59341        60476       17670.5   3.1 MiB
+donor.bench.bench_pipeline_fastcdc_1m_none          3212094      3449981        1305.8  10.9 MiB
+donor.bench.bench_pipeline_fastcdc_1m_zstd          8101347      8186754         517.7  14.2 MiB
+donor.bench.bench_pipeline_fixed_1m_zstd            9755664     10279976         429.9  11.0 MiB
+donor.bench.bench_zstd_payload_1m                   2160326      2230777         485.4   6.3 MiB
+bench: 13 benchmarks (-O3)

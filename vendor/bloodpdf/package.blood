@@ -1,0 +1,5 @@
+Package {
+    name: "bloodpdf"
+    version: "1.4.0"
+    caps: []
+}

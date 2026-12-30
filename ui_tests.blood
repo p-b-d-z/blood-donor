@@ -1,0 +1,669 @@
+namespace donor.ui_tests
+
+struct TestApp {
+    pub inner: donor.ui_app.App = donor.ui_app.App {}
+}
+
+impl ui.App<donor.ui_app.Msg> for TestApp {
+    fn draw(s: TestApp, mut v: ui.View<donor.ui_app.Msg>) {
+        donor.ui_draw.draw_app(s.inner, mut v)
+    }
+
+    fn on(mut s: TestApp, msg: donor.ui_app.Msg, mut cmds: ui.Cmds<donor.ui_app.Msg>) {
+        let _ = s
+        let _ = msg
+        let _ = cmds
+    }
+}
+
+fn sample_preview() -> donor.ui_app.PreviewData {
+    donor.ui_app.PreviewData {
+        files: 12
+        dirs: 3
+        symlinks: 1
+        bytes: 4096
+        excluded_files: 2
+        excluded_dirs: 1
+        excluded_bytes: 512
+        skipped_internal: 1
+        listings: [
+            donor.scan.FolderListing {
+                path: ""
+                bytes: 4096
+                files: 12
+                items: [
+                    donor.scan.FolderEntry { path: "home/Documents", label: "home/Documents", bytes: 3072, files: 8 },
+                    donor.scan.FolderEntry { path: "home/Pictures", label: "home/Pictures", bytes: 1024, files: 3 },
+                ]
+            },
+            donor.scan.FolderListing {
+                path: "home/Documents"
+                bytes: 3072
+                files: 8
+                file_bytes: 3072
+                file_files: 8
+            },
+        ]
+        hits: [
+            donor.scan.RuleHit { rule_index: 0, label: "folder .cache", count: 1, bytes: 0 },
+            donor.scan.RuleHit { rule_index: 1, label: "extension .iso", count: 2, bytes: 512 },
+        ]
+        errors: []
+    }
+}
+
+fn sample_app(data_dir: str) -> donor.ui_app.App {
+    let cfg = donor.model.MachineConfig {
+        machine_id: "m_test"
+        name: "testbox"
+        mode: .Backup
+        onboarded: true
+        backup_source: true
+    }
+    cfg.sources = [donor.model.SourceRef { label: "home", path: "/home/test" }]
+    cfg.exclusions = [donor.exclude.Rule { kind: .Folder, pattern: ".cache", enabled: true }]
+    cfg.destination = donor.model.Destination { name: "default", kind: .LocalFolder, prefix: data_dir.clone() }
+    cfg.sync.enabled = ["home/Documents"]
+    cfg.sync.active = ["home/Documents"]
+    cfg.trusted_keys = ["m_peer:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]
+    let app = donor.ui_app.App {
+        data_dir: data_dir.clone()
+        cfg
+        ident: donor.model.Identity { machine_id: "m_test", name: "testbox", ed25519_pub: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff" }
+        has_vault: true
+        has_passphrase: true
+        font_ok: true
+    }
+    app.preview = sample_preview()
+    app.has_preview = true
+    app.notice = "Something happened\n· detail line"
+    app.notice_kind = 1
+    app.backup_report = .Some(donor.backup.BackupReport { snapshot_id: "s_20261230-010203_abcdef01", files: 4, dirs: 2, symlinks: 1, total_bytes: 2048, chunk_refs: 3, new_chunks: 2, new_bytes: 1024, dedup_chunks: 1, elapsed_ms: 12, reused_files: 0 })
+    app.sync_report = .Some(donor.sync.SyncReport { pushed: 2, pulled: 1, pulled_bytes: 100, deletions: 0, uploaded_chunks: 1, uploaded_bytes: 50, dedup_chunks: 1, active_applied: 1, conflicts: 0, elapsed_ms: 5, published_manifest: true })
+    app.restore_report = .Some(donor.restore.RestoreReport { files: 3, dirs: 1, symlinks: 0, bytes: 100, chunks: 2, elapsed_ms: 7 })
+    app.snapshots = [
+        donor.dispatch.MachineEntry { machine_id: "m_test", name: "testbox", ed25519_pub: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", is_self: true, signature_ok: true, trusted: true, snapshots: [donor.model.SnapshotInfo { id: "s_20261230-010203_abcdef01", created_at: 1_700_000_000_000_000_000, files: 4, total_bytes: 2048, reason: "manual" }], in_store: true },
+        donor.dispatch.MachineEntry { machine_id: "m_peer", name: "laptop", ed25519_pub: "ff112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", is_self: false, signature_ok: true, trusted: false, snapshots: [], in_store: true },
+    ]
+    app.sync_rows = [
+        donor.ui_app.SyncRow { key: "home/Documents", is_dir: true, enabled: true, active: true, conflicted: true },
+        donor.ui_app.SyncRow { key: "home/Pictures/photo.jpg", is_dir: false, size: 4096, enabled: false, suggestion: true },
+    ]
+    app.selected_machine = "m_test"
+    app.selected_snapshot = "s_20261230-010203_abcdef01"
+    app.f_target = "/tmp/restore"
+    app.f_pass = "passphrase"
+    app
+}
+
+test "draw_app renders every page and wizard step without trapping" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let app = sample_app(t.path())
+        let scenes: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+        for step in scenes {
+            app.page = donor.ui_app.Page.Wizard
+            app.wizard_step = step % 4
+            let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        }
+        let pages: [u64; 4] = [0, 1, 2, 3]
+        for ix in pages {
+            match ix {
+                0 => app.page = .Backup,
+                1 => app.page = .Sync,
+                2 => app.page = .Restore,
+                _ => app.page = .Settings,
+            }
+            app.page_ix = ix
+            let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        }
+        assert true
+    }
+}
+
+test "draw_app handles empty states (no reports, no snapshots, no preview)" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-empty")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let app = donor.ui_app.App { data_dir: t.path() }
+        app.cfg = donor.model.MachineConfig { machine_id: "m_empty", name: "empty" }
+        let steps: [u64; 4] = [0, 1, 2, 3]
+        for step in steps {
+            app.page = .Wizard
+            app.wizard_step = step
+            let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        }
+        let pages: [u64; 4] = [0, 1, 2, 3]
+        for ix in pages {
+            match ix {
+                0 => app.page = .Backup,
+                1 => app.page = .Sync,
+                2 => app.page = .Restore,
+                _ => app.page = .Settings,
+            }
+            let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        }
+        assert true
+    }
+}
+
+test "wizard handlers add sources and exclusions, scan a preview and pick modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-actions")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("work")?
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Documents"))?
+        std.sys.Fs.make_dir_all(std.path.join(home, ".cache"))?
+        std.sys.Fs.write(std.path.join(home, "Documents/a.txt"), std.bytes.of_str("hello"))?
+        std.sys.Fs.write(std.path.join(home, "Documents/b.iso"), std.bytes.of_str("iso"))?
+        std.sys.Fs.write(std.path.join(home, ".cache/c.bin"), std.bytes.of_str("junk"))?
+        let app = donor.ui_app.App { data_dir: data.clone() }
+        app.cfg = donor.model.MachineConfig { machine_id: "m_ui", name: "ui", onboarded: false }
+        donor.ui_app.handle(mut app, .SourceInput(home.clone()))
+        donor.ui_app.handle(mut app, .SourceAdd)
+        assert app.cfg.sources.len() == 1 && app.cfg.sources[0].label == "work"
+        assert app.cfg.sources[0].path == std.path.normalize(home.clone())
+        // Duplicate source is refused.
+        donor.ui_app.handle(mut app, .SourceInput(home.clone()))
+        donor.ui_app.handle(mut app, .SourceAdd)
+        assert app.cfg.sources.len() == 1 && app.notice_kind == 2
+        // Add a folder rule and an extension rule, then scan.
+        donor.ui_app.handle(mut app, .ExclInput(".cache"))
+        donor.ui_app.handle(mut app, .ExclAdd)
+        donor.ui_app.handle(mut app, .ExclKind(2))
+        donor.ui_app.handle(mut app, .ExclInput("iso"))
+        donor.ui_app.handle(mut app, .ExclAdd)
+        assert app.cfg.exclusions.len() == 2
+        donor.ui_app.handle(mut app, .RunPreview)
+        assert app.has_preview
+        assert app.preview.files == 1 && app.preview.bytes == 5
+        assert app.preview.excluded_files == 1 && app.preview.excluded_dirs == 1
+        assert app.preview.listings.len() == 3
+        assert app.preview.listings[0].path == "" && app.preview.listings[0].bytes == 5
+        assert app.preview.listings[0].items.len() == 1
+        assert app.preview.listings[0].items[0].label == "work/Documents" && app.preview.listings[0].items[0].bytes == 5
+        donor.ui_app.handle(mut app, .PreviewDrill("work/Documents".clone()))
+        assert app.preview_path == "work/Documents"
+        donor.ui_app.handle(mut app, .PreviewDrill(""))
+        assert app.preview_path == ""
+        assert app.preview.hits.len() == 2
+        // Toggle a rule off and remove it.
+        donor.ui_app.handle(mut app, .ExclToggle(0))
+        assert !app.cfg.exclusions[0].enabled
+        donor.ui_app.handle(mut app, .ExclRemove(1))
+        assert app.cfg.exclusions.len() == 1
+        donor.ui_app.handle(mut app, .ExclKind(0))
+        donor.ui_app.handle(mut app, .ExclInput(".cache"))
+        donor.ui_app.handle(mut app, .ExclAdd)
+        let after_first = app.cfg.exclusions.len()
+        assert after_first == 2
+        // Type sorting cycles insertion, ascending then descending.
+        donor.ui_app.handle(mut app, .ExclSortToggle)
+        assert app.excl_sort == 1
+        let asc = donor.ui_draw.excl_display_order(app)
+        assert asc.len() == after_first && app.cfg.exclusions[asc[0]].kind == .Folder
+        assert app.cfg.exclusions[asc[asc.len() - 1]].kind == .Extension
+        donor.ui_app.handle(mut app, .ExclSortToggle)
+        assert app.excl_sort == 2
+        let desc = donor.ui_draw.excl_display_order(app)
+        assert app.cfg.exclusions[desc[0]].kind == .Extension
+        assert app.cfg.exclusions[desc[desc.len() - 1]].kind == .Folder
+        donor.ui_app.handle(mut app, .ExclSortToggle)
+        assert app.excl_sort == 0
+        // Mode picks update capabilities.
+        donor.ui_app.handle(mut app, .ModePick(2))
+        assert app.cfg.mode == .Restore && app.cfg.receive_only && !app.cfg.backup_source
+        donor.ui_app.handle(mut app, .ModePick(1))
+        assert app.cfg.mode == .Sync && !app.cfg.receive_only
+        // Switching from Restore to Sync kept backup_source off; the toggle turns it on.
+        assert !app.cfg.backup_source
+        donor.ui_app.handle(mut app, .BackupSourceToggle)
+        assert app.cfg.backup_source
+        donor.ui_app.handle(mut app, .ModePick(0))
+        assert app.cfg.mode == .Backup && app.cfg.backup_source
+        // Navigation between pages.
+        donor.ui_app.handle(mut app, .Nav(3))
+        assert app.page == .Settings
+        donor.ui_app.handle(mut app, .Nav(1))
+        assert app.page == .Sync
+    }
+}
+
+test "sync browser navigates sources and enables folders or files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-browser")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("work")?
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Documents"))?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.write(std.path.join(home, "Documents/notes.txt"), std.bytes.of_str("hello"))?
+        std.sys.Fs.write(std.path.join(home, "notes.txt"), std.bytes.of_str("root file"))?
+        let app = donor.ui_app.App { data_dir: data.clone(), page: .Sync }
+        app.cfg = donor.model.MachineConfig { machine_id: "m_browse", name: "browse", onboarded: true }
+        let _ = donor.config.add_source(mut app.cfg, home.clone())
+        let label = app.cfg.sources[0].label.clone()
+        donor.ui_app.handle(mut app, .BrowseOpenSync)
+        assert app.browser_open && app.browser_source.is_empty()
+        donor.ui_app.handle(mut app, .BrowseSource(0))
+        assert app.browser_source == label && app.browser_entries.len() >= 2
+        // Enter Documents and enable the folder.
+        donor.ui_app.handle(mut app, .BrowseDir("Documents"))
+        assert app.browser_rel == "Documents"
+        donor.ui_app.handle(mut app, .BrowseConfirm)
+        assert app.cfg.sync.enabled.contains("$label/Documents")
+        assert !app.browser_open
+        // Pick a file at the source root and enable it.
+        donor.ui_app.handle(mut app, .BrowseOpenSync)
+        donor.ui_app.handle(mut app, .BrowseSource(0))
+        donor.ui_app.handle(mut app, .BrowsePick("notes.txt"))
+        assert donor.ui_app.browser_target_key(app) == "$label/notes.txt"
+        donor.ui_app.handle(mut app, .BrowseConfirm)
+        assert app.cfg.sync.enabled.contains("$label/notes.txt")
+        // Up from the source root returns to the source list.
+        donor.ui_app.handle(mut app, .BrowseOpenSync)
+        donor.ui_app.handle(mut app, .BrowseSource(0))
+        donor.ui_app.handle(mut app, .BrowseUp)
+        assert app.browser_source.is_empty()
+    }
+}
+
+test "folder browser fills source, destination and restore paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-folder")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let base = t.join("pick")?
+        let sub = std.path.join(base.clone(), "sub")
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(sub.clone())?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let app = donor.ui_app.App { data_dir: data.clone(), page: .Restore }
+        app.cfg = donor.model.MachineConfig { machine_id: "m_folder", name: "folder", onboarded: true }
+        let base_norm = std.path.normalize(base.clone())
+        let sub_norm = std.path.normalize(sub.clone())
+        // Restore target folder.
+        app.f_target = base_norm.clone()
+        donor.ui_app.handle(mut app, .BrowseOpenFolder(.RestoreTarget))
+        assert app.browser_open && app.browser_mode == .Folder && app.browser_dir == base_norm
+        donor.ui_app.handle(mut app, .BrowseDir(sub_norm.clone()))
+        donor.ui_app.handle(mut app, .BrowseConfirm)
+        assert app.f_target == sub_norm && !app.browser_open
+        // Destination local folder.
+        app.f_prefix = base_norm.clone()
+        donor.ui_app.handle(mut app, .BrowseOpenFolder(.Destination))
+        donor.ui_app.handle(mut app, .BrowseDir(sub_norm.clone()))
+        donor.ui_app.handle(mut app, .BrowseConfirm)
+        assert app.f_prefix == sub_norm
+        // Source folder adds directly.
+        app.src_input = base_norm.clone()
+        donor.ui_app.handle(mut app, .BrowseOpenFolder(.Source))
+        donor.ui_app.handle(mut app, .BrowseConfirm)
+        assert app.cfg.sources.len() == 1 && app.cfg.sources[0].path == base_norm
+    }
+}
+
+test "exclusion browser picks folder and file patterns from sources" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-excl-browser")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("work")?
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Documents"))?
+        std.sys.Fs.make_dir_all(std.path.join(home, ".cache"))?
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.write(std.path.join(home, "Documents/notes.txt"), std.bytes.of_str("hello"))?
+        std.sys.Fs.write(std.path.join(home, ".cache/c.bin"), std.bytes.of_str("junk"))?
+        std.sys.Fs.write(std.path.join(home, ".env"), std.bytes.of_str("secret"))?
+        let app = donor.ui_app.App { data_dir: data.clone() }
+        app.cfg = donor.model.MachineConfig { machine_id: "m_excl_browse", name: "excl", onboarded: true }
+        let _ = donor.config.add_source(mut app.cfg, home.clone())
+        // Folder exclusion browser skips files and includes hidden folders.
+        app.excl_kind = 0u64
+        donor.ui_app.handle(mut app, .BrowseOpenExclusion)
+        assert app.browser_open && app.browser_mode == .ExcludeFolder
+        donor.ui_app.handle(mut app, .BrowseSource(0))
+        let has_cache: bool = false
+        let has_file: bool = false
+        for e in app.browser_entries {
+            if e.name == ".cache" && e.is_dir { has_cache = true }
+            if !e.is_dir { has_file = true }
+        }
+        assert has_cache && !has_file
+        donor.ui_app.handle(mut app, .BrowseDir(".cache"))
+        donor.ui_app.handle(mut app, .BrowseConfirm)
+        assert !app.browser_open
+        assert app.excl_input.is_empty() && app.cfg.exclusions.len() == 1
+        assert app.cfg.exclusions[0].kind == .Folder && app.cfg.exclusions[0].pattern == ".cache"
+        // File exclusion browser allows picking a hidden or nested file.
+        app.excl_kind = 1u64
+        donor.ui_app.handle(mut app, .BrowseOpenExclusion)
+        assert app.browser_open && app.browser_mode == .ExcludeFile
+        donor.ui_app.handle(mut app, .BrowseSource(0))
+        donor.ui_app.handle(mut app, .BrowseDir("Documents"))
+        donor.ui_app.handle(mut app, .BrowsePick("Documents/notes.txt"))
+        assert app.browser_selected == "Documents/notes.txt"
+        donor.ui_app.handle(mut app, .BrowseConfirm)
+        assert app.excl_input.is_empty() && !app.browser_open
+        let has_file_rule = false
+        for r in app.cfg.exclusions {
+            if r.kind == .File && r.pattern == "Documents/notes.txt" { has_file_rule = true }
+        }
+        assert app.cfg.exclusions.len() == 2 && has_file_rule
+        // A hidden file at the source root can be browsed and picked too.
+        donor.ui_app.handle(mut app, .BrowseOpenExclusion)
+        donor.ui_app.handle(mut app, .BrowseSource(0))
+        donor.ui_app.handle(mut app, .BrowsePick(".env"))
+        donor.ui_app.handle(mut app, .BrowseConfirm)
+        assert app.excl_input.is_empty() && !app.browser_open
+        let has_env_rule = false
+        for r in app.cfg.exclusions {
+            if r.kind == .File && r.pattern == ".env" { has_env_rule = true }
+        }
+        assert app.cfg.exclusions.len() == 3 && has_env_rule
+    }
+}
+
+test "first-run setup progress persists and resumes after close" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-resume")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Documents"))?
+        std.sys.Fs.make_dir_all(std.path.join(home, ".cache"))?
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.Fs.write(std.path.join(home, "Documents/a.txt"), std.bytes.of_str("hello"))?
+        std.sys.Fs.write(std.path.join(home, ".cache/c.bin"), std.bytes.of_str("junk"))?
+        let ident = donor.identity.create(data.clone(), "ui")?
+        let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), page: .Wizard }
+        app.cfg = donor.config.default_config(ident.machine_id.clone(), "ui")
+        app.cfg.machine_id = ident.machine_id.clone()
+        // Step 1: add a source, step 2: add an exclusion, step 3: preview.
+        donor.ui_app.handle(mut app, .SourceInput(home.clone()))
+        donor.ui_app.handle(mut app, .SourceAdd)
+        donor.ui_app.handle(mut app, .WizNext)
+        assert app.wizard_step == 1
+        donor.ui_app.handle(mut app, .ExclInput(".cache"))
+        donor.ui_app.handle(mut app, .ExclAdd)
+        donor.ui_app.handle(mut app, .WizNext)
+        assert app.wizard_step == 2 && app.has_preview
+        // Reopen: sources, rules, step and preview are restored.
+        let resumed = donor.ui_app.init_app_at(data.clone())
+        assert resumed.page == .Wizard && resumed.wizard_step == 2
+        assert resumed.cfg.sources.len() == 1
+        assert resumed.cfg.sources[0].path == std.path.normalize(home.clone())
+        assert resumed.cfg.exclusions.len() == donor.exclude.presets().len() + 1 && resumed.cfg.exclusions[0].pattern == ".cache"
+        assert resumed.has_preview && resumed.preview.files == 1
+        // Continue to the destination step and fill non-secret draft fields.
+        donor.ui_app.handle(mut resumed, .WizNext)
+        assert resumed.wizard_step == 3
+        donor.ui_app.handle(mut resumed, .DestKind(4))
+        donor.ui_app.handle(mut resumed, .DestField(6, bucket.clone()))
+        resumed.f_pass = "recovery pass 123"
+        resumed.f_secret = "TOPSECRET123"
+        // Testing the connection must not mark setup complete.
+        donor.ui_app.handle(mut resumed, .TestDest)
+        assert !resumed.cfg.onboarded && resumed.notice_kind == 1
+        let saved = donor.config.load(data)?
+        assert !saved.onboarded && saved.wizard_step == 3
+        assert saved.destination.kind == .LocalFolder && saved.destination.prefix == std.path.normalize(bucket.clone())
+        let raw = std.sys.Fs.read_text(donor.config.config_path(data))?
+        assert !raw.contains("recovery pass 123") && !raw.contains("TOPSECRET123")
+        // Reopen again: destination fields and setup step are restored.
+        let resumed2 = donor.ui_app.init_app_at(data.clone())
+        assert resumed2.page == .Wizard && resumed2.wizard_step == 3
+        assert resumed2.dest_kind_ix == 4 && resumed2.f_prefix == std.path.normalize(bucket.clone())
+    }
+}
+
+test "wizard finish validates fields and completes setup with a local folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-finish")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        let ident = donor.identity.create(data, "ui")?
+        let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), page: .Wizard }
+        app.cfg = donor.config.default_config(ident.machine_id.clone(), "ui")
+        let _ = donor.config.add_source(mut app.cfg, home.clone())
+        // Missing folder path is refused.
+        app.dest_kind_ix = 4
+        donor.ui_app.handle(mut app, .FinishSetup)
+        assert app.notice_kind == 2 && app.page == .Wizard
+        // Fill the destination and finish.
+        app.f_prefix = bucket.clone()
+        app.f_pass = "recovery pass 123"
+        donor.ui_app.handle(mut app, .FinishSetup)
+        assert app.notice_kind == 1
+        assert app.page == .Backup
+        assert app.cfg.onboarded
+        let saved = donor.config.load(data)?
+        assert saved.onboarded && saved.destination.kind == .LocalFolder && saved.sources.len() == 1
+        // Vault exists, is sealed, and carries a passphrase envelope.
+        assert donor.vault.exists(data)?
+        let doc = donor.vault.load_doc(data)?
+        assert doc.passphrase is .Some(_)
+        let raw = std.sys.Fs.read_text(donor.vault.vault_path(data))?
+        assert !raw.contains("recovery pass 123")
+    }
+}
+
+test "export recovery kit writes a PDF recovery kit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-kit")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        let ident = donor.identity.create(data, "ui")?
+        donor.vault.initialize(data, ident.machine_id.clone(), donor.model.VaultSecrets {})?
+        let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), page: .Settings }
+        app.cfg = donor.config.default_config(ident.machine_id.clone(), "ui")
+        app.f_pass = "recovery pass 123"
+        donor.ui_app.handle(mut app, .ExportKit)
+        assert app.notice_kind == 1 && app.f_pass.is_empty()
+        let path = std.path.join(data.clone(), "recovery-kit.pdf")
+        assert std.sys.Fs.exists(path.clone())?
+        let bytes = std.sys.Fs.read(path)?
+        let kit = donor.kitpdf.parse_kit(bytes) ?? {
+            assert false
+            return
+        }
+        assert kit.machine_id == ident.machine_id
+        // Rejects short passphrases without writing a kit.
+        app.f_pass = "short"
+        donor.ui_app.handle(mut app, .ExportKit)
+        assert app.notice_kind == 2
+    }
+}
+
+test "import recovery kit from code and manual details" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-recovery")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Machine A exports a kit.
+        let dir_a = t.join("machine-a")?
+        let creds = donor.model.DestinationCreds { name: "r2", access_key_id: "kid", secret_access_key: "r2-secret" }
+        donor.vault.initialize(dir_a, "m_a", donor.model.VaultSecrets { creds: [creds] })?
+        let trusted: Vec<str> = [donor.identity.trust_line("m_peer", "abcd")]
+        let kit = donor.vault.export_recovery(dir_a, "m_a", "pub-a", trusted, "kit-passphrase")?
+        // Machine B imports via the compact recovery code (what the QR carries).
+        let data = t.join("machine-b")?
+        let ident = donor.identity.create(data, "ui")?
+        let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), page: .Settings }
+        app.cfg = donor.config.default_config(ident.machine_id.clone(), "ui")
+        app.recovery_open = true
+        app.recovery_code = donor.kitpdf.encode_code(kit)
+        app.recovery_pass = "kit-passphrase"
+        donor.ui_app.handle(mut app, .RecoveryImport)
+        assert app.notice_kind == 1 && !app.recovery_open
+        let imported = donor.vault.load_secrets(data)?
+        assert imported.creds.len() == 1 && imported.creds[0].secret_access_key == "r2-secret"
+        assert app.cfg.trusted_keys.contains(donor.identity.trust_line("m_peer", "abcd"))
+        // Machine C imports the same kit through manual field entry.
+        let data_c = t.join("machine-c")?
+        let ident_c = donor.identity.create(data_c, "ui")?
+        let app_c = donor.ui_app.App { data_dir: data_c.clone(), ident: ident_c.clone(), page: .Settings }
+        app_c.cfg = donor.config.default_config(ident_c.machine_id.clone(), "ui")
+        app_c.recovery_open = true
+        app_c.recovery_manual = true
+        app_c.recovery_pass = "kit-passphrase"
+        app_c.r_machine_id = kit.machine_id.clone()
+        app_c.r_ed25519_pub = kit.ed25519_pub.clone()
+        app_c.r_trusted = "m_peer:abcd"
+        app_c.r_mem = "$kit.passphrase.argon2_mem_kib"
+        app_c.r_iter = "$kit.passphrase.argon2_iterations"
+        app_c.r_par = "$kit.passphrase.argon2_parallelism"
+        app_c.r_salt = kit.passphrase.salt.clone()
+        app_c.r_nonce = kit.passphrase.nonce.clone()
+        app_c.r_wrapped = kit.passphrase.wrapped_key.clone()
+        app_c.r_secrets_nonce = kit.secrets_nonce.clone()
+        app_c.r_secrets = kit.secrets.clone()
+        donor.ui_app.handle(mut app_c, .RecoveryImport)
+        assert app_c.notice_kind == 1 && !app_c.recovery_open
+        let imported_c = donor.vault.load_secrets(data_c)?
+        assert imported_c.creds.len() == 1 && imported_c.creds[0].secret_access_key == "r2-secret"
+        // Wrong passphrase reports an error and leaves the vault untouched.
+        let data_d = t.join("machine-d")?
+        let ident_d = donor.identity.create(data_d, "ui")?
+        let app_d = donor.ui_app.App { data_dir: data_d.clone(), ident: ident_d.clone(), page: .Settings }
+        app_d.cfg = donor.config.default_config(ident_d.machine_id.clone(), "ui")
+        app_d.recovery_open = true
+        app_d.recovery_code = donor.kitpdf.encode_code(kit)
+        app_d.recovery_pass = "wrong passphrase"
+        donor.ui_app.handle(mut app_d, .RecoveryImport)
+        assert app_d.notice_kind == 2 && app_d.recovery_open
+        assert !donor.vault.exists(data_d)?
+    }
+}
+
+test "notices arm one toast timer and expire only their own generation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let app = donor.ui_app.App {}
+        let cmds = ui.Cmds.new<donor.ui_app.Msg>()
+        // No notice means no pending timer.
+        donor.ui_app.arm_notice_timer(mut app, mut cmds)
+        assert cmds.is_empty()
+        // Showing a notice schedules one 5-second timeout for its sequence number.
+        donor.ui_app.handle(mut app, .ExclAdd)
+        assert !app.notice.is_empty() && app.notice_kind == 2 && app.notice_seq > 0u64
+        let seq = app.notice_seq
+        donor.ui_app.arm_notice_timer(mut app, mut cmds)
+        assert cmds.len() == 1u64
+        let effect = cmds.pop() ?? {
+            assert false
+            return
+        }
+        assert effect is .After { delay_ns: 5_000_000_000u64, msg: .NoticeTimeout(s) } && s == seq
+        // Re-arming for the same notice does not stack timers.
+        donor.ui_app.arm_notice_timer(mut app, mut cmds)
+        assert cmds.is_empty()
+        // A newer notice bumps the sequence; the old timeout is ignored.
+        donor.ui_app.handle(mut app, .ExclAdd)
+        assert app.notice_seq != seq
+        donor.ui_app.handle(mut app, .NoticeTimeout(seq))
+        assert !app.notice.is_empty()
+        // The current notice clears when its timeout arrives.
+        let current = app.notice_seq
+        donor.ui_app.handle(mut app, .NoticeTimeout(current))
+        assert app.notice.is_empty() && app.notice_kind == 0
+        // Clearing cancels the timer, and arming again schedules nothing.
+        donor.ui_app.arm_notice_timer(mut app, mut cmds)
+        assert cmds.is_empty()
+    }
+}
+
+fn secret_change_at(operation: ui.FieldOperation, at: u64, text: str, ns: u64) -> ui.FieldChange {
+    let f = ui.TextField { value: "0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" }
+    f.select(at, at)
+    ui.FieldChange { operation, selection: f.selection, text: text.clone(), time_ns: ns }
+}
+
+test "credential masking maps edits and preserves caret" {
+    assert donor.ui_app.mask_secret("") == ""
+    assert donor.ui_app.mask_secret("abc") == "•••"
+    assert donor.ui_app.secret_display("abc", false) == "•••"
+    assert donor.ui_app.secret_display("abc", true) == "abc"
+    assert donor.ui_app.apply_secret_edit("ABCD", "••X••") == "ABXCD"
+    assert donor.ui_app.apply_secret_edit("ABCD", "•••") == "ABC"
+    assert donor.ui_app.apply_secret_edit("ABCD", "•SECRET•••") == "ASECRETBCD"
+    assert donor.ui_app.apply_secret_edit("päss", "••x•") == "päxs"
+    let st = donor.ui_app.SecretField {}
+    st.field.set("")
+    let ch1 = secret_change_at(.Type, 0u64, "AB", 1u64)
+    let actual = donor.ui_app.secret_apply_change("", mut st, move ch1)
+    assert actual == "AB" && st.field.value == "••" && st.field.selection.caret == 6u64
+    let ch2 = secret_change_at(.Type, 3u64, "X", 2u64)
+    let actual2 = donor.ui_app.secret_apply_change(actual.clone(), mut st, move ch2)
+    assert actual2 == "AXB" && st.field.value == "•••" && st.field.selection.caret == 6u64
+    let ch3 = secret_change_at(.Backspace, 6u64, "", 3u64)
+    let actual3 = donor.ui_app.secret_apply_change(actual2, mut st, move ch3)
+    assert actual3 == "AB" && st.field.value == "••" && st.field.selection.caret == 3u64
+    donor.ui_app.toggle_secret_field(actual3.clone(), mut st)
+    assert st.shown && st.field.value == "AB"
+    donor.ui_app.toggle_secret_field(actual3, mut st)
+    assert !st.shown && st.field.value == "••"
+}
+
+test "credential handlers keep secrets masked until revealed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-mask")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let app = donor.ui_app.App { data_dir: t.path() }
+        let ch = secret_change_at(.Type, 0u64, "TOPSECRET123", 1u64)
+        donor.ui_app.handle(mut app, .CredField(1, move ch))
+        assert app.f_secret == "TOPSECRET123"
+        assert !app.sec_secret.shown && app.sec_secret.field.value == donor.ui_app.mask_secret("TOPSECRET123")
+        donor.ui_app.handle(mut app, .ToggleSecret(donor.ui_app.SECRET_KEY))
+        assert app.sec_secret.shown && app.sec_secret.field.value == "TOPSECRET123"
+        let ch2 = secret_change_at(.Type, 12u64, "!", 2u64)
+        donor.ui_app.handle(mut app, .CredField(1, move ch2))
+        assert app.f_secret == "TOPSECRET123!" && app.sec_secret.field.value == "TOPSECRET123!"
+        donor.ui_app.handle(mut app, .ToggleSecret(donor.ui_app.SECRET_KEY))
+        assert !app.sec_secret.shown && app.sec_secret.field.value == donor.ui_app.mask_secret("TOPSECRET123!")
+        // Passphrase, recovery code and manual vault secrets are also masked by default.
+        let pass = secret_change_at(.Type, 0u64, "recovery pass 123", 3u64)
+        donor.ui_app.handle(mut app, .PassInput(move pass))
+        assert app.f_pass == "recovery pass 123" && app.sec_pass.field.value == donor.ui_app.mask_secret("recovery pass 123")
+        let code = secret_change_at(.Type, 0u64, "BDK1:secret", 4u64)
+        donor.ui_app.handle(mut app, .RecoveryCodeInput(move code))
+        assert app.recovery_code == "BDK1:secret" && app.sec_recovery_code.field.value == donor.ui_app.mask_secret("BDK1:secret")
+        let secrets = secret_change_at(.Type, 0u64, "deadbeef", 5u64)
+        donor.ui_app.handle(mut app, .RecoverySecretField(10, move secrets))
+        assert app.r_secrets == "deadbeef" && app.sec_secrets.field.value == donor.ui_app.mask_secret("deadbeef")
+        // Navigating hides anything that was revealed.
+        donor.ui_app.handle(mut app, .ToggleSecret(donor.ui_app.SECRET_PASS))
+        assert app.sec_pass.shown && app.sec_pass.field.value == "recovery pass 123"
+        donor.ui_app.handle(mut app, .Nav(3))
+        assert !app.sec_pass.shown && app.sec_pass.field.value == donor.ui_app.mask_secret("recovery pass 123")
+    }
+}
+
+test "draw_app renders recovery import code and manual forms" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-recovery-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let app = sample_app(t.path())
+        app.page = .Settings
+        app.page_ix = 3
+        app.recovery_open = true
+        app.recovery_code = "BDK1:abc"
+        let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        app.recovery_manual = true
+        let w2 = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+        let _ = w2.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        assert true
+    }
+}

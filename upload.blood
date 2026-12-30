@@ -1,0 +1,99 @@
+/// Shared chunk uploader: deduplicates against the local destination cache and the chunks
+/// already queued in this run, probes with HEAD on a fresh cache, compresses, and flushes in
+/// batches.
+namespace donor.upload
+
+pub struct Pending {
+    pub key: str = ""
+    pub bytes: Vec<u8> = []
+}
+
+pub struct Uploader {
+    pub dest_id: str = ""
+    pub known: Set<str> = []
+    pub queued: Set<str> = []
+    pub cache: donor.state.ChunkCache = donor.state.ChunkCache {}
+    pub cache_complete: bool = false
+    pub pending: Vec<Pending> = []
+    pub pending_bytes: u64 = 0
+    pub new_chunks: u64 = 0
+    pub new_bytes: u64 = 0
+    pub dedup_chunks: u64 = 0
+    pub compressed: u64 = 0
+    pub raw: u64 = 0
+}
+
+pub const FLUSH_BYTES: u64 = 32 * 1024 * 1024
+pub const FLUSH_COUNT: u64 = 512
+
+/// Loads the destination chunk cache into an uploader.
+pub fn init(dir: str, dest_id: str) -> Uploader needs { std.sys.Fs } {
+    let cache = donor.state.load_chunk_cache(dir, dest_id)
+    let known: Set<str> = []
+    for k in cache.keys {
+        known.insert(k.clone())
+    }
+    Uploader {
+        dest_id: dest_id.clone()
+        known
+        queued: []
+        cache_complete: cache.complete
+        cache
+    }
+}
+
+fn flush(mut u: Uploader) needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    for p in u.pending {
+        donor.store.BlobStore.put(p.key, p.bytes)?
+        if u.known.insert(p.key.clone()) {
+            u.cache.keys.push(p.key.clone())
+        }
+    }
+    u.pending.clear()
+    u.queued.clear()
+    u.pending_bytes = 0
+}
+
+/// Ensures the chunk `raw` (BLAKE3 id `hash`) exists in the store. Known, probed or already
+/// queued chunks only bump the dedup counter.
+pub fn offer(mut u: Uploader, raw: [u8], hash: str, comp: donor.model.CompressionMode, mut stored: Vec<u8>) needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    let key = donor.chunker.chunk_key("", hash)
+    if u.known.contains(key) || u.queued.contains(key) {
+        u.dedup_chunks += 1
+        return
+    }
+    if !u.cache_complete {
+        if donor.store.BlobStore.head(key)? {
+            u.known.insert(key.clone())
+            u.cache.keys.push(key.clone())
+            u.dedup_chunks += 1
+            return
+        }
+    }
+    let n = donor.chunker.encode_chunk_with_hash(raw, hash.clone(), comp, mut stored)
+    if stored.len() > 5 && stored[5] == donor.chunker.CODEC_ZSTD {
+        u.compressed += 1
+    } else {
+        u.raw += 1
+    }
+    u.queued.insert(key.clone())
+    let copy = Vec.with_capacity<u8>(stored.len())
+    copy.push_bytes(stored)
+    u.pending.push(Pending { key, bytes: copy })
+    u.pending_bytes += n
+    u.new_chunks += 1
+    u.new_bytes += n
+    if u.pending_bytes >= FLUSH_BYTES || u.pending.len() >= FLUSH_COUNT {
+        flush(mut u)?
+    }
+}
+
+/// Uploads everything still pending and marks the destination cache complete.
+pub fn finish(mut u: Uploader, dir: str, now: i64) needs { donor.store.BlobStore, std.sys.Fs } fails { donor.store.StoreError } {
+    if !u.pending.is_empty() {
+        flush(mut u)?
+    }
+    u.cache.complete = true
+    u.cache.updated_at = now
+    let _ = donor.state.save_chunk_cache(dir, u.cache)
+}

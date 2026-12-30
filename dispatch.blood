@@ -1,0 +1,382 @@
+/// Store-aware entry points shared by the CLI and the UI. Each function picks the local-folder
+/// layer or the S3 layer from the config, runs the engine, and converts failures to text so
+/// callers never have to carry union error types.
+///
+/// Callers must provide (directly or through a bundle): `std.sys.Host`, `std.tasks.Tasks`, and
+/// `http.HostLookup` (e.g. `http.DnsLookup`). S3 calls add `http.Client.Reactor(...)` locally.
+namespace donor.dispatch
+
+@derive(Eq, Show)
+pub struct MachineEntry {
+    pub machine_id: str = ""
+    pub name: str = ""
+    pub ed25519_pub: str = ""
+    pub is_self: bool = false
+    pub signature_ok: bool = false
+    pub trusted: bool = false
+    pub snapshots: Vec<donor.model.SnapshotInfo> = []
+    pub in_store: bool = false
+}
+
+fn store_err_text(e: donor.store.StoreError) -> str {
+    match e {
+        .NotFound => "not found in the destination"
+        .Denied => "access denied by the destination"
+        .Network => "network error talking to the destination"
+        .Server => "destination server error"
+        .BadResponse => "unexpected response from the destination"
+        .Io => "local I/O error"
+        .Config => "destination is not configured completely"
+        .Unsupported => "unsupported operation",
+    }
+}
+
+fn identity_err_text(e: donor.identity.IdentityError) -> str {
+    match e {
+        .Io => "cannot read or write the machine identity"
+        .Malformed => "machine identity is malformed"
+        .Keygen => "cannot generate a key",
+    }
+}
+
+fn restore_err_text(e: donor.restore.RestoreError) -> str {
+    match e {
+        .UntrustedManifest => "the snapshot is not signed by a trusted machine key"
+        .Corrupt => "a chunk failed verification while restoring"
+        .UnsafePath => "the snapshot contains an unsafe path"
+        .Io => "cannot write the restored files",
+    }
+}
+
+fn vault_err_text(e: donor.vault.VaultError) -> str {
+    match e {
+        .Io => "cannot read or write the vault"
+        .Malformed => "vault file is malformed"
+        .Crypto => "vault cryptography failed"
+        .NotInitialized => "vault is not initialized"
+        .BadPassphrase => "wrong passphrase"
+        .BadDeviceKey => "the device key cannot open this vault"
+        .Kdf => "key derivation failed"
+        .Keygen => "key generation failed",
+    }
+}
+
+/// Local folder used by a `LocalFolder` destination.
+pub fn local_folder(dest: donor.model.Destination) -> str {
+    if !dest.endpoint.trim().is_empty() {
+        std.path.normalize(dest.endpoint.trim())
+    } else {
+        std.path.normalize(dest.prefix.trim())
+    }
+}
+
+// ── backup ───────────────────────────────────────────────────────────────────
+
+/// Serializes mutating operations (backup, sync, promote, restore) against the same data dir.
+/// The daemon and manual UI/CLI runs share `.op.lock`, so state.json is never written by two
+/// operations at once. Returns `None` (and callers report an error) when the lock cannot open.
+priv fn lock_op(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .None }
+    .Some(std.sys.Fs.lock_path(std.path.join(dir, "op"), .Exclusive) catch { _ => return .None })
+}
+
+fn backup_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, reason: str) -> (bool, donor.backup.BackupReport, str) needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let res = try { donor.backup.run_backup(dir, cfg, ident, reason)? } catch {
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, donor.backup.BackupReport {}, "backup failed: destination or local I/O error"),
+        donor.identity.IdentityError.Io => return (false, donor.backup.BackupReport {}, "backup failed: cannot read the machine key"),
+        donor.identity.IdentityError.Malformed => return (false, donor.backup.BackupReport {}, "backup failed: malformed machine key"),
+        donor.identity.IdentityError.Keygen => return (false, donor.backup.BackupReport {}, "backup failed: key generation error"),
+    }
+    (true, res, "")
+}
+
+/// Runs a backup against the configured destination with an explicit snapshot reason.
+pub fn backup_with_reason(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, reason: str) -> (bool, donor.backup.BackupReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    if !donor.model.does_backups(cfg) {
+        return (false, donor.backup.BackupReport {}, "this machine is not a backup source (mode/backup_source)")
+    }
+    let .Some(lock) = lock_op(dir) else {
+        return (false, donor.backup.BackupReport {}, "backup failed: cannot acquire the operation lock")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if cfg.destination.kind == .LocalFolder {
+        let folder = local_folder(cfg.destination)
+        if folder.is_empty() {
+            return (false, donor.backup.BackupReport {}, "no local folder is configured")
+        }
+        provide { donor.store.Dir(folder) } {
+            return backup_with(dir, cfg, ident, reason)
+        }
+    }
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    provide { http.Client.Reactor(rcfg) } {
+        let creds = donor.vault.get_creds(dir, cfg.destination.name)
+        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.backup.BackupReport {}, "backup failed: destination configuration or credentials problem"),
+        }
+        provide { donor.s3.S3(scfg) } {
+            return backup_with(dir, cfg, ident, reason)
+        }
+    }
+}
+
+/// Runs a manual backup against the configured destination.
+pub fn backup(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, donor.backup.BackupReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    backup_with_reason(dir, cfg, ident, "manual")
+}
+
+// ── sync ─────────────────────────────────────────────────────────────────────
+
+fn sync_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, donor.sync.SyncReport, str) needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } {
+    let res = donor.sync.run_sync(dir, cfg, ident) catch {
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, donor.sync.SyncReport {}, "sync failed: destination or local I/O error"),
+    }
+    (true, res, "")
+}
+
+/// Runs a sync against the configured destination.
+pub fn sync(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, donor.sync.SyncReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    let .Some(lock) = lock_op(dir) else {
+        return (false, donor.sync.SyncReport {}, "sync failed: cannot acquire the operation lock")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if cfg.destination.kind == .LocalFolder {
+        let folder = local_folder(cfg.destination)
+        if folder.is_empty() {
+            return (false, donor.sync.SyncReport {}, "no local folder is configured")
+        }
+        provide { donor.store.Dir(folder) } {
+            return sync_with(dir, cfg, ident)
+        }
+    }
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    provide { http.Client.Reactor(rcfg) } {
+        let creds = donor.vault.get_creds(dir, cfg.destination.name)
+        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.sync.SyncReport {}, "sync failed: destination configuration or credentials problem"),
+        }
+        provide { donor.s3.S3(scfg) } {
+            return sync_with(dir, cfg, ident)
+        }
+    }
+}
+
+fn promote_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, key: str) -> (bool, str) needs { std.os.Libc, donor.store.BlobStore, std.sys.Fs, std.sys.Clock } {
+    let ok = donor.sync.promote(dir, cfg, ident, key) catch {
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, "promote failed: destination or local I/O error"),
+    }
+    if ok { (true, "") } else { (false, "path is not sync-enabled or has no local state to promote") }
+}
+
+/// Promotes the local content of `key` as the active data set everywhere.
+pub fn promote(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, key: str) -> (bool, str) needs { std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, std.os.Libc, tls.Tls } {
+    let .Some(lock) = lock_op(dir) else {
+        return (false, "promote failed: cannot acquire the operation lock")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if cfg.destination.kind == .LocalFolder {
+        let folder = local_folder(cfg.destination)
+        if folder.is_empty() {
+            return (false, "no local folder is configured")
+        }
+        provide { donor.store.Dir(folder) } {
+            return promote_with(dir, cfg, ident, key)
+        }
+    }
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    provide { http.Client.Reactor(rcfg) } {
+        let creds = donor.vault.get_creds(dir, cfg.destination.name)
+        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, "promote failed: destination configuration or credentials problem"),
+        }
+        provide { donor.s3.S3(scfg) } {
+            return promote_with(dir, cfg, ident, key)
+        }
+    }
+}
+
+fn unpromote_with(dir: str, cfg: donor.model.MachineConfig, key: str) -> (bool, str) needs { std.os.Libc, donor.store.BlobStore } {
+    let removed = donor.sync.unpromote(dir, cfg, key) catch {
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, "unpromote failed: destination or local I/O error"),
+    }
+    if removed { (true, "") } else { (false, "path was not promoted") }
+}
+
+/// Clears the promoted-dataset mark for `key`.
+pub fn unpromote(dir: str, cfg: donor.model.MachineConfig, key: str) -> (bool, str) needs { std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, std.os.Libc, tls.Tls } {
+    let .Some(lock) = lock_op(dir) else {
+        return (false, "unpromote failed: cannot acquire the operation lock")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if cfg.destination.kind == .LocalFolder {
+        let folder = local_folder(cfg.destination)
+        if folder.is_empty() {
+            return (false, "no local folder is configured")
+        }
+        provide { donor.store.Dir(folder) } {
+            return unpromote_with(dir, cfg, key)
+        }
+    }
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    provide { http.Client.Reactor(rcfg) } {
+        let creds = donor.vault.get_creds(dir, cfg.destination.name)
+        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, "unpromote failed: destination configuration or credentials problem"),
+        }
+        provide { donor.s3.S3(scfg) } {
+            return unpromote_with(dir, cfg, key)
+        }
+    }
+}
+
+// ── listing machines and snapshots ───────────────────────────────────────────
+
+fn machines_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, Vec<MachineEntry>, str) needs { donor.store.BlobStore } {
+    let out: Vec<MachineEntry> = []
+    let ids = donor.manifest.list_machines("") catch {
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, out, "cannot list machines in the destination"),
+    }
+    for pid in ids {
+        let got = donor.manifest.get_manifest("", pid) catch { _ => continue }
+        let sig_ok = got.body.machine_id == pid && donor.manifest.manifest_signature_ok(got)
+        let trusted = donor.manifest.trust_check(got.body.machine_id, got.body.ed25519_pub, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys)
+        out.push(MachineEntry {
+            machine_id: pid.clone()
+            name: got.body.name.clone()
+            ed25519_pub: got.body.ed25519_pub.clone()
+            is_self: pid == cfg.machine_id
+            signature_ok: sig_ok
+            trusted
+            snapshots: got.body.snapshots.clone()
+            in_store: true
+        })
+    }
+    // Keep the local machine first.
+    out.sort_by { a, b =>
+        if a.is_self && !b.is_self { .Less } else if !a.is_self && b.is_self { .Greater } else { a.machine_id.cmp(b.machine_id) }
+    }
+    let _ = dir
+    (true, out, "")
+}
+
+/// Lists every machine manifest in the destination with signature/trust status and snapshots.
+pub fn machines(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, Vec<MachineEntry>, str) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    if cfg.destination.kind == .LocalFolder {
+        let folder = local_folder(cfg.destination)
+        if folder.is_empty() {
+            return (false, [], "no local folder is configured")
+        }
+        provide { donor.store.Dir(folder) } {
+            return machines_with(dir, cfg, ident)
+        }
+    }
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    provide { http.Client.Reactor(rcfg) } {
+        let creds = donor.vault.get_creds(dir, cfg.destination.name)
+        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, [], "cannot resolve the destination configuration or credentials"),
+        }
+        provide { donor.s3.S3(scfg) } {
+            return machines_with(dir, cfg, ident)
+        }
+    }
+}
+
+// ── restore ──────────────────────────────────────────────────────────────────
+
+fn restore_with(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+    machine_id: str,
+    snapshot_id: str,
+    opts: donor.restore.RestoreOptions,
+) -> (bool, donor.restore.RestoreReport, str) needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } {
+    let m = donor.manifest.get_manifest("", machine_id) catch {
+        donor.store.StoreError.NotFound => return (false, donor.restore.RestoreReport {}, "manifest for that machine was not found"),
+        donor.store.StoreError.BadResponse => return (false, donor.restore.RestoreReport {}, "manifest for that machine is unreadable"),
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.restore.RestoreReport {}, "cannot read the machine manifest"),
+    }
+    if m.body.machine_id != machine_id || !donor.manifest.manifest_signature_ok(m) {
+        return (false, donor.restore.RestoreReport {}, "manifest signature is invalid")
+    }
+    if !donor.manifest.trust_check(m.body.machine_id, m.body.ed25519_pub, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys) {
+        return (false, donor.restore.RestoreReport {}, "manifest is signed by a machine this one does not trust yet")
+    }
+    let snap = donor.restore.fetch_verified_snapshot(m, snapshot_id) catch {
+        donor.store.StoreError.NotFound => return (false, donor.restore.RestoreReport {}, "snapshot was not found"),
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.restore.RestoreReport {}, "cannot read the snapshot"),
+        donor.restore.RestoreError.UntrustedManifest => return (false, donor.restore.RestoreReport {}, "snapshot is not signed by that machine's manifest key"),
+        donor.restore.RestoreError.Corrupt => return (false, donor.restore.RestoreReport {}, "snapshot failed verification"),
+        donor.restore.RestoreError.UnsafePath => return (false, donor.restore.RestoreReport {}, "snapshot contains an unsafe path"),
+        donor.restore.RestoreError.Io => return (false, donor.restore.RestoreReport {}, "cannot read the snapshot"),
+    }
+    let rep = donor.restore.restore_snapshot(dir, snap, m.body.ed25519_pub, opts) catch {
+        donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.restore.RestoreReport {}, "restore failed: a chunk is missing, unreadable or the destination refused access"),
+        donor.restore.RestoreError.UntrustedManifest => return (false, donor.restore.RestoreReport {}, "snapshot is not signed by a trusted key"),
+        donor.restore.RestoreError.Corrupt => return (false, donor.restore.RestoreReport {}, "restore failed: a chunk failed verification"),
+        donor.restore.RestoreError.UnsafePath => return (false, donor.restore.RestoreReport {}, "restore refused: snapshot contains an unsafe path"),
+        donor.restore.RestoreError.Io => return (false, donor.restore.RestoreReport {}, "restore failed: cannot write the target files"),
+    }
+    (true, rep, "")
+}
+
+/// Restores `snapshot_id` of `machine_id` to the configured destination-independent target.
+pub fn restore(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+    machine_id: str,
+    snapshot_id: str,
+    opts: donor.restore.RestoreOptions,
+) -> (bool, donor.restore.RestoreReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    let .Some(lock) = lock_op(dir) else {
+        return (false, donor.restore.RestoreReport {}, "restore failed: cannot acquire the operation lock")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if cfg.destination.kind == .LocalFolder {
+        let folder = local_folder(cfg.destination)
+        if folder.is_empty() {
+            return (false, donor.restore.RestoreReport {}, "no local folder is configured")
+        }
+        provide { donor.store.Dir(folder) } {
+            return restore_with(dir, cfg, ident, machine_id, snapshot_id, opts)
+        }
+    }
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    provide { http.Client.Reactor(rcfg) } {
+        let creds = donor.vault.get_creds(dir, cfg.destination.name)
+        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.restore.RestoreReport {}, "cannot resolve the destination configuration or credentials"),
+        }
+        provide { donor.s3.S3(scfg) } {
+            return restore_with(dir, cfg, ident, machine_id, snapshot_id, opts)
+        }
+    }
+}
+
+/// Tests that the configured destination is reachable with the stored credentials.
+pub fn check_destination(dir: str, cfg: donor.model.MachineConfig) -> (bool, str) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    if cfg.destination.kind == .LocalFolder {
+        let folder = local_folder(cfg.destination)
+        if folder.is_empty() {
+            return (false, "no local folder is configured")
+        }
+        provide { donor.store.Dir(folder) } {
+            let ok = donor.store.BlobStore.list("machines/") catch { _ => return (false, "cannot read the local folder") }
+            let _ = ok
+            return (true, "local folder is writable")
+        }
+    }
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    provide { http.Client.Reactor(rcfg) } {
+        let creds = donor.vault.get_creds(dir, cfg.destination.name)
+        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, "destination configuration or credentials are incomplete"),
+        }
+        provide { donor.s3.S3(scfg) } {
+            let _ = donor.store.BlobStore.list("machines/") catch { _ => return (false, "destination refused the request") }
+            return (true, "destination is reachable")
+        }
+    }
+}

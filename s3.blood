@@ -1,0 +1,528 @@
+/// S3-compatible object storage: generic S3 (MinIO, Ceph, Backblaze, ...), Cloudflare R2, and
+/// AWS S3 with IAM keys or an assumed role. Requests are signed with AWS Signature V4 through
+/// the `aws` package and sent with the Blood HTTP client.
+namespace donor.s3
+
+@derive(Eq, Show)
+pub struct S3Config {
+    /// Full endpoint, e.g. `https://s3.us-east-1.amazonaws.com` or `http://127.0.0.1:9000`.
+    pub endpoint: str = ""
+    pub aws_region: str = "us-east-1"
+    pub bucket: str = ""
+    pub prefix: str = ""
+    pub path_style: bool = true
+    pub access_key: str = ""
+    pub secret_key: str = ""
+    pub session_token: str = ""
+    /// Send `http://` and dial private addresses (local emulators and tests only).
+    pub allow_insecure: bool = false
+}
+
+@derive(Eq, Show)
+pub struct StsCredentials {
+    pub access_key_id: str = ""
+    pub secret_access_key: str = ""
+    pub session_token: str = ""
+    pub expiration: str = ""
+}
+
+// ── endpoint and credential resolution ───────────────────────────────────────
+
+/// Splits an endpoint into `(host, scheme)`; a bare host defaults to https.
+pub fn split_endpoint(endpoint: str) -> (str, str) {
+    let ep = endpoint.trim()
+    if ep.starts_with("http://") {
+        let rest: view str = ep[7..]
+        return (trim_slashes(rest), "http")
+    }
+    if ep.starts_with("https://") {
+        let rest: view str = ep[8..]
+        return (trim_slashes(rest), "https")
+    }
+    (trim_slashes(ep), "https")
+}
+
+fn trim_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let out: view str = s[0..end]
+    out.to_owned()
+}
+
+/// Effective `(endpoint, reg)` for a destination.
+pub fn destination_endpoint(dest: donor.model.Destination) -> (str, str) {
+    match dest.kind {
+        .CloudflareR2 => {
+            let ep = if dest.endpoint.trim().is_empty() {
+                "https://${dest.account_id.trim()}.r2.cloudflarestorage.com"
+            } else {
+                dest.endpoint.trim().clone()
+            }
+            (ep, "auto")
+        }
+        .S3Compatible => {
+            let reg = if dest.aws_region.trim().is_empty() { "us-east-1" } else { dest.aws_region.trim().clone() }
+            (dest.endpoint.trim().clone(), reg)
+        }
+        .AwsIam | .AwsAssumeRole => {
+            let reg = if dest.aws_region.trim().is_empty() { "us-east-1" } else { dest.aws_region.trim().clone() }
+            let ep = if dest.endpoint.trim().is_empty() {
+                "https://s3.$reg.amazonaws.com"
+            } else {
+                dest.endpoint.trim().clone()
+            }
+            (ep, reg)
+        }
+        .LocalFolder => ("", ""),
+    }
+}
+
+fn env_creds() -> donor.model.DestinationCreds needs { std.sys.Env } {
+    donor.model.DestinationCreds {
+        name: "env"
+        access_key_id: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? ""
+        secret_access_key: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? ""
+        session_token: std.sys.Env.var("AWS_SESSION_TOKEN") ?? ""
+    }
+}
+
+fn creds_present(c: donor.model.DestinationCreds) -> bool {
+    !c.access_key_id.trim().is_empty() && !c.secret_access_key.trim().is_empty()
+}
+
+priv fn xml_tag(text: str, tag: str) -> Option<str> {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let a = (try text.find(open)).ok() ?? return .None
+    let start = a + open.len()
+    let b = (try text.find_from(close, start)).ok() ?? return .None
+    let v: view str = text[start..b]
+    .Some(v.to_owned())
+}
+
+fn now_amz_date() -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let secs: u64 = if ns <= 0 { 0 } else { (ns / 1_000_000_000).to_u64() }
+    aws.format_amz_date(secs)
+}
+
+priv fn http_send(req: http.ClientRequest) -> (u16, Vec<u8>) needs { http.Client } fails { donor.store.StoreError } {
+    let resp = http.Client.execute(req) catch { _ => fail .Network }
+    let status = resp.status
+    (status, move resp.body)
+}
+
+/// Adds auth headers from a signed request and sends it with short retries on transient errors.
+fn send_signed(
+    method: str,
+    url: str,
+    headers: aws.SignedHeaders,
+    extra: [(str, str)],
+    body: [u8],
+) -> (u16, Vec<u8>) needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
+    let method_enum = match method {
+        "PUT" => http.Method.Put,
+        "POST" => http.Method.Post,
+        "DELETE" => http.Method.Delete,
+        "HEAD" => http.Method.Head,
+        _ => http.Method.Get,
+    }
+    let timeout = http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 300_000, idle_ms: 60_000 }
+    let payload = Vec.with_capacity<u8>(body.len())
+    payload.push_bytes(body)
+    let req = http.ClientRequest.new(method_enum, url.clone())
+        .with_timeout(timeout)
+        .with_max_response_bytes(64 * 1024 * 1024)
+    let req = if method == "PUT" || method == "POST" {
+        req.with_bytes_body(move payload)
+    } else {
+        req
+    }
+    let attempt: u64 = 0
+    loop {
+        let attempt_req = build_http(req.clone(), headers, extra)?
+        let resp = http.Client.execute(attempt_req) catch { _ => fail donor.store.StoreError.Network }
+        let status = resp.status
+        let resp_body = resp.body
+        let retryable = status == 429 || status >= 500
+        if retryable && attempt < 2 {
+            std.sys.Clock.sleep(std.time.millis((200 * (attempt + 1)).to_i64()))
+            attempt += 1
+            continue
+        }
+        break (status, resp_body)
+    }
+}
+
+fn build_http(base: http.ClientRequest, headers: aws.SignedHeaders, extra: [(str, str)]) -> http.ClientRequest fails { donor.store.StoreError } {
+    let r = base.clone()
+    r = r.with_header("Authorization", headers.authorization.clone()) catch { _ => fail .BadResponse }
+    r = r.with_header("X-Amz-Date", headers.x_amz_date.clone()) catch { _ => fail .BadResponse }
+    r = r.with_header("X-Amz-Content-Sha256", headers.x_amz_content_sha256.clone()) catch { _ => fail .BadResponse }
+    if !headers.x_amz_security_token.is_empty() {
+        r = r.with_header("X-Amz-Security-Token", headers.x_amz_security_token.clone()) catch { _ => fail .BadResponse }
+    }
+    for p in extra {
+        r = r.with_header(p.0.clone(), p.1.clone()) catch { _ => fail .BadResponse }
+    }
+    r
+}
+
+/// One signed STS exchange (no query parameters).
+fn sts_exchange(
+    host: str,
+    scheme: str,
+    raw_path: str,
+    method: str,
+    aws_region: str,
+    access_key: str,
+    secret_key: str,
+    session_token: str,
+    body: [u8],
+    extra: Vec<(str, str)>,
+    allow_insecure: bool,
+) -> (u16, Vec<u8>) needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
+    let _ = allow_insecure
+    let amz_date = now_amz_date()
+    let payload_sha = if body.len() == 0 { aws.EMPTY_PAYLOAD_SHA256.clone() } else { aws.sha256_hex(body) }
+    let creds = aws.Credentials {
+        access_key_id: access_key.clone()
+        secret_access_key: secret_key.clone()
+        session_token: session_token.clone()
+    }
+    let signed = aws.sign_v4(
+        aws.SigV4Request {
+            method: method.clone()
+            service: "sts"
+            aws_region: aws_region.clone()
+            host: host.clone()
+            path: raw_path.clone()
+            query: ""
+            payload_sha256: payload_sha.clone()
+            amz_date: amz_date.clone()
+            extra_headers: clone_pairs(extra.view_of()),
+        },
+        creds,
+    )
+    let url = "$scheme://$host$raw_path"
+    send_signed(method, url, signed, extra.view_of(), body)?
+}
+
+fn clone_pairs(xs: [(str, str)]) -> Vec<(str, str)> {
+    let out = Vec.with_capacity<(str, str)>(xs.len())
+    for p in xs {
+        out.push((p.0.clone(), p.1.clone()))
+    }
+    out
+}
+
+// ── STS AssumeRole ───────────────────────────────────────────────────────────
+
+/// Calls STS AssumeRole and returns temporary credentials.
+pub fn assume_role(
+    aws_region: str,
+    base: donor.model.DestinationCreds,
+    role_arn: str,
+    external_id: str,
+    session_name: str,
+    allow_insecure: bool,
+) -> StsCredentials needs { http.Client, std.sys.Clock, std.sys.Env } fails { donor.store.StoreError } {
+    if role_arn.trim().is_empty() {
+        fail .Config
+    }
+    if !creds_present(base) {
+        fail .Config
+    }
+    let reg = if aws_region.trim().is_empty() { "us-east-1" } else { aws_region.trim().clone() }
+    let override = std.sys.Env.var("DONOR_STS_ENDPOINT") ?? ""
+    let (host, scheme) = if override.trim().is_empty() {
+        ("sts.$reg.amazonaws.com", "https")
+    } else {
+        split_endpoint(override.trim())
+    }
+    let session = if session_name.trim().is_empty() { "blood-donor" } else { session_name.trim().clone() }
+    let enc_role = aws.aws_uri_encode(role_arn.trim(), true)
+    let enc_session = aws.aws_uri_encode(session, true)
+    let body = if external_id.trim().is_empty() {
+        "Action=AssumeRole&Version=2011-06-15&RoleArn=$enc_role&RoleSessionName=$enc_session"
+    } else {
+        let enc_ext = aws.aws_uri_encode(external_id.trim(), true)
+        "Action=AssumeRole&Version=2011-06-15&RoleArn=$enc_role&RoleSessionName=$enc_session&ExternalId=$enc_ext"
+    }
+    let extra: Vec<(str, str)> = [("content-type", "application/x-www-form-urlencoded")]
+    let (status, resp) = sts_exchange(
+        host, scheme, "/", "POST", reg,
+        base.access_key_id.trim(), base.secret_access_key.trim(), base.session_token.trim(),
+        body, extra, allow_insecure,
+    )?
+    let text = std.text.from_utf8(resp) ?? fail .BadResponse
+    if status != 200 {
+        if status == 403 { fail .Denied } else { fail .BadResponse }
+    }
+    let ak = xml_tag(text, "AccessKeyId") ?? fail .BadResponse
+    let sk = xml_tag(text, "SecretAccessKey") ?? fail .BadResponse
+    let st = xml_tag(text, "SessionToken") ?? fail .BadResponse
+    StsCredentials {
+        access_key_id: ak
+        secret_access_key: sk
+        session_token: st
+        expiration: xml_tag(text, "Expiration") ?? ""
+    }
+}
+
+/// Resolves the destination's endpoint, reg and usable credentials (env fallback for AWS IAM,
+/// STS AssumeRole for role-based AWS access).
+pub fn resolve_config(
+    dest: donor.model.Destination,
+    stored: Option<donor.model.DestinationCreds>,
+    allow_insecure: bool,
+) -> S3Config needs { http.Client, std.sys.Clock, std.sys.Env } fails { donor.store.StoreError } {
+    let (endpoint, reg) = destination_endpoint(dest)
+    if dest.kind != .LocalFolder && (endpoint.is_empty() || dest.bucket.trim().is_empty()) {
+        fail .Config
+    }
+    let from_vault = match stored {
+        .Some(c) => c,
+        .None => donor.model.DestinationCreds {},
+    }
+    let base = if creds_present(from_vault) { from_vault } else { env_creds() }
+    let cfg = S3Config {
+        endpoint
+        aws_region: reg.clone()
+        bucket: dest.bucket.trim().clone()
+        prefix: dest.prefix.trim().clone()
+        path_style: dest.path_style
+        allow_insecure
+    }
+    match dest.kind {
+        .LocalFolder => {}
+        .S3Compatible | .CloudflareR2 => {
+            if !creds_present(from_vault) {
+                fail .Config
+            }
+            cfg.access_key = from_vault.access_key_id.trim().clone()
+            cfg.secret_key = from_vault.secret_access_key.trim().clone()
+            cfg.session_token = from_vault.session_token.trim().clone()
+        }
+        .AwsIam => {
+            if !creds_present(base) {
+                fail .Config
+            }
+            cfg.access_key = base.access_key_id.trim().clone()
+            cfg.secret_key = base.secret_access_key.trim().clone()
+            cfg.session_token = base.session_token.trim().clone()
+        }
+        .AwsAssumeRole => {
+            let tmp = assume_role(reg, base, dest.role_arn, dest.external_id, dest.session_name, allow_insecure)?
+            cfg.access_key = tmp.access_key_id
+            cfg.secret_key = tmp.secret_access_key
+            cfg.session_token = tmp.session_token
+        }
+    }
+    cfg
+}
+
+// ── S3 request helpers ───────────────────────────────────────────────────────
+
+fn url_config(cfg: S3Config) -> aws.S3UrlConfig {
+    aws.S3UrlConfig {
+        endpoint: cfg.endpoint.clone()
+        aws_region: cfg.aws_region.clone()
+        path_style: cfg.path_style
+        use_ssl: true
+    }
+}
+
+fn creds_of(cfg: S3Config) -> aws.Credentials {
+    aws.Credentials {
+        access_key_id: cfg.access_key.trim().clone()
+        secret_access_key: cfg.secret_key.trim().clone()
+        session_token: cfg.session_token.trim().clone()
+    }
+}
+
+fn full_key(cfg: S3Config, key: str) -> str {
+    donor.store.with_prefix(cfg.prefix, key)
+}
+
+fn map_status(status: u16) -> donor.store.StoreError {
+    if status == 404 {
+        return .NotFound
+    }
+    if status == 403 {
+        return .Denied
+    }
+    if status == 408 || status == 429 || status >= 500 {
+        return .Server
+    }
+    .BadResponse
+}
+
+fn s3_put_raw(cfg: S3Config, key: str, bytes: [u8], extra: Vec<(str, str)>) -> (u16, Vec<u8>) needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
+    let payload = Vec.with_capacity<u8>(bytes.len())
+    payload.push_bytes(bytes)
+    let signed = aws.s3_put_object_request(
+        cfg.bucket,
+        full_key(cfg, key),
+        aws.PayloadHash.Hashed(move payload),
+        url_config(cfg),
+        now_amz_date(),
+        creds_of(cfg),
+        aws.S3PutObjectOptions { extra_headers: clone_pairs(extra.view_of()) },
+    )
+    send_signed(signed.method, signed.url, signed.headers, signed.extra_headers.view_of(), bytes)?
+}
+
+fn s3_get_raw(cfg: S3Config, key: str) -> (u16, Vec<u8>) needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
+    let signed = aws.s3_get_object_request(
+        cfg.bucket,
+        full_key(cfg, key),
+        url_config(cfg),
+        now_amz_date(),
+        creds_of(cfg),
+        aws.S3GetObjectOptions {},
+    )
+    send_signed(signed.method, signed.url, signed.headers, signed.extra_headers.view_of(), [])?
+}
+
+fn s3_head_raw(cfg: S3Config, key: str) -> (u16, Vec<u8>) needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
+    let signed = aws.s3_head_object_request(cfg.bucket, full_key(cfg, key), url_config(cfg), now_amz_date(), creds_of(cfg))
+    send_signed(signed.method, signed.url, signed.headers, signed.extra_headers.view_of(), [])?
+}
+
+fn s3_delete_raw(cfg: S3Config, key: str) -> (u16, Vec<u8>) needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
+    let signed = aws.s3_delete_object_request(cfg.bucket, full_key(cfg, key), url_config(cfg), now_amz_date(), creds_of(cfg))
+    send_signed(signed.method, signed.url, signed.headers, signed.extra_headers.view_of(), [])?
+}
+
+/// Lists every object under `prefix`, following continuation tokens. Returned keys are relative
+/// to `cfg.prefix`.
+pub fn list_all(cfg: S3Config, prefix: str) -> Vec<donor.store.ObjectInfo> needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
+    let out: Vec<donor.store.ObjectInfo> = []
+    let full_prefix = full_key(cfg, prefix)
+    let p = cfg.prefix.trim()
+    let strip = if p.is_empty() {
+        ""
+    } else {
+        let start = 0
+        while start < p.len() && p.byte(start) == '/' {
+            start += 1
+        }
+        let end = p.len()
+        while end > start && p.byte(end - 1) == '/' {
+            end -= 1
+        }
+        let v: view str = p[start..end]
+        "$v/"
+    }
+    let token = ""
+    let pages: u64 = 0
+    while pages < 1000 {
+        let signed = aws.s3_list_objects_v2_request(
+            cfg.bucket,
+            url_config(cfg),
+            now_amz_date(),
+            creds_of(cfg),
+            aws.ListObjectsV2Options { prefix: full_prefix.clone(), continuation_token: token.clone(), max_keys: 1000 },
+        )
+        let (status, body) = send_signed(signed.method, signed.url, signed.headers, signed.extra_headers.view_of(), [])?
+        if status != 200 {
+            fail map_status(status)
+        }
+        let parsed = aws.parse_list_objects_v2_xml(body)
+        for obj in parsed.objects {
+            let rel = if strip.is_empty() {
+                obj.key.clone()
+            } else if obj.key.starts_with(strip) {
+                let cut = strip.len()
+                let v: view str = obj.key[cut..]
+                v.to_owned()
+            } else {
+                obj.key.clone()
+            }
+            if rel.starts_with(prefix) {
+                out.push(donor.store.ObjectInfo { key: rel, size: obj.size })
+            }
+        }
+        if !parsed.is_truncated || parsed.next_continuation_token.is_empty() {
+            break
+        }
+        token = parsed.next_continuation_token.clone()
+        pages += 1
+    }
+    out
+}
+
+/// `BlobStore` over an S3-compatible endpoint.
+pub layer S3(move cfg: S3Config): donor.store.BlobStore needs { http.Client, std.sys.Clock } {
+    fn put(key: str, bytes: [u8]) fails { donor.store.StoreError } {
+        let (status, _) = s3_put_raw(cfg, key, bytes, [])?
+        if status >= 200 && status < 300 {
+            return
+        }
+        fail map_status(status)
+    }
+
+    fn get(key: str) -> Vec<u8> fails { donor.store.StoreError } {
+        let (status, body) = s3_get_raw(cfg, key)?
+        if status == 200 {
+            return body
+        }
+        fail map_status(status)
+    }
+
+    fn head(key: str) -> bool fails { donor.store.StoreError } {
+        let (status, _) = s3_head_raw(cfg, key)?
+        if status == 200 {
+            return true
+        }
+        if status == 404 {
+            return false
+        }
+        fail map_status(status)
+    }
+
+    fn delete(key: str) fails { donor.store.StoreError } {
+        let (status, _) = s3_delete_raw(cfg, key)?
+        if status >= 200 && status < 300 || status == 404 {
+            return
+        }
+        fail map_status(status)
+    }
+
+    fn list(prefix: str) -> Vec<donor.store.ObjectInfo> fails { donor.store.StoreError } {
+        list_all(cfg, prefix)?
+    }
+
+    fn put_if_absent(key: str, bytes: [u8]) -> bool fails { donor.store.StoreError } {
+        let extra: Vec<(str, str)> = [("If-None-Match", "*")]
+        let (status, _) = s3_put_raw(cfg, key, bytes, extra)?
+        if status >= 200 && status < 300 {
+            return true
+        }
+        if status == 412 || status == 409 {
+            return false
+        }
+        fail map_status(status)
+    }
+}
+
+/// Whether a destination points at a local/cleartext endpoint (emulator or test server) and so
+/// needs the Reactor's fail-closed network policy relaxed.
+pub fn insecure_for(dest: donor.model.Destination) -> bool {
+    let (ep, _) = destination_endpoint(dest)
+    let e = ep.trim()
+    e.starts_with("http://") || e.starts_with("localhost") || e.starts_with("127.0.0.1") || e.contains("://127.0.0.1") || e.contains("://localhost") || e.contains("://[::1]")
+}
+
+/// Reactor configuration for a destination.
+pub fn reactor_config(insecure: bool) -> http.ClientReactorConfig {
+    let base = http.ClientReactorConfig.default()
+    if insecure {
+        http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..base }
+    } else {
+        base
+    }
+}

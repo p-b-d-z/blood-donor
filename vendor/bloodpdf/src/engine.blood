@@ -1,0 +1,856 @@
+namespace bloodpdf
+
+// ============================================================================
+// bloodpdf v1.0.0 — Top-Level Render Orchestrator & Public Engine API
+// Pure Blood (caps: [], zero unsafe, 100% deterministic output).
+//
+// Pipeline:
+//   HTML5 -> DOM -> CSS3 + UA + @page + @font-face -> FontRegistry
+//         -> CSS Layout (Block / Inline / Flex / Grid / Table / SVG / Img)
+//         -> Paged-Media Pagination (repeating <thead>, @page margin boxes,
+//            bookmarks, internal/external links, fixed elements)
+//         -> Font Subsetting -> Deterministic PDF 1.7 Bytes
+// ============================================================================
+
+priv fn parse_and_resolve_sheets(
+    styles: [str],
+    options: RenderOptions,
+) -> (Stylesheet, f64, f64, f64, f64) {
+    let init_vw = if options.landscape && options.page_width < options.page_height { options.page_height } else { options.page_width }
+    let init_vh = if options.landscape && options.page_width < options.page_height { options.page_width } else { options.page_height }
+    let sheet = {
+        let sheets: Vec<Stylesheet> = []
+        let next_order: u32 = 1000u32
+
+        for i in 0..styles.len() {
+            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], next_order, init_vw, init_vh)
+            sheets.push(move sh)
+            next_order = ord
+        }
+        if !options.extra_css.is_empty() {
+            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, next_order, init_vw, init_vh)
+            sheets.push(move sh)
+            next_order = ord
+        }
+        let _ = next_order
+        merge_stylesheets(sheets)
+    }
+
+    let scale = normalize_print_scale(options.scale)
+    let page0 = measure_first_page(sheet, options)
+    let viewport_w = page0.width / scale
+    let viewport_h = page0.height / scale
+    if std.f64.abs(viewport_w - init_vw) > 0.5 || std.f64.abs(viewport_h - init_vh) > 0.5 {
+        let vp_sheets: Vec<Stylesheet> = []
+        let vp_ord: u32 = 1000u32
+        for i in 0..styles.len() {
+            let (sh, ord) = parse_stylesheet_with_order_vp(styles[i], vp_ord, viewport_w, viewport_h)
+            vp_sheets.push(move sh)
+            vp_ord = ord
+        }
+        if !options.extra_css.is_empty() {
+            let (sh, ord) = parse_stylesheet_with_order_vp(options.extra_css, vp_ord, viewport_w, viewport_h)
+            vp_sheets.push(move sh)
+            vp_ord = ord
+        }
+        let _ = vp_ord
+        sheet = merge_stylesheets(vp_sheets)
+        if scale != 1.0 {
+            reparse_page_rules_for_paper(mut sheet, page0.width, page0.height)
+        }
+    }
+    let (content_w, content_h) = resolve_page_content_area(sheet, options, 0u32, "", false)
+    (move sheet, viewport_w, viewport_h, content_w, content_h)
+}
+
+priv fn register_doc_fonts(
+    mut options: RenderOptions,
+    mut sheet: Stylesheet,
+    mut fonts: FontRegistry,
+    register_option_fonts: bool,
+    mut warnings: Vec<str>,
+) -> () {
+    if register_option_fonts {
+        let opt_fonts = std.mem.take(mut options.fonts)
+        for fi in move opt_fonts {
+            let fam = fi.family.clone()
+            let res = try {
+                let _ = fonts.register_ttf_owned(move fi)?
+                ""
+            } catch {
+                PdfError { message } => message
+            }
+            if !res.is_empty() {
+                warnings.push("font '$fam': $res")
+            }
+        }
+    } else {
+        options.fonts = []
+    }
+    let ff_warnings = fonts.register_font_faces(sheet.font_faces)
+    sheet.font_faces = []
+    for w in move ff_warnings {
+        warnings.push(move w)
+    }
+}
+
+// Margin boxes paint after pagination. Reserve stable image IDs next to the
+// body images now, so repeated pages can refer to the same PDF image object.
+priv fn prepare_margin_images(mut sheet: Stylesheet, mut images: Vec<DecodedImage>, mut cache: ImageCache, mut warnings: Vec<str>) {
+    let ids = Map.new<str, u32>()
+    let next = highest_image_id(images.view_of()) + 1u32
+    for pi in 0..sheet.page_rules.len() {
+        for bi in 0..sheet.page_rules[pi].margin_boxes.len() {
+            let layers = std.mem.take(mut sheet.page_rules[pi].margin_boxes[bi].backgrounds)
+            for i in 0..layers.len() {
+                let url = layers[i].image.url.clone()
+                if url.is_empty() { continue }
+                if ids.lookup(url) is .Some(id) {
+                    layers[i].image_id = .Some(id)
+                    continue
+                }
+                let payload = try { cache.resolve_src(next, url)? } catch {
+                    PdfError { message } => {
+                        warnings.push("margin image decode failed: $message")
+                        .None
+                    }
+                }
+                if move payload is .Some(data) {
+                    if move data is DataUriPayload.Image { image } {
+                        layers[i].image_id = .Some(next)
+                        ids.insert(move url, next)
+                        images.push(move image)
+                        next += 1u32
+                    }
+                }
+            }
+            sheet.page_rules[pi].margin_boxes[bi].backgrounds = move layers
+        }
+    }
+}
+
+priv fn build_doc_meta(dom: DomTree, options: RenderOptions) -> DocumentMeta {
+    let meta = dom.meta.clone()
+    if !options.title.is_empty() {
+        meta.title = options.title.clone()
+    }
+    if !options.author.is_empty() {
+        meta.author = options.author.clone()
+    }
+    if meta.creator.is_empty() {
+        meta.creator = BLOODPDF_CREATOR
+    }
+    if meta.producer.is_empty() {
+        meta.producer = BLOODPDF_PRODUCER
+    }
+    meta
+}
+
+priv fn build_standard_config(mut options: RenderOptions, mut warnings: Vec<str>) -> PdfStandardConfig {
+    if options.pdf_standard.is_pdfa2() && !options.attachments.is_empty() {
+        let n = options.attachments.len()
+        warnings.push("PDF/A-2 forbids non-PDF/A embedded file attachments; use PDF/A-3 (pdfa-3b/3u/3a) for attachments (skipped $n attachment(s))")
+    }
+    PdfStandardConfig {
+        standard: options.pdf_standard
+        attachments: std.mem.take(mut options.attachments)
+        creation_date: options.creation_date.clone()
+        lang: options.lang.clone()
+    }
+}
+
+priv fn warn_if_unembedded_fonts_used(fonts: FontRegistry, standard: PdfStandard, mut warnings: Vec<str>) -> () {
+    if standard.requires_embedded_fonts() && fonts.has_used_std14() {
+        warnings.push("pdf_standard requires embedded TrueType fonts; register a font via --font / registerFont")
+    }
+}
+
+priv fn engine_heading_level(role: str) -> u8 {
+    match role {
+        "H1" => 1u8
+        "H2" => 2u8
+        "H3" => 3u8
+        "H4" => 4u8
+        "H5" => 5u8
+        "H6" => 6u8
+        _ => 0u8
+    }
+}
+
+priv fn warn_accessibility_issues(
+    tags: TagTree,
+    meta: DocumentMeta,
+    cfg: PdfStandardConfig,
+    mut warnings: Vec<str>,
+) -> () {
+    if !cfg.standard.requires_tagged() {
+        return
+    }
+    let label = match cfg.standard {
+        PdfStandard.PdfA2a => "pdfa-2a"
+        PdfStandard.PdfA3a => "pdfa-3a"
+        PdfStandard.PdfUa1 => "pdfua-1"
+        _ => "tagged"
+    }
+    if meta.title.is_empty() {
+        warnings.push("pdf_standard ($label): missing document <title> (required by PDF/UA-1 & tagged PDF/A)")
+    }
+    if cfg.lang.is_empty() && tags.lang.is_empty() {
+        warnings.push("pdf_standard ($label): missing document language (<html lang=\"...\"> or --lang)")
+    }
+    let missing_alt: u64 = 0u64
+    let last_h: u8 = 0u8
+    let skipped_h: bool = false
+    for i in 1..tags.nodes.len() {
+        let n = tags.nodes[i]
+        if n.role == "Figure" && n.alt.is_empty() {
+            missing_alt += 1u64
+        }
+        let hlvl = engine_heading_level(n.role)
+        if hlvl > 0u8 {
+            if !skipped_h && hlvl > last_h + 1u8 {
+                skipped_h = true
+                if last_h == 0u8 {
+                    warnings.push("pdf_standard ($label): heading hierarchy starts at H$hlvl instead of H1")
+                } else {
+                    warnings.push("pdf_standard ($label): heading hierarchy skips level (H$last_h -> H$hlvl)")
+                }
+            }
+            last_h = hlvl
+        }
+    }
+    if missing_alt > 0u64 {
+        warnings.push("pdf_standard ($label): $missing_alt non-decorative image(s)/figure(s) missing alt text (use alt=\"...\" or alt=\"\" for decorative images)")
+    }
+}
+
+priv fn render_dom_impl(
+    move dom: DomTree,
+    move options: RenderOptions,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+    register_option_fonts: bool,
+) -> RenderResult {
+    let warnings: Vec<str> = []
+    if options.pdf_standard.requires_tagged() {
+        options.tagged = true
+    }
+    let std_cfg = build_standard_config(mut options, mut warnings)
+    let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(dom.styles.view_of(), options)
+    dom.styles = []
+    options.extra_css = ""
+    register_doc_fonts(mut options, mut sheet, mut fonts, register_option_fonts, mut warnings)
+    fonts.set_forbid_notdef(!std_cfg.standard.is_none())
+    fonts.set_forbid_std14(std_cfg.standard.requires_embedded_fonts())
+    fonts.set_require_unicode(std_cfg.standard.requires_unicode())
+
+    let styled = compute_styles(dom, sheet, viewport_w, viewport_h)
+    sheet.rules = []
+    let meta = build_doc_meta(dom, options)
+
+    let tags = TagTree { nodes: [], lang: "" }
+    if options.tagged {
+        tags = TagTree.new()
+        tags.append_dom(mut dom, 0u64, styled.pool, styled.node_style.view_of())
+    }
+    let layout_out = layout_document_with_pages_and_cache(
+        move dom,
+        move styled,
+        mut fonts,
+        mut ext_images,
+        content_w,
+        content_h,
+        viewport_w,
+        viewport_h,
+        sheet,
+        options,
+    )
+    for w in move layout_out.warnings {
+        warnings.push(move w)
+    }
+    prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut warnings)
+    let templates = PageTemplates.prepare(
+        options, meta.title, measure_first_page(sheet, options), mut fonts, mut ext_images, mut warnings,
+    )
+
+    let compress = options.compress
+    let paged = paginate_document_compressed(
+        move layout_out.root,
+        layout_out.fixed_boxes.view_of(),
+        move layout_out.style_pool,
+        move layout_out.edge_pool,
+        move layout_out.run_pool,
+        move layout_out.extras,
+        sheet,
+        options,
+        meta.title,
+        mut fonts,
+        layout_out.images.view_of(),
+        mut templates,
+    )
+    templates.embed_images(mut layout_out.images)
+    layout_out.fixed_boxes = []
+    sheet.page_rules = []
+    let page_count = paged.pages.len().to_u32()
+
+    let font_resources = fonts.finalize_resources_ex(!std_cfg.standard.requires_embedded_fonts())
+    warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut warnings)
+    warn_accessibility_issues(tags, meta, std_cfg, mut warnings)
+    fonts.collect_missing_glyph_warnings(mut warnings)
+    if register_option_fonts {
+        fonts = FontRegistry.new()
+    }
+
+    let pdf_bytes = try {
+        write_pdf_with_tags(
+            move tags,
+            move std_cfg,
+            meta,
+            move paged.pages,
+            move font_resources,
+            move layout_out.images,
+            move paged.outlines,
+            compress,
+        )?
+    } catch {
+        PdfError { message } => {
+            warnings.push("pdf write error: $message")
+            []
+        }
+    }
+
+    RenderResult {
+        pdf_bytes: move pdf_bytes
+        page_count
+        warnings: move warnings
+    }
+}
+
+// ============================================================================
+// O(1)-Memory Incremental Streaming HTML -> PDF Renderer (`StreamingRenderer`)
+// Pure Blood (caps: [], zero unsafe). Works identically in Native CLI (64 KiB
+// Fs.read_some_max / Fs.write_all) and Wasm (64 KiB slice feed) for exact
+// CLI === Wasm SHA-256 parity across 51p, 101p, and 1,001p documents!
+// ============================================================================
+
+pub struct StreamingRenderer {
+    priv options: RenderOptions
+    priv fonts: FontRegistry
+    priv register_option_fonts: bool
+    priv parser: StreamingHtmlParser
+    priv css: Option<CssStyleSession>
+    priv sess: Option<StreamingPaginatorSession>
+    priv images: Vec<DecodedImage>
+    priv tags: TagTree
+    priv meta: DocumentMeta
+    priv warnings: Vec<str>
+    priv content_w: f64
+    priv content_h: f64
+    priv last_mark: HtmlBatchMark
+    priv tbody_id: u32
+    priv prev_row_bot: Vec<BorderSide>
+    priv active: bool
+    priv fallback_bytes: Vec<u8>
+    priv fallback_page_count: u32
+    priv finish_stage: u8
+    priv templates: PageTemplates
+}
+
+priv fn streaming_renderer_new_impl(move options: RenderOptions, register_option_fonts: bool) -> StreamingRenderer {
+    if options.pdf_standard.requires_tagged() {
+        options.tagged = true
+    }
+    StreamingRenderer {
+        options: move options
+        fonts: FontRegistry.new()
+        register_option_fonts
+        parser: StreamingHtmlParser.new()
+        css: .None
+        sess: .None
+        images: []
+        tags: TagTree { nodes: [], lang: "" }
+        meta: DocumentMeta.default()
+        warnings: []
+        content_w: 0.0
+        content_h: 0.0
+        last_mark: HtmlBatchMark { nodes_len: 0u64, attrs_len: 0u64, text_len: 0u64, container_id: DOM_NONE }
+        tbody_id: DOM_NONE
+        prev_row_bot: []
+        active: false
+        fallback_bytes: []
+        fallback_page_count: 0u32
+        finish_stage: 0u8
+        templates: PageTemplates.none()
+    }
+}
+
+pub fn StreamingRenderer.new(move options: RenderOptions) -> StreamingRenderer {
+    streaming_renderer_new_impl(move options, true)
+}
+
+pub fn StreamingRenderer.new_external_fonts(move options: RenderOptions) -> StreamingRenderer {
+    streaming_renderer_new_impl(move options, false)
+}
+
+priv fn sr_process_batch(
+    mut r: StreamingRenderer,
+    container_id: u32,
+    batch_node_start: u32,
+    base_elem_index: u32,
+    mark: HtmlBatchMark,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+) -> () {
+    if r.options.templates_need_writer_objects() {
+        r.parser.disable_streaming()
+        return
+    }
+    if !r.active {
+        let (sheet, viewport_w, viewport_h, content_w, content_h) = parse_and_resolve_sheets(r.parser.styles(), r.options)
+        // The direct writer cannot allocate shading resources for deferred
+        // margin boxes. Leave the DOM intact only for those gradients.
+        for rule in sheet.page_rules {
+            for mb in rule.margin_boxes {
+                for layer in mb.backgrounds {
+                    if !layer.gradient.is_empty() {
+                        r.parser.disable_streaming()
+                        return
+                    }
+                }
+            }
+        }
+        let dom = r.parser.preview_dom()
+        register_doc_fonts(mut r.options, mut sheet, mut fonts, r.register_option_fonts, mut r.warnings)
+        fonts.set_forbid_notdef(!r.options.pdf_standard.is_none())
+        fonts.set_forbid_std14(r.options.pdf_standard.requires_embedded_fonts())
+        fonts.set_require_unicode(r.options.pdf_standard.requires_unicode())
+        r.meta = build_doc_meta(dom, r.options)
+        r.content_w = content_w
+        r.content_h = content_h
+
+        let css = CssStyleSession.new(sheet, viewport_w, viewport_h)
+        css.style_initial(dom)
+        sheet.rules = []
+
+        let styled = StyledTree {
+            pool: std.mem.replace(mut css.pool, StylePool.new())
+            node_style: std.mem.take(mut css.node_style)
+            before_styles: std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
+            after_styles: std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+        }
+        if r.options.tagged {
+            r.tags = TagTree.new()
+            r.tags.append_dom(mut dom, 0u64, styled.pool, styled.node_style.view_of())
+        }
+        let layout_out = layout_document_with_pages_streaming_and_cache(
+            move dom,
+            move styled,
+            mut fonts,
+            mut ext_images,
+            content_w,
+            content_h,
+            viewport_w,
+            viewport_h,
+            sheet,
+            r.options,
+        )
+        for w in move layout_out.warnings {
+            r.warnings.push(move w)
+        }
+        prepare_margin_images(mut sheet, mut layout_out.images, mut ext_images, mut r.warnings)
+        r.templates = PageTemplates.prepare(
+            r.options, r.meta.title, measure_first_page(sheet, r.options), mut fonts, mut ext_images, mut r.warnings,
+        )
+        if move layout_out.lazy_ctx is .Some(lazy) {
+            r.prev_row_bot = lazy_table_prepare_streaming_batch0(mut lazy, 0u64, layout_out.style_pool)
+            let imgs = move layout_out.images
+            if StreamingPaginatorSession.begin_with_registries(
+                move layout_out.root,
+                move layout_out.fixed_boxes,
+                move layout_out.style_pool,
+                move layout_out.edge_pool,
+                move layout_out.run_pool,
+                move layout_out.extras,
+                move lazy,
+                sheet,
+                r.options,
+                mut fonts,
+                mut imgs,
+                mut ext_images,
+            ) is .Some(sess) {
+                sess.drain_layout_warnings(mut r.warnings)
+                if sess.take_lazy_dom_and_styles() is .Some((dom_back, ns_back, bs_back, af_back)) {
+                    r.parser.return_dom_and_rewind(move dom_back, mark)
+                    css.node_style = move ns_back
+                    css.before_styles = move bs_back
+                    css.after_styles = move af_back
+                    css.rewind(mark.nodes_len)
+                }
+                r.css = .Some(move css)
+                r.sess = .Some(move sess)
+                r.images = move imgs
+                r.last_mark = mark
+                r.tbody_id = container_id
+                r.options.extra_css = ""
+                r.active = true
+            }
+        }
+        if !r.active {
+            r.parser.disable_streaming()
+            fonts.reset_render_state()
+        }
+        return
+    }
+
+    // Batch 1..K: style only newly parsed 128 rows, lay out & paginate straight to StreamingPdfWriter, rewind!
+    let dom = r.parser.take_dom_for_batch()
+    if std.mem.take(mut r.css) is .Some(css) {
+        if std.mem.take(mut r.sess) is .Some(sess) {
+            sess.style_batch(mut css, dom, container_id, batch_node_start, base_elem_index)
+            sess.tag_batch(mut r.tags, mut dom, batch_node_start, css)
+            let ns = std.mem.take(mut css.node_style)
+            let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
+            let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+            let prev_b = std.mem.take(mut r.prev_row_bot)
+            let empty_next: Vec<BorderSide> = []
+            r.prev_row_bot = sess.load_batch(
+                move dom,
+                move ns,
+                move bs,
+                move af,
+                container_id,
+                move prev_b,
+                move empty_next,
+                false,
+            )
+            swap_streamed_images(mut sess, mut ext_images)
+            sess.stream_loaded_rows(mut fonts, mut r.images)
+            swap_streamed_images(mut sess, mut ext_images)
+            sess.drain_layout_warnings(mut r.warnings)
+            if sess.take_lazy_dom_and_styles() is .Some((dom_back, ns_back, bs_back, af_back)) {
+                r.parser.return_dom_and_rewind(move dom_back, mark)
+                css.node_style = move ns_back
+                css.before_styles = move bs_back
+                css.after_styles = move af_back
+                css.rewind(mark.nodes_len)
+            }
+            r.sess = .Some(move sess)
+        }
+        r.css = .Some(move css)
+    }
+    r.last_mark = mark
+}
+
+pub fn StreamingRenderer.push_html_chunk_with_registries(
+    mut r: StreamingRenderer,
+    chunk: [u8],
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+) -> () {
+    if chunk.is_empty() || r.finish_stage != 0u8 {
+        return
+    }
+    r.parser.feed_bytes(chunk)
+    while true {
+        match r.parser.step(false) {
+            HtmlFeedStep.NeedMore | HtmlFeedStep.Done => break
+            HtmlFeedStep.BatchReady { container_id, batch_node_start, base_elem_index, is_table_rows, mark } => {
+                if is_table_rows {
+                    sr_process_batch(mut r, container_id, batch_node_start, base_elem_index, mark, mut fonts, mut ext_images)
+                }
+            }
+        }
+    }
+}
+
+pub fn StreamingRenderer.push_html_chunk_with_fonts(
+    mut r: StreamingRenderer,
+    chunk: [u8],
+    mut fonts: FontRegistry,
+) -> () {
+    let tmp_imgs = ImageCache.new()
+    r.push_html_chunk_with_registries(chunk, mut fonts, mut tmp_imgs)
+}
+
+pub fn StreamingRenderer.push_html_chunk(mut r: StreamingRenderer, chunk: [u8]) -> () {
+    let fonts = std.mem.replace(mut r.fonts, FontRegistry.new())
+    r.push_html_chunk_with_fonts(chunk, mut fonts)
+    r.fonts = move fonts
+}
+
+// Advances finalization in bounded <= 64 KiB output chunks. Returns `true` while more steps remain.
+pub fn StreamingRenderer.finish_step_with_registries(
+    mut r: StreamingRenderer,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+) -> bool {
+    if r.finish_stage >= 3u8 {
+        return false
+    }
+    if r.finish_stage == 0u8 {
+        while true {
+            match r.parser.step(true) {
+                HtmlFeedStep.Done => break
+                HtmlFeedStep.NeedMore => break
+                HtmlFeedStep.BatchReady { container_id, batch_node_start, base_elem_index, is_table_rows, mark } => {
+                    if is_table_rows {
+                        sr_process_batch(mut r, container_id, batch_node_start, base_elem_index, mark, mut fonts, mut ext_images)
+                    }
+                }
+            }
+        }
+        if !r.active {
+            let dom = r.parser.finish_dom()
+            let opts = std.mem.replace(mut r.options, RenderOptions.default())
+            let res = render_dom_impl(move dom, move opts, mut fonts, mut ext_images, r.register_option_fonts)
+            r.fallback_bytes = move res.pdf_bytes
+            r.fallback_page_count = res.page_count
+            for w in move res.warnings {
+                r.warnings.push(move w)
+            }
+            r.finish_stage = 3u8
+            return false
+        }
+
+        let dom = r.parser.finish_dom()
+        let min_nid = r.last_mark.nodes_len.to_u32()
+        let row_off = r.parser.streamed_row_offset()
+        if std.mem.take(mut r.css) is .Some(css) {
+            if std.mem.take(mut r.sess) is .Some(sess) {
+                sess.style_trailing(mut css, dom, min_nid, r.tbody_id, row_off)
+                sess.tag_batch(mut r.tags, mut dom, min_nid, css)
+                let ns = std.mem.take(mut css.node_style)
+                let bs = std.mem.replace(mut css.before_styles, Map.new<u32, u32>())
+                let af = std.mem.replace(mut css.after_styles, Map.new<u32, u32>())
+                let prev_b = std.mem.take(mut r.prev_row_bot)
+                let empty_next: Vec<BorderSide> = []
+                let _ = sess.load_batch(
+                    move dom,
+                    move ns,
+                    move bs,
+                    move af,
+                    r.tbody_id,
+                    move prev_b,
+                    move empty_next,
+                    true,
+                )
+                swap_streamed_images(mut sess, mut ext_images)
+                let (extra_footers, trailing_body, _) = sess.layout_eof_tail(
+                    r.tbody_id,
+                    min_nid,
+                    r.content_w,
+                    r.content_h,
+                    mut r.images,
+                    mut fonts,
+                )
+                sess.protect_eof_tail()
+                sess.stream_loaded_rows(mut fonts, mut r.images)
+                swap_streamed_images(mut sess, mut ext_images)
+                report_streamed_image_warnings(sess, mut r.warnings)
+                sess.drain_layout_warnings(mut r.warnings)
+                sess.close_table_and_body(move extra_footers, move trailing_body, mut fonts, mut r.images)
+                r.sess = .Some(move sess)
+            }
+        }
+        r.prev_row_bot = []
+        r.finish_stage = 1u8
+        return true
+    }
+
+    if r.finish_stage == 1u8 {
+        let more_ov = false
+        if std.mem.take(mut r.sess) is .Some(sess) {
+            let image_base = highest_image_id(r.images.view_of())
+            more_ov = sess.step_overlays(mut fonts, r.meta.title, 64u64, mut r.templates, image_base, r.images.view_of())
+            r.sess = .Some(move sess)
+        }
+        if !more_ov {
+            r.templates.embed_images(mut r.images)
+            r.finish_stage = 2u8
+        }
+        return true
+    }
+
+    // finish_stage == 2u8: finalize fonts, drop raw TTFs on CLI owned path, emit trailer + xref + %%EOF
+    let std_cfg = build_standard_config(mut r.options, mut r.warnings)
+    let font_resources = fonts.finalize_resources_ex(!std_cfg.standard.requires_embedded_fonts())
+    warn_if_unembedded_fonts_used(fonts, std_cfg.standard, mut r.warnings)
+    warn_accessibility_issues(r.tags, r.meta, std_cfg, mut r.warnings)
+    fonts.collect_missing_glyph_warnings(mut r.warnings)
+    if r.register_option_fonts {
+        fonts = FontRegistry.new()
+    }
+    if std.mem.take(mut r.sess) is .Some(sess) {
+        let tags = std.mem.replace(mut r.tags, TagTree { nodes: [], lang: "" })
+        sess.finish_trailer(move tags, move std_cfg, r.meta, font_resources.view_of(), r.images.view_of())
+        r.sess = .Some(move sess)
+    }
+    r.images = []
+    r.finish_stage = 3u8
+    false
+}
+
+pub fn StreamingRenderer.finish_step_with_fonts(mut r: StreamingRenderer, mut fonts: FontRegistry) -> bool {
+    let tmp_imgs = ImageCache.new()
+    r.finish_step_with_registries(mut fonts, mut tmp_imgs)
+}
+
+pub fn StreamingRenderer.finish_step(mut r: StreamingRenderer) -> bool {
+    let fonts = std.mem.replace(mut r.fonts, FontRegistry.new())
+    let more = r.finish_step_with_fonts(mut fonts)
+    r.fonts = move fonts
+    more
+}
+
+pub fn StreamingRenderer.take_output_chunk(mut r: StreamingRenderer) -> Vec<u8> {
+    if r.active {
+        if std.mem.take(mut r.sess) is .Some(sess) {
+            let out = sess.take_output_chunk()
+            r.sess = .Some(move sess)
+            out
+        } else {
+            []
+        }
+    } else {
+        std.mem.take(mut r.fallback_bytes)
+    }
+}
+
+pub fn StreamingRenderer.output_len(r: StreamingRenderer) -> u64 {
+    if r.active {
+        if r.sess is .Some(sess) { sess.output_len() } else { 0u64 }
+    } else {
+        r.fallback_bytes.len()
+    }
+}
+
+pub fn StreamingRenderer.clear_output(mut r: StreamingRenderer) -> () {
+    if r.active {
+        if std.mem.take(mut r.sess) is .Some(sess) {
+            sess.clear_output()
+            r.sess = .Some(move sess)
+        }
+    } else {
+        r.fallback_bytes = []
+    }
+}
+
+pub fn StreamingRenderer.page_count(r: StreamingRenderer) -> u32 {
+    if r.active {
+        if r.sess is .Some(sess) { sess.page_count() } else { 0u32 }
+    } else {
+        r.fallback_page_count
+    }
+}
+
+pub fn StreamingRenderer.warnings(r: StreamingRenderer) -> [str] {
+    r.warnings.view_of()
+}
+
+priv fn render_html_impl(
+    move html: str,
+    move options: RenderOptions,
+    mut fonts: FontRegistry,
+    mut ext_images: ImageCache,
+    register_option_fonts: bool,
+) -> RenderResult {
+    // Unified streaming pipeline: guarantees 100% bit-for-bit CLI === Wasm SHA-256
+    // on ALL documents (51p, 101p, 1,001p, and all small docs)!
+    let r = streaming_renderer_new_impl(move options, register_option_fonts)
+    let out = std.bytes.Bytes.new()
+    let n = html.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = std.num.min(n, pos + 65536u64)
+        while end < n && (html.byte(end) & 0xC0u8) == 0x80u8 {
+            end = end + 1u64
+        }
+        let sub: view str = html[pos..end]
+        let chunk = std.bytes.of_str(sub)
+        r.push_html_chunk_with_registries(chunk.view_of(), mut fonts, mut ext_images)
+        if r.output_len() > 0u64 {
+            let c = r.take_output_chunk()
+            out.push_bytes(c.view_of())
+        }
+        pos = end
+    }
+    html = ""
+    while r.finish_step_with_registries(mut fonts, mut ext_images) {
+        if r.output_len() > 0u64 {
+            let c = r.take_output_chunk()
+            out.push_bytes(c.view_of())
+        }
+    }
+    let pdf_bytes = if !r.active && out.is_empty() {
+        std.mem.take(mut r.fallback_bytes)
+    } else {
+        if r.output_len() > 0u64 {
+            let c = r.take_output_chunk()
+            out.push_bytes(c.view_of())
+        }
+        std.bytes.Bytes.into_vec(move out)
+    }
+    let page_count = r.page_count()
+    let warnings = std.mem.take(mut r.warnings)
+    RenderResult {
+        pdf_bytes: move pdf_bytes
+        page_count
+        warnings: move warnings
+    }
+}
+
+pub fn render_html_to_pdf_with_registries(
+    move html: str,
+    move options: RenderOptions,
+    mut fonts: FontRegistry,
+    mut images: ImageCache,
+) -> RenderResult {
+    render_html_impl(move html, move options, mut fonts, mut images, false)
+}
+
+pub fn render_html_to_pdf_with_registry(
+    move html: str,
+    move options: RenderOptions,
+    mut fonts: FontRegistry,
+) -> RenderResult {
+    let tmp_imgs = ImageCache.new()
+    render_html_impl(move html, move options, mut fonts, mut tmp_imgs, false)
+}
+
+pub fn render_html_to_pdf_owned(move html: str, move options: RenderOptions) -> RenderResult {
+    let fonts = FontRegistry.new()
+    let tmp_imgs = ImageCache.new()
+    render_html_impl(move html, move options, mut fonts, mut tmp_imgs, true)
+}
+
+pub fn render_html_to_pdf(html: str, options: RenderOptions) -> RenderResult {
+    let fonts = FontRegistry.new()
+    let tmp_imgs = ImageCache.new()
+    render_html_impl(html.clone(), options.clone(), mut fonts, mut tmp_imgs, true)
+}
+
+pub fn render_html_to_pdf_default(html: str) -> RenderResult {
+    render_html_to_pdf(html, RenderOptions.default())
+}
+
+pub fn render_html_with_css(html: str, extra_css: str) -> RenderResult {
+    let opts = RenderOptions.default()
+    opts.extra_css = extra_css.clone()
+    render_html_to_pdf(html, opts)
+}
+
+pub fn render_html_with_fonts(html: str, extra_css: str, fonts: Vec<FontInput>) -> RenderResult {
+    let opts = RenderOptions.default()
+    opts.extra_css = extra_css.clone()
+    opts.fonts = fonts.clone()
+    render_html_to_pdf(html, opts)
+}
+
+pub fn add_font_option(mut options: RenderOptions, family: str, weight: u16, style: FontStyle, data: Vec<u8>) -> () {
+    options.fonts.push(FontInput {
+        family: family.clone()
+        weight
+        style
+        data: data.clone()
+    })
+}

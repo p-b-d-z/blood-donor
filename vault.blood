@@ -1,0 +1,458 @@
+/// Post-quantum credential vault.
+///
+/// A random 256-bit master key encrypts the destination credentials with ChaCha20-Poly1305. The
+/// master key itself is wrapped by an ML-KEM-768 encapsulation (FIPS 203) to this machine's
+/// device key, and optionally by a passphrase-derived key (Argon2id) for recovery and for moving
+/// the workspace to another machine. The device decapsulation key lives in `device.key` (0600).
+namespace donor.vault
+
+@derive(Copy, Eq, Show)
+pub enum VaultError {
+    Io
+    Malformed
+    Crypto
+    NotInitialized
+    BadPassphrase
+    BadDeviceKey
+    Kdf
+    Keygen
+}
+
+/// Associated data binding every ciphertext to this vault format.
+const AAD: [u8; 20] = b"blood-donor vault v1"
+
+pub fn vault_path(dir: str) -> str {
+    std.path.join(dir, "vault.json")
+}
+
+pub fn device_key_path(dir: str) -> str {
+    std.path.join(dir, "device.key")
+}
+
+/// Whether a vault has been created in `dir`.
+pub fn exists(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(vault_path(dir))?
+}
+
+/// Whether the vault has a passphrase recovery envelope.
+pub fn has_passphrase(doc: donor.model.VaultDoc) -> bool {
+    doc.passphrase is .Some(_)
+}
+
+// ── small crypto helpers ──────────────────────────────────────────────────────
+
+priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { VaultError } {
+    let b = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail .Keygen }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = b[i]
+    }
+    out
+}
+
+priv fn random12() -> [u8; 12] needs { std.sys.Random } fails { VaultError } {
+    let b = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => fail .Keygen }
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..12 {
+        out[i] = b[i]
+    }
+    out
+}
+
+priv fn random16() -> [u8; 16] needs { std.sys.Random } fails { VaultError } {
+    let b = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail .Keygen }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        out[i] = b[i]
+    }
+    out
+}
+
+/// HKDF-SHA256(ikm = KEM shared secret, salt = "blood-donor kem v1", info = master key label).
+fn kem_key(ss: [u8]) -> [u8; 32] {
+    let prk = std.crypto.hkdf_sha256_extract(b"blood-donor kem v1", ss)
+    let okm = std.crypto.hkdf_sha256_expand(prk, b"blood-donor vault master key v1", 32) ?? return [0u8; 32]
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 && i < okm.len() {
+        out[i] = okm[i]
+        i += 1
+    }
+    out
+}
+
+/// HKDF-SHA256 subkey of the master key for one purpose.
+fn subkey(master: [u8; 32], label: str) -> [u8; 32] {
+    let prk = std.crypto.hkdf_sha256_extract(label, master)
+    let okm = std.crypto.hkdf_sha256_expand(prk, b"blood-donor subkey v1", 32) ?? return [0u8; 32]
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 && i < okm.len() {
+        out[i] = okm[i]
+        i += 1
+    }
+    out
+}
+
+priv fn seal(key: [u8; 32], nonce: [u8; 12], plain: [u8]) -> Vec<u8> fails { VaultError } {
+    let out = std.bytes.Bytes.with_capacity(plain.len() + 32)
+    try { std.crypto.chacha20_poly1305_seal(key, nonce, AAD, plain, mut out)? } catch { _ => fail .Crypto }
+    out.into_vec()
+}
+
+/// Decrypts and authenticates a hex nonce/ciphertext pair with `key`.
+pub fn open_sealed(key: [u8; 32], nonce_hex: str, sealed_hex: str) -> Vec<u8> fails { VaultError } {
+    let nonce_vec = std.enc.hex_decode_vec(nonce_hex) ?? fail .Malformed
+    let sealed = std.enc.hex_decode_vec(sealed_hex) ?? fail .Malformed
+    if nonce_vec.len() != 12 || sealed.len() < 16 {
+        fail .Malformed
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..12 {
+        nonce[i] = nonce_vec[i]
+    }
+    let out = std.bytes.Bytes.with_capacity(sealed.len())
+    try { std.crypto.chacha20_poly1305_open(key, nonce, AAD, sealed, mut out)? } catch { _ => fail .Crypto }
+    out.into_vec()
+}
+
+fn filler(hex: str, want: u64) -> Vec<u8> fails { VaultError } {
+    let v = std.enc.hex_decode_vec(hex) ?? fail .Malformed
+    if v.len() != want {
+        fail .Malformed
+    }
+    v
+}
+
+fn fixed_ek(hex: str) -> [u8; 1184] fails { VaultError } {
+    let v = filler(hex, 1184)?
+    let out: [u8; 1184] = [0u8; 1184]
+    for i in 0..1184 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// Wraps `master` to an ML-KEM-768 encapsulation key: returns `(ct_hex, nonce_hex, wrapped_hex)`.
+fn wrap_to_ek(ek_hex: str, master: [u8; 32]) -> (str, str, str) needs { std.sys.Random } fails { VaultError } {
+    let ek = fixed_ek(ek_hex)?
+    let ct: [u8; 1088] = [0u8; 1088]
+    let ss = try { ml_kem.mlkem768_encaps_into(ek, mut ct)? } catch {
+        ml_kem.MlKemError.InvalidEncapsulationKey | ml_kem.MlKemError.InvalidDecapsulationKey | ml_kem.MlKemError.InvalidCiphertext => fail .Crypto,
+        std.os.Errno { .. } => fail .Keygen,
+    }
+    defer std.mem.volatile_zero(mut ss)
+    let key = kem_key(ss)
+    defer std.mem.volatile_zero(mut key)
+    let nonce = random12()?
+    let wrapped = seal(key, nonce, master)?
+    (std.enc.hex_str(ct), std.enc.hex_str(nonce), std.enc.hex_str(wrapped))
+}
+
+/// Decapsulates the device envelope and returns the master key.
+fn unwrap_with_device(dk_hex: str, ct_hex: str, nonce_hex: str, wrapped_hex: str) -> [u8; 32] fails { VaultError } {
+    let dk = filler(dk_hex, 2400)?
+    let ct = filler(ct_hex, 1088)?
+    let ss: [u8; 32] = [0u8; 32]
+    try { ml_kem.mlkem768_decaps_into(dk, ct, mut ss)? } catch { _ => fail .BadDeviceKey }
+    defer std.mem.volatile_zero(mut ss)
+    let key = kem_key(ss)
+    defer std.mem.volatile_zero(mut key)
+    let plain = open_sealed(key, nonce_hex, wrapped_hex) catch {
+        VaultError.Malformed => fail .Malformed,
+        _ => fail .BadDeviceKey,
+    }
+    if plain.len() != 32 {
+        fail .BadDeviceKey
+    }
+    let master: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        master[i] = plain[i]
+    }
+    master
+}
+
+priv fn passphrase_key(pass: str, salt: [u8], mem_kib: u32, iterations: u32, parallelism: u32) -> [u8; 32] fails { VaultError } {
+    let okm = std.crypto.argon2id(pass, salt, mem_kib, iterations, parallelism, 32) catch { _ => fail .Kdf }
+    if okm.len() != 32 {
+        fail .Kdf
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = okm[i]
+    }
+    out
+}
+
+/// Builds a fresh passphrase envelope wrapping `master`.
+pub fn make_passphrase_envelope(master: [u8; 32], passphrase: str) -> donor.model.PassphraseEnvelope needs { std.sys.Random } fails { VaultError } {
+    let salt = random16()?
+    let env = donor.model.PassphraseEnvelope { salt: std.enc.hex_str(salt) }
+    let key = passphrase_key(passphrase, salt, env.argon2_mem_kib, env.argon2_iterations, env.argon2_parallelism)?
+    defer std.mem.volatile_zero(mut key)
+    let nonce = random12()?
+    let wrapped = seal(key, nonce, master)?
+    env.nonce = std.enc.hex_str(nonce)
+    env.wrapped_key = std.enc.hex_str(wrapped)
+    env
+}
+
+/// Recovers the master key from a passphrase envelope.
+pub fn open_passphrase_envelope(env: donor.model.PassphraseEnvelope, passphrase: str) -> [u8; 32] fails { VaultError } {
+    let salt = std.enc.hex_decode_vec(env.salt) ?? fail .Malformed
+    let key = passphrase_key(passphrase, salt, env.argon2_mem_kib, env.argon2_iterations, env.argon2_parallelism)?
+    defer std.mem.volatile_zero(mut key)
+    let plain = open_sealed(key, env.nonce, env.wrapped_key) catch {
+        VaultError.Malformed => fail .Malformed,
+        _ => fail .BadPassphrase,
+    }
+    if plain.len() != 32 {
+        fail .BadPassphrase
+    }
+    let master: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        master[i] = plain[i]
+    }
+    master
+}
+
+// ── Vault document I/O ────────────────────────────────────────────────────────
+
+pub fn load_doc(dir: str) -> donor.model.VaultDoc needs { std.os.Libc, std.sys.Fs } fails { VaultError } {
+    let text = try { std.sys.Fs.read_text(vault_path(dir))? } catch {
+        std.sys.IoError { .. } => fail .NotInitialized,
+        std.Malformed { .. } => fail .Malformed,
+    }
+    let doc = std.json.decode<donor.model.VaultDoc>(text) ?? fail .Malformed
+    if doc.version != 1 || doc.device_ct.is_empty() || doc.wrapped_key.is_empty() {
+        fail .Malformed
+    }
+    let _ = donor.secure.restrict_private(vault_path(dir))
+    doc
+}
+
+pub fn save_doc(dir: str, doc: donor.model.VaultDoc) needs { std.os.Libc, std.sys.Fs } fails { VaultError } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail .Io }
+    let text = std.json.encode(doc)
+    std.sys.Fs.write_atomic(vault_path(dir), text) catch { std.sys.IoError { .. } => fail .Io }
+    let _ = donor.secure.restrict_private(vault_path(dir))
+}
+
+/// Generates a fresh ML-KEM-768 device key pair, writes the decapsulation key to `device.key`,
+/// and returns the encapsulation key as hex.
+pub fn create_device_key(dir: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { VaultError } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail .Io }
+    let ek: [u8; 1184] = [0u8; 1184]
+    let dk: [u8; 2400] = [0u8; 2400]
+    defer std.mem.volatile_zero(mut dk)
+    ml_kem.mlkem768_keygen_into(mut ek, mut dk) catch { std.os.Errno { .. } => fail .Keygen }
+    let text = std.enc.hex_str(dk)
+    std.sys.Fs.write_atomic(device_key_path(dir), text) catch { std.sys.IoError { .. } => fail .Io }
+    let _ = donor.secure.restrict_private(device_key_path(dir))
+    std.enc.hex_str(ek)
+}
+
+fn load_device_key(dir: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    let text = try { std.sys.Fs.read_text(device_key_path(dir))? } catch {
+        std.sys.IoError { .. } => fail .BadDeviceKey,
+        std.Malformed { .. } => fail .Malformed,
+    }
+    text.trim().clone()
+}
+
+/// Creates the vault on first run: a new device key, a random master key wrapped by ML-KEM-768,
+/// and the credentials blob encrypted under the master key.
+pub fn initialize(dir: str, machine_id: str, secrets: donor.model.VaultSecrets) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
+    let now = std.sys.Clock.wall().ns
+    let ek_hex = create_device_key(dir)?
+    let master = random32()?
+    defer std.mem.volatile_zero(mut master)
+    let (ct_hex, nonce_hex, wrapped_hex) = wrap_to_ek(ek_hex, master)?
+    let doc = donor.model.VaultDoc {
+        version: 1
+        machine_id: machine_id.clone()
+        device_ek: ek_hex
+        device_ct: ct_hex
+        device_nonce: nonce_hex
+        wrapped_key: wrapped_hex
+        created_at: now
+        updated_at: now
+    }
+    save_secrets_with_master(dir, mut doc, master, secrets)?
+}
+
+fn seal_secrets(master: [u8; 32], secrets: donor.model.VaultSecrets) -> (str, str) needs { std.sys.Random } fails { VaultError } {
+    let key = subkey(master, "blood-donor secrets v1")
+    defer std.mem.volatile_zero(mut key)
+    let nonce = random12()?
+    let plain = std.json.encode(secrets)
+    let sealed = seal(key, nonce, plain)?
+    (std.enc.hex_str(nonce), std.enc.hex_str(sealed))
+}
+
+fn open_secrets(master: [u8; 32], nonce_hex: str, sealed_hex: str) -> donor.model.VaultSecrets fails { VaultError } {
+    let key = subkey(master, "blood-donor secrets v1")
+    defer std.mem.volatile_zero(mut key)
+    let plain = open_sealed(key, nonce_hex, sealed_hex) catch {
+        VaultError.Malformed => fail .Malformed,
+        _ => fail .BadDeviceKey,
+    }
+    let text = std.text.from_utf8(plain) ?? fail .Malformed
+    std.json.decode<donor.model.VaultSecrets>(text) ?? fail .Malformed
+}
+
+fn save_secrets_with_master(dir: str, mut doc: donor.model.VaultDoc, master: [u8; 32], secrets: donor.model.VaultSecrets) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
+    let (nonce_hex, sealed_hex) = seal_secrets(master, secrets)?
+    doc.secrets_nonce = nonce_hex
+    doc.secrets = sealed_hex
+    doc.updated_at = std.sys.Clock.wall().ns
+    save_doc(dir, doc)?
+}
+
+/// Unlocks the vault with this machine's ML-KEM-768 device key and returns the master key.
+pub fn unlock(dir: str) -> [u8; 32] needs { std.os.Libc, std.sys.Fs } fails { VaultError } {
+    let doc = load_doc(dir)?
+    // Repair permissions on installs created before device.key was restricted to 0600.
+    let _ = donor.secure.restrict_private(device_key_path(dir))
+    let dk_hex = load_device_key(dir)?
+    unwrap_with_device(dk_hex, doc.device_ct, doc.device_nonce, doc.wrapped_key)?
+}
+
+/// Unlocks the vault with the recovery passphrase (Argon2id) instead of the device key.
+pub fn unlock_with_passphrase(dir: str, passphrase: str) -> [u8; 32] needs { std.os.Libc, std.sys.Fs } fails { VaultError } {
+    let doc = load_doc(dir)?
+    let env = doc.passphrase ?? fail .BadPassphrase
+    open_passphrase_envelope(env, passphrase)?
+}
+
+/// Loads and decrypts the credentials.
+pub fn load_secrets(dir: str) -> donor.model.VaultSecrets needs { std.os.Libc, std.sys.Fs } fails { VaultError } {
+    let doc = load_doc(dir)?
+    let master = unlock(dir)?
+    defer std.mem.volatile_zero(mut master)
+    open_secrets(master, doc.secrets_nonce, doc.secrets)?
+}
+
+/// Re-encrypts and stores the credentials.
+pub fn save_secrets(dir: str, secrets: donor.model.VaultSecrets) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
+    let doc = load_doc(dir)?
+    let master = unlock(dir)?
+    defer std.mem.volatile_zero(mut master)
+    save_secrets_with_master(dir, mut doc, master, secrets)?
+}
+
+/// Adds or replaces the passphrase envelope.
+pub fn set_passphrase(dir: str, passphrase: str) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
+    let master = unlock(dir)?
+    defer std.mem.volatile_zero(mut master)
+    let env = make_passphrase_envelope(master, passphrase)?
+    let doc = load_doc(dir)?
+    doc.passphrase = .Some(env)
+    doc.updated_at = std.sys.Clock.wall().ns
+    save_doc(dir, doc)?
+}
+
+/// Removes the passphrase envelope (the device key still unlocks the vault).
+pub fn clear_passphrase(dir: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { VaultError } {
+    let doc = load_doc(dir)?
+    doc.passphrase = .None
+    doc.updated_at = std.sys.Clock.wall().ns
+    save_doc(dir, doc)?
+}
+
+/// Stores one destination's credentials (replacing any with the same name).
+pub fn put_creds(dir: str, creds: donor.model.DestinationCreds) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
+    let secrets = load_secrets(dir)?
+    let i: u64 = 0
+    let replaced = false
+    while i < secrets.creds.len() {
+        if secrets.creds[i].name == creds.name {
+            secrets.creds[i] = creds.clone()
+            replaced = true
+            break
+        }
+        i += 1
+    }
+    if !replaced {
+        secrets.creds.push(creds.clone())
+    }
+    save_secrets(dir, secrets)?
+}
+
+/// Fetches one destination's credentials by profile name.
+pub fn get_creds(dir: str, name: str) -> Option<donor.model.DestinationCreds> needs { std.os.Libc, std.sys.Fs } {
+    let secrets = load_secrets(dir) catch { _ => return .None }
+    for c in secrets.creds {
+        if c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Builds a recovery kit: the passphrase envelope of the master key plus the encrypted secrets
+/// blob, the workspace machine id and the keys it trusts.
+pub fn export_recovery(
+    dir: str,
+    machine_id: str,
+    ed25519_pub: str,
+    trusted_keys: [str],
+    passphrase: str,
+) -> donor.model.RecoveryKit needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let master = unlock(dir)?
+    defer std.mem.volatile_zero(mut master)
+    let env = make_passphrase_envelope(master, passphrase)?
+    let doc = load_doc(dir)?
+    let keys = Vec.with_capacity<str>(trusted_keys.len() + 1)
+    for k in trusted_keys {
+        keys.push(k.clone())
+    }
+    let self_line = donor.identity.trust_line(machine_id, ed25519_pub)
+    let has_self = false
+    for k in keys {
+        if k == self_line {
+            has_self = true
+        }
+    }
+    if !has_self {
+        keys.push(self_line)
+    }
+    donor.model.RecoveryKit {
+        version: 1
+        machine_id: machine_id.clone()
+        ed25519_pub: ed25519_pub.clone()
+        trusted_keys: keys
+        passphrase: env
+        secrets_nonce: doc.secrets_nonce
+        secrets: doc.secrets
+    }
+}
+
+/// Adds this machine to a workspace from a recovery kit: unwraps the master key with the
+/// passphrase, generates a fresh local device key, and stores a vault the device key can open.
+pub fn import_recovery(dir: str, kit: donor.model.RecoveryKit, local_machine_id: str, passphrase: str) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
+    let master = open_passphrase_envelope(kit.passphrase, passphrase)?
+    defer std.mem.volatile_zero(mut master)
+    // Verify the kit's secrets blob opens with the recovered master key before writing anything.
+    let secrets = open_secrets(master, kit.secrets_nonce, kit.secrets)?
+    let now = std.sys.Clock.wall().ns
+    let ek_hex = create_device_key(dir)?
+    let (ct_hex, nonce_hex, wrapped_hex) = wrap_to_ek(ek_hex, master)?
+    let doc = donor.model.VaultDoc {
+        version: 1
+        machine_id: local_machine_id.clone()
+        device_ek: ek_hex
+        device_ct: ct_hex
+        device_nonce: nonce_hex
+        wrapped_key: wrapped_hex
+        passphrase: .Some(kit.passphrase.clone())
+        secrets_nonce: kit.secrets_nonce.clone()
+        secrets: kit.secrets.clone()
+        created_at: now
+        updated_at: now
+    }
+    let (n, s) = seal_secrets(master, secrets)?
+    doc.secrets_nonce = n
+    doc.secrets = s
+    save_doc(dir, doc)?
+}

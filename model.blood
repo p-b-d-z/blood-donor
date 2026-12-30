@@ -1,0 +1,500 @@
+/// Every persisted record Donor writes: machine config, backup snapshots, signed manifests and
+/// sync state. All of them are plain data with `std.Json` derives so tests can round-trip them.
+namespace donor.model
+
+/// How this machine takes part.
+/// - Backup: full backups of its sources, and two-way sync of enabled paths.
+/// - Sync: two-way sync of enabled paths; backs up only when `backup_source` is set.
+/// - Restore: receives synced data and restores; never publishes a backup or a sync change.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MachineMode {
+    Backup
+    Sync
+    Restore
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DestinationKind {
+    S3Compatible
+    CloudflareR2
+    AwsIam
+    AwsAssumeRole
+    LocalFolder
+}
+
+/// Destination settings. Secrets are never stored here: they live in the post-quantum vault,
+/// keyed by `name`.
+@derive(Eq, Show, std.Json)
+pub struct Destination {
+    pub name: str = "default"
+    pub kind: DestinationKind = DestinationKind.S3Compatible
+    pub bucket: str = ""
+    pub aws_region: str = "us-east-1"
+    pub endpoint: str = ""
+    pub path_style: bool = true
+    pub account_id: str = ""
+    pub role_arn: str = ""
+    pub external_id: str = ""
+    pub session_name: str = "blood-donor"
+    /// Key prefix inside the bucket, or the directory for `LocalFolder`.
+    pub prefix: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChunkingMode {
+    Fixed
+    FastCdc
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CompressionMode {
+    None
+    Zstd
+}
+
+/// How files are split, hashed and compressed.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BackupOptions {
+    pub chunking: ChunkingMode = ChunkingMode.FastCdc
+    pub fixed_chunk_size: u64 = 1_048_576
+    pub cdc_min: u64 = 262_144
+    pub cdc_avg: u64 = 1_048_576
+    pub cdc_max: u64 = 4_194_304
+    pub compression: CompressionMode = CompressionMode.Zstd
+}
+
+/// Which paths sync, as `root_label/relative/path` keys, and which were explicitly promoted to
+/// become the active data set on every machine.
+@derive(Eq, Show, std.Json)
+pub struct SyncSettings {
+    pub enabled: Vec<str> = []
+    pub active: Vec<str> = []
+}
+
+/// Automatic backup cadence used by the daemon.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BackupScheduleMode {
+    Manual
+    Continuous
+    Every
+    Hourly
+    Nightly
+}
+
+/// When the daemon runs backups. `Manual` disables automatic backups. `Continuous` and `Every`
+/// use `interval_minutes`; `Hourly` runs every 60 minutes; `Nightly` runs once a day at the local
+/// hour/minute in `nightly_hour`/`nightly_minute`. Missed runs are caught up once.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BackupSchedule {
+    pub mode: BackupScheduleMode = BackupScheduleMode.Manual
+    pub interval_minutes: u64 = 5
+    pub nightly_hour: u8 = 2
+    pub nightly_minute: u8 = 0
+}
+
+/// How quickly the daemon syncs changes. `Manual` disables automatic sync. `Immediate` checks
+/// for local changes every `poll_secs` and pulls remote changes at that pace, syncing as soon as
+/// a change is stable for one poll interval. `Delayed` polls for changes every `poll_secs`, waits
+/// until a local change has been stable for `delay_secs` (a debounce/settle window), and pulls
+/// remote changes at most every `delay_secs`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SyncFrequency {
+    Manual
+    Immediate
+    Delayed
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SyncSchedule {
+    pub frequency: SyncFrequency = SyncFrequency.Manual
+    pub poll_secs: u64 = 5
+    pub delay_secs: u64 = 30
+    /// Safety-net metadata rescan interval when the inotify watcher is active. Remote changes
+    /// are still pulled on the poll/delay cadence; this covers missed/overflowed/network-FS events.
+    pub reconcile_secs: u64 = 60
+}
+
+/// Daemon automation settings persisted in `config.json`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScheduleSettings {
+    pub backup: BackupSchedule = BackupSchedule {}
+    pub sync: SyncSchedule = SyncSchedule {}
+}
+
+/// A source directory with a stable label used in manifests (`/home/alice` -> `alice`).
+@derive(Eq, Show, std.Json)
+pub struct SourceRef {
+    pub label: str = ""
+    pub path: str = ""
+}
+
+/// Everything persisted locally for this machine except identity keys and the vault.
+@derive(Eq, Show, std.Json)
+pub struct MachineConfig {
+    pub version: u64 = 1
+    pub machine_id: str = ""
+    pub name: str = ""
+    pub mode: MachineMode = MachineMode.Backup
+    /// Backup means this machine may publish backups and sync changes.
+    pub backup_source: bool = true
+    /// Restore mode sets this: this machine only receives synced data and restores.
+    pub receive_only: bool = false
+    pub sources: Vec<SourceRef> = []
+    pub exclusions: Vec<donor.exclude.Rule> = []
+    pub destination: Destination = Destination {}
+    pub backup: BackupOptions = BackupOptions {}
+    pub sync: SyncSettings = SyncSettings {}
+    /// Daemon automation cadence for backups and sync.
+    pub schedule: ScheduleSettings = ScheduleSettings {}
+    /// Pinned signing keys, each `"<machine_id>:<ed25519_public_hex>"`.
+    pub trusted_keys: Vec<str> = []
+    /// True once the first-run wizard finished.
+    pub onboarded: bool = false
+    /// Last wizard step reached before setup completed, so an interrupted setup resumes there.
+    pub wizard_step: u64 = 0
+}
+
+// ── Entries, chunks and snapshots ─────────────────────────────────────────────
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum EntryKind {
+    File
+    Dir
+    Symlink
+}
+
+/// One content-addressed chunk of a file, in file order. `size` is the uncompressed length.
+@derive(Eq, Show, std.Json)
+pub struct ChunkRef {
+    pub hash: str = ""
+    pub size: u64 = 0
+}
+
+/// One filesystem object inside a snapshot or a sync entry. `path` is relative to the source
+/// labelled `root` and uses `/` separators.
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub root: str = ""
+    pub path: str = ""
+    pub kind: EntryKind = EntryKind.File
+    pub size: u64 = 0
+    pub mtime_ns: i64 = 0
+    pub mode: u32 = 0
+    /// Symlink target for `EntryKind.Symlink`.
+    pub target: str = ""
+    /// Chunks of a regular file, in order.
+    pub chunks: Vec<ChunkRef> = []
+    /// BLAKE3 over the concatenated 32-byte chunk digests (empty files hash the empty input).
+    pub hash: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SnapshotInfo {
+    pub id: str = ""
+    pub created_at: i64 = 0
+    pub reason: str = "manual"
+    pub files: u64 = 0
+    pub dirs: u64 = 0
+    pub symlinks: u64 = 0
+    pub total_bytes: u64 = 0
+    pub chunk_count: u64 = 0
+    /// Chunks uploaded for the first time by this snapshot.
+    pub new_chunks: u64 = 0
+    /// Stored bytes uploaded by this snapshot.
+    pub new_bytes: u64 = 0
+    pub dedup_chunks: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub object_key: str = ""
+}
+
+/// A snapshot body. It is signed with the machine's Ed25519 key.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotBody {
+    pub version: u64 = 1
+    pub machine_id: str = ""
+    pub info: SnapshotInfo = SnapshotInfo {}
+    pub sources: Vec<SourceRef> = []
+    pub entries: Vec<Entry> = []
+    pub exclusions: Vec<donor.exclude.Rule> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SignedSnapshot {
+    pub body: SnapshotBody = SnapshotBody {}
+    pub signature: str = ""
+}
+
+// ── Sync records ──────────────────────────────────────────────────────────────
+
+/// A path shared with other machines. `deleted` is a tombstone: the path was removed locally
+/// after being synced.
+@derive(Eq, Show, std.Json)
+pub struct SyncEntry {
+    pub root: str = ""
+    pub path: str = ""
+    pub kind: EntryKind = EntryKind.File
+    pub hash: str = ""
+    pub size: u64 = 0
+    pub mtime_ns: i64 = 0
+    pub mode: u32 = 0
+    pub target: str = ""
+    pub chunks: Vec<ChunkRef> = []
+    pub deleted: bool = false
+    /// Nanoseconds since the epoch when this revision was published.
+    pub updated_at: i64 = 0
+    /// Monotonic per-machine publish sequence of the manifest entry that carries this revision.
+    pub rev: u64 = 0
+    /// Machine that originally produced this revision, and its publish sequence there. Mirrors on
+    /// other machines keep these unchanged so peers can recognise their own echoed revisions.
+    pub origin_machine: str = ""
+    pub origin_rev: u64 = 0
+    /// The state the publisher changed away from (its baseline, or what it had published when it
+    /// had no shared baseline). Peers use it to tell a clean fast-forward from a real conflict.
+    pub has_based_on: bool = false
+    pub based_on_hash: str = ""
+    pub based_on_deleted: bool = false
+}
+
+/// A dataset promoted as active on every machine ("make this the active data set everywhere").
+@derive(Eq, Show, std.Json)
+pub struct DesiredEntry {
+    pub entry: SyncEntry = SyncEntry {}
+    /// Machine that promoted this dataset.
+    pub set_by: str = ""
+    pub set_at: i64 = 0
+    /// Machine whose revision was promoted.
+    pub from_machine: str = ""
+    pub signature: str = ""
+}
+
+/// The body that a machine signs when it publishes its manifest.
+@derive(Eq, Show, std.Json)
+pub struct ManifestBody {
+    pub version: u64 = 1
+    pub machine_id: str = ""
+    pub name: str = ""
+    pub ed25519_pub: str = ""
+    pub mode: MachineMode = MachineMode.Backup
+    pub backup_source: bool = true
+    pub receive_only: bool = false
+    pub seq: u64 = 0
+    pub updated_at: i64 = 0
+    pub latest_snapshot: str = ""
+    pub snapshots: Vec<SnapshotInfo> = []
+    /// Latest synced revision of every sync-enabled path on this machine, tombstones included.
+    pub sync: Vec<SyncEntry> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SignedManifest {
+    pub body: ManifestBody = ManifestBody {}
+    pub signature: str = ""
+}
+
+/// Bucket-wide promoted datasets (`sync/active.json`), each signed by the promoting machine.
+@derive(Eq, Show, std.Json)
+pub struct ActiveDoc {
+    pub version: u64 = 1
+    pub entries: Vec<DesiredEntry> = []
+}
+
+// ── Local machine identity and vault records ─────────────────────────────────
+
+/// `<data_dir>/machine.json`: generated once at first run.
+@derive(Eq, Show, std.Json)
+pub struct Identity {
+    pub version: u64 = 1
+    pub machine_id: str = ""
+    pub name: str = ""
+    pub ed25519_pub: str = ""
+    /// Ed25519 seed, hex. Kept in its own 0600 file; never copied into manifests.
+    pub ed25519_seed: str = ""
+    pub created_at: i64 = 0
+}
+
+/// One destination's secret material. Stored only inside the encrypted vault blob.
+@derive(Eq, Show, std.Json)
+pub struct DestinationCreds {
+    pub name: str = "default"
+    pub access_key_id: str = ""
+    pub secret_access_key: str = ""
+    pub session_token: str = ""
+}
+
+/// Decrypted vault contents.
+@derive(Eq, Show, std.Json)
+pub struct VaultSecrets {
+    pub creds: Vec<DestinationCreds> = []
+}
+
+/// Passphrase recovery envelope for the master key (Argon2id + ChaCha20-Poly1305).
+@derive(Eq, Show, std.Json)
+pub struct PassphraseEnvelope {
+    pub salt: str = ""
+    pub nonce: str = ""
+    pub wrapped_key: str = ""
+    pub argon2_mem_kib: u32 = 65536
+    pub argon2_iterations: u32 = 3
+    pub argon2_parallelism: u32 = 1
+}
+
+/// `<data_dir>/vault.json`. The master key is wrapped twice: by an ML-KEM-768 encapsulation to
+/// this machine's device key (`device_ct` + `device_nonce` + `wrapped_key`), and optionally by a
+/// passphrase for recovery and moving to another machine.
+@derive(Eq, Show, std.Json)
+pub struct VaultDoc {
+    pub version: u64 = 1
+    pub machine_id: str = ""
+    pub algorithm: str = "ML-KEM-768 + HKDF-SHA256 + ChaCha20-Poly1305"
+    /// Device ML-KEM-768 encapsulation key (hex, 1184 bytes).
+    pub device_ek: str = ""
+    /// KEM ciphertext (hex, 1088 bytes) produced when wrapping the master key.
+    pub device_ct: str = ""
+    pub device_nonce: str = ""
+    /// ChaCha20-Poly1305(master_key) under the KEM-derived key (hex, 48 bytes).
+    pub wrapped_key: str = ""
+    /// Optional passphrase envelope of the same master key.
+    pub passphrase: Option<PassphraseEnvelope> = .None
+    /// ChaCha20-Poly1305(JSON(VaultSecrets)) under a subkey of the master key.
+    pub secrets_nonce: str = ""
+    pub secrets: str = ""
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+/// `sync/active.json` is signed by its publisher. This is the document a recovery kit carries:
+/// everything another machine needs to trust and unlock the same workspace.
+@derive(Eq, Show, std.Json)
+pub struct RecoveryKit {
+    pub version: u64 = 1
+    pub machine_id: str = ""
+    pub ed25519_pub: str = ""
+    pub trusted_keys: Vec<str> = []
+    pub passphrase: PassphraseEnvelope = PassphraseEnvelope {}
+    pub secrets_nonce: str = ""
+    pub secrets: str = ""
+}
+
+// ── Pure helpers ──────────────────────────────────────────────────────────────
+
+/// `"<root>/<path>"`, the key used for sync policies and baselines.
+pub fn entry_key(root: str, path: str) -> str {
+    "$root/$path"
+}
+
+/// Key of a sync entry.
+pub fn sync_key(e: SyncEntry) -> str {
+    "${e.root}/${e.path}"
+}
+
+/// Key of a snapshot entry.
+pub fn entry_id(e: Entry) -> str {
+    "${e.root}/${e.path}"
+}
+
+/// Splits `"<root>/<path>"` into `(root, path)`; an input without `/` is all path under root `""`.
+pub fn split_key(key: str) -> (str, str) {
+    if (try key.find("/")).ok() is .Some(i) {
+        if i > 0 {
+            let r: view str = key[0..i]
+            let p: view str = key[i + 1..]
+            return (r.to_owned(), p.to_owned())
+        }
+    }
+    ("", key.clone())
+}
+
+/// Looks up a sync entry by key in a manifest's `sync` list.
+pub fn find_sync(entries: [SyncEntry], key: str) -> Option<u64> {
+    let i: u64 = 0
+    for e in entries {
+        if e.root == key_root(key) && e.path == key_path(key) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Root part of a `root/path` key.
+pub fn key_root(key: str) -> str {
+    let (r, _) = split_key(key)
+    r
+}
+
+/// Path part of a `root/path` key.
+pub fn key_path(key: str) -> str {
+    let (_, p) = split_key(key)
+    p
+}
+
+/// Whether a sync-policy key covers a file at `(root, path)`: equal, or the policy names a folder
+/// that contains it.
+pub fn policy_covers(policy_key: str, root: str, path: str) -> bool {
+    let pr = key_root(policy_key)
+    let pp = key_path(policy_key)
+    if pr != root {
+        return false
+    }
+    if pp.is_empty() || pp == "." || pp == path {
+        return true
+    }
+    donor.util.is_under(path, pp)
+}
+
+/// Whether any enabled sync policy covers `(root, path)`.
+pub fn is_sync_enabled(policies: [str], root: str, path: str) -> bool {
+    for k in policies {
+        if policy_covers(k, root, path) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether this machine may publish sync changes or promoted datasets.
+pub fn can_publish(cfg: MachineConfig) -> bool {
+    if cfg.receive_only {
+        return false
+    }
+    match cfg.mode {
+        .Restore => false,
+        .Backup => true,
+        .Sync => true,
+    }
+}
+
+/// Whether this machine runs scheduled/full backups.
+pub fn does_backups(cfg: MachineConfig) -> bool {
+    match cfg.mode {
+        .Backup => true,
+        .Sync => cfg.backup_source,
+        .Restore => false,
+    }
+}
+
+/// Applies a mode change while keeping the explicit capability flags consistent.
+pub fn set_mode(mut cfg: MachineConfig, mode: MachineMode) {
+    cfg.mode = mode
+    match mode {
+        .Backup => { cfg.backup_source = true; cfg.receive_only = false }
+        .Sync => { cfg.receive_only = false }
+        .Restore => { cfg.backup_source = false; cfg.receive_only = true }
+    }
+}
+
+/// Shared key for a destination's credentials in the vault.
+pub fn cred_key(dest: Destination) -> str {
+    dest.name.clone()
+}
+
+/// Short fingerprint of an Ed25519 public key for display: the first six bytes in hex pairs.
+pub fn key_fingerprint(pub_hex: str) -> str {
+    if pub_hex.len() < 12 {
+        return pub_hex.clone()
+    }
+    let a: view str = pub_hex[0..4]
+    let b: view str = pub_hex[4..8]
+    let c: view str = pub_hex[8..12]
+    "$a:$b:$c"
+}

@@ -1,0 +1,6 @@
+/// Trimmed QR-only core of jacksierkstra/barcode-detector (MIT), vendored for Blood 0.0.28.
+Package {
+    name: "barcode"
+    version: "0.2.2"
+    caps: []
+}

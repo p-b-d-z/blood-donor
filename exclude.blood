@@ -1,0 +1,201 @@
+/// Exclusion rules for backup sources: a file, a whole folder, or an extension.
+namespace donor.exclude
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RuleKind {
+    File
+    Folder
+    Extension
+}
+
+/// One exclusion rule. `pattern` is interpreted by `kind`:
+/// - Folder: a folder name (`.cache`) matching any component, or a relative path (`work/vms`).
+/// - File: a glob over a file's name (`*.log`), or a glob over its relative path when it contains `/`.
+/// - Extension: `.iso`, `iso` or `*.iso`; matched case-insensitively against the final extension.
+@derive(Eq, Show, std.Json)
+pub struct Rule {
+    pub kind: RuleKind = RuleKind.Folder
+    pub pattern: str = ""
+    pub enabled: bool = true
+}
+
+/// Builds an enabled rule.
+pub fn rule(kind: RuleKind, pattern: str) -> Rule {
+    Rule { kind, pattern: pattern.clone(), enabled: true }
+}
+
+/// `*` matches any run of characters and `?` matches one character. Iterative with backtracking.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p = 0
+    let t = 0
+    let star: i64 = -1
+    let mark: u64 = 0
+    while t < text.len() {
+        if p < pattern.len() && (pattern.byte(p) == '?' || pattern.byte(p) == text.byte(t)) {
+            p += 1
+            t += 1
+        } else if p < pattern.len() && pattern.byte(p) == '*' {
+            star = p.to_i64()
+            mark = t
+            p += 1
+        } else if star >= 0 {
+            let s = star.to_u64()
+            p = s + 1
+            mark += 1
+            t = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == pattern.len()
+}
+
+/// Lowercase, trims slashes and a leading `*.` or `.` from an extension pattern.
+pub fn normalize_ext(pattern: str) -> str {
+    let s = std.text.ascii_lower_str(pattern.trim())
+    if s.starts_with("*.") {
+        let v: view str = s[2..]
+        return v.to_owned()
+    }
+    let start = 0
+    while start < s.len() && s.byte(start) == '.' {
+        start += 1
+    }
+    let v: view str = s[start..]
+    v.to_owned()
+}
+
+/// Trims leading `./`, leading/trailing `/` and duplicate separators from a folder/file pattern.
+pub fn normalize_path_pattern(pattern: str) -> str {
+    let replaced = pattern.trim().replace("\\", "/")
+    let s = std.path.normalize(replaced)
+    if s == "." || s == "/" {
+        return ""
+    }
+    let stripped = s.trim()
+    let start = 0
+    while start < stripped.len() && stripped.byte(start) == '/' {
+        start += 1
+    }
+    let end = stripped.len()
+    let out: view str = stripped[start..end]
+    out.to_owned()
+}
+
+/// Whether folder `rel_dir` (relative to the source root, `""` for the root itself), whose final
+/// component is `name`, matches the rule.
+pub fn folder_matches(r: Rule, rel_dir: str, name: str) -> bool {
+    if r.kind != .Folder {
+        return false
+    }
+    let p = normalize_path_pattern(r.pattern)
+    if p.is_empty() {
+        return false
+    }
+    if !p.contains("/") {
+        if !p.contains("*") && !p.contains("?") {
+            return name == p
+        }
+        return glob_match(p, name)
+    }
+    let rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
+    if !p.contains("*") && !p.contains("?") {
+        return rel == p || rel.ends_with("/$p")
+    }
+    glob_match(p, rel) || glob_match(p, name)
+}
+
+/// Whether file `rel_path` (relative to the source root) with final component `name` matches.
+pub fn file_matches(r: Rule, rel_path: str, name: str) -> bool {
+    match r.kind {
+        .Folder => false,
+        .Extension => {
+            let want = normalize_ext(r.pattern)
+            if want.is_empty() {
+                return false
+            }
+            let got = donor.util.ext_of(name)
+            if got == want {
+                return true
+            }
+            // Allow compound extension patterns such as `tar.gz`.
+            if want.contains(".") {
+                return got.len() > 0 && std.text.ascii_lower_str(name).ends_with(".$want")
+            }
+            false
+        }
+        .File => {
+            let p = normalize_path_pattern(r.pattern)
+            if p.is_empty() {
+                return false
+            }
+            if !p.contains("/") {
+                return glob_match(p, name)
+            }
+            glob_match(p, rel_path) || glob_match(p, name)
+        }
+    }
+}
+
+/// Index of the first enabled folder rule that excludes directory `rel_dir`/`name`.
+pub fn folder_excluded(rules: [Rule], rel_dir: str, name: str) -> Option<u64> {
+    let i: u64 = 0
+    for r in rules {
+        if r.enabled && folder_matches(r, rel_dir, name) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Index of the first enabled file rule that excludes `rel_path` (with final component `name`).
+pub fn file_excluded(rules: [Rule], rel_path: str, name: str) -> Option<u64> {
+    let i: u64 = 0
+    for r in rules {
+        if r.enabled && file_matches(r, rel_path, name) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// A compact label for a rule in lists and previews.
+pub fn describe(r: Rule) -> str {
+    match r.kind {
+        .File => "file ${r.pattern}",
+        .Folder => "folder ${r.pattern}",
+        .Extension => "extension .${normalize_ext(r.pattern)}",
+    }
+}
+
+/// Suggested rules offered by the first-run wizard. None are active until the user enables them.
+pub fn presets() -> Vec<Rule> {
+    [
+        Rule { kind: .Folder, pattern: ".cache", enabled: true },
+        Rule { kind: .Folder, pattern: "node_modules", enabled: true },
+        Rule { kind: .Folder, pattern: "__pycache__", enabled: true },
+        Rule { kind: .Folder, pattern: ".venv", enabled: true },
+        Rule { kind: .Folder, pattern: ".cargo", enabled: true },
+        Rule { kind: .Folder, pattern: ".rustup", enabled: true },
+        Rule { kind: .Folder, pattern: ".blood", enabled: true },
+        Rule { kind: .Folder, pattern: ".cache/blood", enabled: true },
+        Rule { kind: .Folder, pattern: ".local", enabled: true },
+        Rule { kind: .Extension, pattern: ".tmp", enabled: true },
+        Rule { kind: .Extension, pattern: ".swp", enabled: true },
+        Rule { kind: .Extension, pattern: ".iso", enabled: true },
+        Rule { kind: .Extension, pattern: ".vmdk", enabled: true },
+        Rule { kind: .Extension, pattern: ".vhd", enabled: true },
+        Rule { kind: .Extension, pattern: ".vhdx", enabled: true },
+        Rule { kind: .Extension, pattern: ".vdi", enabled: true },
+        Rule { kind: .Extension, pattern: ".qcow2", enabled: true },
+        Rule { kind: .Extension, pattern: ".hdd", enabled: true },
+        Rule { kind: .Extension, pattern: ".ova", enabled: true },
+        Rule { kind: .Extension, pattern: ".ovf", enabled: true },
+        Rule { kind: .Extension, pattern: ".pyc", enabled: true },
+    ]
+}

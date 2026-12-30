@@ -1,0 +1,57 @@
+#!/bin/sh
+# Clang wrapper for Blood native builds/tests.
+# Blood's package sandbox rejects headers outside the package root for external
+# packages, including Clang's bundled resource headers. Point Clang at the
+# system C headers instead and use the local LLVM 21 sysroot when present.
+set -eu
+
+SYSROOT=/tmp/opencode/sysroot
+if [ -x "$SYSROOT/usr/lib/llvm-21/bin/clang-21" ]; then
+    export LD_LIBRARY_PATH="$SYSROOT/usr/lib/llvm-21/lib:$SYSROOT/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+    clang="$SYSROOT/usr/lib/llvm-21/bin/clang-21"
+elif command -v clang >/dev/null 2>&1; then
+    clang="$(command -v clang)"
+elif [ -x "$HOME/.local/llvm-18/usr/lib/llvm-18/bin/clang" ]; then
+    clang="$HOME/.local/llvm-18/usr/lib/llvm-18/bin/clang"
+else
+    echo "error: clang was not found. Set BLOOD_CC to a C compiler." >&2
+    exit 127
+fi
+
+gcc_inc=$(gcc -print-file-name=include 2>/dev/null || true)
+extra=""
+case " $* " in
+  *tls_shim.c*|*host_icons.c*)
+    # GCC 13's stdatomic.h uses `_Atomic` type specifiers in a form Clang 21's
+    # __atomic builtins reject; strip the qualifier so the header's __atomic_*
+    # macros compile. tls_shim.c and host_icons.c only use the stdatomic macros.
+    extra="-D_Atomic="
+    ;;
+esac
+set -- -nostdinc -isystem /usr/include -isystem /usr/include/x86_64-linux-gnu "$@"
+if [ -n "$gcc_inc" ] && [ -d "$gcc_inc" ]; then
+    set -- -isystem "$gcc_inc" "$@"
+fi
+case " $* " in
+  *host_icons.c*)
+    # The app's Linux desktop glue needs XCB headers. Keep these paths off
+    # external packages so the sandboxed ui package keeps its headless fallback.
+    if [ -d /tmp/opencode/include ]; then
+        set -- -I/tmp/opencode/include "$@"
+    fi
+    ;;
+esac
+if [ -n "$extra" ]; then
+    set -- "$extra" "$@"
+fi
+case " $* " in
+  *" -c "*|*" -E "*|*" -S "*|*" -print-"*|*" -M"*|*" -MM"*)
+    ;;
+  *)
+    if [ -d "$SYSROOT/usr/lib/x86_64-linux-gnu" ]; then
+        set -- "$@" -L"$SYSROOT/usr/lib/x86_64-linux-gnu" \
+            -Wl,-rpath,"$SYSROOT/usr/lib/x86_64-linux-gnu" -Wl,--disable-new-dtags
+    fi
+    ;;
+esac
+exec "$clang" "$@"

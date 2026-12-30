@@ -1,0 +1,163 @@
+namespace donor.vault_tests
+
+priv fn tmp() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix("donor-vault")?
+}
+
+test "identity creates, loads, signs and verifies" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = tmp()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        assert !donor.identity.exists(dir)?
+        let id = donor.identity.load_or_create(dir, "laptop")?
+        assert id.machine_id.starts_with("m_") && id.machine_id.len() == 18
+        assert id.ed25519_pub.len() == 64 && id.ed25519_seed.len() == 64
+        assert donor.identity.exists(dir)?
+        let again = donor.identity.load(dir)?
+        assert again.machine_id == id.machine_id && again.ed25519_pub == id.ed25519_pub
+        let msg = std.bytes.of_str("snapshot-bytes")
+        let sig = donor.identity.sign(id, msg)?
+        assert donor.identity.verify(id.ed25519_pub, msg, sig)
+        assert !donor.identity.verify(id.ed25519_pub, b"other", sig)
+        // Mutating one signature hex digit fails verification.
+        let tail: view str = sig[1..]
+        let bad = if sig.byte(0) == '0' { "1$tail" } else { "0$tail" }
+        assert !donor.identity.verify(id.ed25519_pub, msg, bad)
+    }
+}
+
+test "trust line helpers" {
+    provide { std.sys.Host, std.os.Libc } {
+        let line = donor.identity.trust_line("m_abc", "deadbeef")
+        assert line == "m_abc:deadbeef"
+        let (id, key) = donor.identity.split_trust_line(line) ?? ("", "")
+        assert id == "m_abc" && key == "deadbeef"
+        let keys: Vec<str> = []
+        donor.identity.trust(mut keys, "m_abc", "deadbeef")
+        donor.identity.trust(mut keys, "m_abc", "cafebabe")
+        donor.identity.trust(mut keys, "m_def", "1234")
+        assert keys.len() == 2
+        assert donor.identity.is_trusted(keys, "m_abc", "cafebabe")
+        assert !donor.identity.is_trusted(keys, "m_abc", "deadbeef")
+        assert !donor.identity.is_trusted(keys, "m_zzz", "1234")
+        assert donor.identity.pinned_key(keys, "m_def") == .Some("1234")
+    }
+}
+
+test "vault initializes, unlocks with ML-KEM device key and round-trips credentials" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = tmp()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        assert !donor.vault.exists(dir)?
+        let secrets = donor.model.VaultSecrets {
+            creds: [donor.model.DestinationCreds {
+                name: "cloud"
+                access_key_id: "AKIAEXAMPLE"
+                secret_access_key: "super-secret-value-123"
+            }]
+        }
+        donor.vault.initialize(dir, "m_test", secrets)?
+        assert donor.vault.exists(dir)?
+        let doc = donor.vault.load_doc(dir)?
+        assert doc.version == 1 && doc.algorithm.contains("ML-KEM-768")
+        assert doc.device_ek.len() == 2368 && doc.device_ct.len() == 2176
+        let raw = std.sys.Fs.read_text(donor.vault.vault_path(dir))?
+        assert !raw.contains("super-secret-value-123")
+        assert !raw.contains("AKIAEXAMPLE")
+        // device.key is 4800 hex characters (2400-byte ML-KEM-768 decapsulation key).
+        let dk = std.sys.Fs.read_text(donor.vault.device_key_path(dir))?
+        assert dk.trim().len() == 4800
+        let master = donor.vault.unlock(dir)?
+        assert master.len() == 32
+        let loaded = donor.vault.load_secrets(dir)?
+        assert loaded.creds.len() == 1
+        assert loaded.creds[0].name == "cloud"
+        assert loaded.creds[0].secret_access_key == "super-secret-value-123"
+        assert donor.vault.get_creds(dir, "cloud") == .Some(secrets.creds[0].clone())
+        assert donor.vault.get_creds(dir, "missing") == .None
+        assert !donor.vault.has_passphrase(doc)
+    }
+}
+
+test "vault put_creds updates and adds profiles" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = tmp()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        donor.vault.initialize(dir, "m_test", donor.model.VaultSecrets {})?
+        donor.vault.put_creds(dir, donor.model.DestinationCreds { name: "a", access_key_id: "1", secret_access_key: "s1" })?
+        donor.vault.put_creds(dir, donor.model.DestinationCreds { name: "b", access_key_id: "2", secret_access_key: "s2" })?
+        donor.vault.put_creds(dir, donor.model.DestinationCreds { name: "a", access_key_id: "3", secret_access_key: "s3" })?
+        let s = donor.vault.load_secrets(dir)?
+        assert s.creds.len() == 2
+        assert (donor.vault.get_creds(dir, "a") ?? donor.model.DestinationCreds {}).access_key_id == "3"
+        assert (donor.vault.get_creds(dir, "b") ?? donor.model.DestinationCreds {}).secret_access_key == "s2"
+    }
+}
+
+test "wrong device key or tampered envelope is rejected" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = tmp()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        donor.vault.initialize(dir, "m_test", donor.model.VaultSecrets {})?
+        // Another machine's device key cannot open the envelope.
+        let other = t.join("other")?
+        std.sys.Fs.make_dir_all(other)?
+        let _ = donor.vault.create_device_key(other)?
+        let real_dk = std.sys.Fs.read_text(donor.vault.device_key_path(dir))?
+        std.sys.Fs.write_atomic(donor.vault.device_key_path(dir), std.sys.Fs.read_text(donor.vault.device_key_path(other))?)?
+        let r = try donor.vault.unlock(dir)
+        assert r.is_err()
+        // Restoring the key works; tampering the wrapped key does not.
+        std.sys.Fs.write_atomic(donor.vault.device_key_path(dir), real_dk.clone())?
+        assert (try donor.vault.unlock(dir)).is_ok()
+        let doc = donor.vault.load_doc(dir)?
+        let ct_tail: view str = doc.device_ct[2..]
+        doc.device_ct = "00$ct_tail"
+        std.sys.Fs.write_atomic(donor.vault.vault_path(dir), std.json.encode(doc))?
+        let r2 = try donor.vault.unlock(dir)
+        assert r2.is_err()
+    }
+}
+
+test "passphrase recovery, wrong passphrase and cross-machine import" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = tmp()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("machine-a")?
+        let creds = donor.model.DestinationCreds { name: "r2", access_key_id: "kid", secret_access_key: "r2-secret" }
+        donor.vault.initialize(dir, "m_a", donor.model.VaultSecrets { creds: [creds] })?
+        donor.vault.set_passphrase(dir, "correct horse battery staple")?
+        let doc = donor.vault.load_doc(dir)?
+        assert doc.passphrase.is_some() && donor.vault.has_passphrase(doc)
+        let unlocked = donor.vault.unlock_with_passphrase(dir, "correct horse battery staple")?
+        assert unlocked == donor.vault.unlock(dir)?
+        let wrong = try donor.vault.unlock_with_passphrase(dir, "wrong passphrase")
+        assert wrong.is_err()
+        // Export a recovery kit and import it on machine B, which gets its own device key.
+        let trusted: Vec<str> = [donor.identity.trust_line("m_peer", "abcd")]
+        let kit = donor.vault.export_recovery(dir, "m_a", "pub-a", trusted, "kit-passphrase")?
+        assert kit.trusted_keys.len() == 2
+        assert kit.machine_id == "m_a"
+        let dir_b = t.join("machine-b")?
+        let bad_import = try donor.vault.import_recovery(dir_b, kit, "m_b", "nope")
+        assert bad_import.is_err()
+        assert !donor.vault.exists(dir_b)?
+        donor.vault.import_recovery(dir_b, kit, "m_b", "kit-passphrase")?
+        // Machine B's own device key opens the vault and sees the same credentials.
+        let on_b = donor.vault.load_secrets(dir_b)?
+        assert on_b.creds.len() == 1 && on_b.creds[0].secret_access_key == "r2-secret"
+        assert (donor.vault.unlock(dir_b)?) == (donor.vault.unlock(dir)?)
+        let doc_b = donor.vault.load_doc(dir_b)?
+        assert doc_b.machine_id == "m_b"
+        // The original passphrase no longer opens B's vault (kit passphrase does).
+        assert (try donor.vault.unlock_with_passphrase(dir_b, "correct horse battery staple")).is_err()
+        assert (try donor.vault.unlock_with_passphrase(dir_b, "kit-passphrase")).is_ok()
+        donor.vault.clear_passphrase(dir)?
+        let doc2 = donor.vault.load_doc(dir)?
+        assert !donor.vault.has_passphrase(doc2)
+    }
+}

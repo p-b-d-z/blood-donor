@@ -1,0 +1,172 @@
+/// Machine identity: a random machine id generated at first run and an Ed25519 key pair that
+/// signs snapshots, manifests and promoted datasets.
+namespace donor.identity
+
+@derive(Copy, Eq, Show)
+pub enum IdentityError {
+    Io
+    Malformed
+    Keygen
+}
+
+pub const MACHINE_ID_PREFIX: str = "m_"
+
+/// `<data_dir>/machine.json`.
+pub fn identity_path(dir: str) -> str {
+    std.path.join(dir, "machine.json")
+}
+
+/// Loads the identity generated at first run.
+pub fn load(dir: str) -> donor.model.Identity needs { std.os.Libc, std.sys.Fs } fails { IdentityError } {
+    let path = identity_path(dir)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail .Io,
+        std.Malformed { .. } => fail .Malformed,
+    }
+    let id = std.json.decode<donor.model.Identity>(text) ?? fail .Malformed
+    if id.machine_id.is_empty() || id.ed25519_seed.is_empty() {
+        fail .Malformed
+    }
+    // Repair permissions on installs created before machine.json was restricted to 0600.
+    let _ = donor.secure.restrict_private(identity_path(dir))
+    id
+}
+
+/// Whether an identity file exists.
+pub fn exists(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(identity_path(dir))?
+}
+
+/// Generates and saves a new identity. The machine id has 64 random bits, the seed 256.
+pub fn create(dir: str, name: str) -> donor.model.Identity needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { IdentityError } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail .Io }
+    let id_bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail .Keygen }
+    let seed = std.crypto.ed25519_keygen() catch { std.os.Errno { .. } => fail .Keygen }
+    let pubkey = std.crypto.ed25519_public(seed)
+    let ident = donor.model.Identity {
+        version: 1
+        machine_id: "$MACHINE_ID_PREFIX${std.enc.hex_str(id_bytes)}"
+        name: name.clone()
+        ed25519_pub: std.enc.hex_32(pubkey)
+        ed25519_seed: std.enc.hex_32(seed)
+        created_at: std.sys.Clock.wall().ns
+    }
+    write(dir, ident)?
+    ident
+}
+
+/// Loads the identity, creating it on first run.
+pub fn load_or_create(dir: str, name: str) -> donor.model.Identity needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { IdentityError } {
+    let present = exists(dir) catch { std.sys.IoError { .. } => fail .Io }
+    if present { load(dir)? } else { create(dir, name)? }
+}
+
+/// Saves an identity document.
+pub fn write(dir: str, ident: donor.model.Identity) needs { std.sys.Fs, std.os.Libc } fails { IdentityError } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail .Io }
+    let text = std.json.encode(ident)
+    std.sys.Fs.write_atomic(identity_path(dir), text) catch { std.sys.IoError { .. } => fail .Io }
+    // machine.json holds the Ed25519 signing seed: owner-only.
+    let _ = donor.secure.restrict_private(identity_path(dir))
+}
+
+/// Hex Ed25519 signature over `message`.
+pub fn sign(ident: donor.model.Identity, message: [u8]) -> str fails { IdentityError } {
+    let seed = seed_of(ident)?
+    let sig = std.crypto.ed25519_sign_bytes(seed, message)
+    std.enc.hex_str(sig)
+}
+
+/// Verifies a hex signature against a hex public key and message.
+pub fn verify(pub_hex: str, message: [u8], sig_hex: str) -> bool {
+    let pubkey = hex_to_32(pub_hex) ?? return false
+    let sig = hex_to_64(sig_hex) ?? return false
+    std.crypto.ed25519_verify_bytes(pubkey, message, sig) is .Valid
+}
+
+/// Decodes a 64-character hex string into 32 bytes.
+pub fn hex_to_32(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        let hi = std.enc.hex_nibble(hex.byte(i * 2)) ?? return .None
+        let lo = std.enc.hex_nibble(hex.byte(i * 2 + 1)) ?? return .None
+        out[i] = (hi << 4) | lo
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Decodes a 128-character hex string into 64 bytes.
+pub fn hex_to_64(hex: str) -> Option<[u8; 64]> {
+    if hex.len() != 128 {
+        return .None
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let i: u64 = 0
+    while i < 64 {
+        let hi = std.enc.hex_nibble(hex.byte(i * 2)) ?? return .None
+        let lo = std.enc.hex_nibble(hex.byte(i * 2 + 1)) ?? return .None
+        out[i] = (hi << 4) | lo
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Recovers the 32-byte seed from an identity.
+pub fn seed_of(ident: donor.model.Identity) -> [u8; 32] fails { IdentityError } {
+    hex_to_32(ident.ed25519_seed) ?? fail .Malformed
+}
+
+/// `"<machine_id>:<ed25519_public_hex>"`, the form stored in `trusted_keys`.
+pub fn trust_line(machine_id: str, ed25519_pub: str) -> str {
+    "$machine_id:$ed25519_pub"
+}
+
+/// Splits a trust line into `(machine_id, public_key)`.
+pub fn split_trust_line(line: str) -> Option<(str, str)> {
+    let found = (try line.find(":")).ok() ?? return .None
+    if found == 0 || found + 1 >= line.len() {
+        return .None
+    }
+    let a: view str = line[0..found]
+    let b: view str = line[found + 1..]
+    .Some((a.to_owned(), b.to_owned()))
+}
+
+/// Public key pinned for `machine_id`, if any.
+pub fn pinned_key(trusted_keys: [str], machine_id: str) -> Option<str> {
+    for line in trusted_keys {
+        if split_trust_line(line) is .Some(pair) {
+            if pair.0 == machine_id {
+                return .Some(pair.1.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Whether `trusted_keys` pins `machine_id` to `pub_hex`.
+pub fn is_trusted(trusted_keys: [str], machine_id: str, pub_hex: str) -> bool {
+    if pinned_key(trusted_keys, machine_id) is .Some(p) {
+        return p == pub_hex
+    }
+    false
+}
+
+/// Adds or replaces the pinned key for a machine.
+pub fn trust(mut keys: Vec<str>, machine_id: str, pub_hex: str) {
+    let line = trust_line(machine_id, pub_hex)
+    for i in 0..keys.len() {
+        if split_trust_line(keys[i]) is .Some(pair) {
+            if pair.0 == machine_id {
+                keys[i] = line.clone()
+                return
+            }
+        }
+    }
+    keys.push(line)
+}

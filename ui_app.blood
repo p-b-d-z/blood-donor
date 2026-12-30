@@ -1,0 +1,2069 @@
+/// Blood Donor desktop app: state, actions and window loop. Drawing lives in `ui_draw.blood`.
+namespace donor.ui_app
+
+@derive(Copy, Eq)
+pub enum FolderTarget { Source, Destination, RestoreTarget }
+
+@derive(Copy, Eq)
+pub enum BrowseMode { SyncPath, Folder, ExcludeFolder, ExcludeFile }
+
+pub enum Msg {
+    Nav(u64),
+    WizNext,
+    WizBack,
+    SourceInput(str),
+    SourceAdd,
+    SourceRemove(u64),
+    ExclInput(str),
+    ExclKind(u64),
+    ExclAdd,
+    ExclToggle(u64),
+    ExclRemove(u64),
+    ExclSortToggle,
+    RunPreview,
+    PreviewDrill(str),
+    ModePick(u64),
+    BackupSourceToggle,
+    DestKind(u64),
+    DestField(u64, str),
+    CredField(u64, ui.FieldChange),
+    PassInput(ui.FieldChange),
+    FinishSetup,
+    TestDest,
+    BackupNow,
+    RefreshSnapshots,
+    SyncNow,
+    BrowseOpenSync,
+    BrowseOpenFolder(FolderTarget),
+    BrowseOpenExclusion,
+    BrowseClose,
+    BrowseRoot,
+    BrowseSource(u64),
+    BrowseDir(str),
+    BrowseUp,
+    BrowsePick(str),
+    BrowseFilter(str),
+    BrowseConfirm,
+    SyncAddPreset(str),
+    SyncToggle(u64),
+    SyncPromote(u64),
+    SyncUnpromote(u64),
+    RefreshSyncRows,
+    PickMachine(u64),
+    PickSnapshot(str),
+    TargetInput(str),
+    OnlyInput(str),
+    OptOverwrite,
+    OptWithRoot,
+    RestoreNow,
+    TrustMachine(str),
+    NameInput(str),
+    SaveName,
+    SaveDestination,
+    TestDestination,
+    SetPassphrase,
+    ClearPassphrase,
+    ExportKit,
+    RecoveryOpen,
+    RecoveryClose,
+    RecoveryCodeInput(ui.FieldChange),
+    RecoveryPassInput(ui.FieldChange),
+    RecoveryField(u64, str),
+    RecoverySecretField(u64, ui.FieldChange),
+    ToggleSecret(u64),
+    RecoveryScanCamera,
+    RecoveryManualToggle,
+    RecoveryImport,
+    BackupSchedPick(u64),
+    SyncFreqPick(u64),
+    SchedIntervalInput(str),
+    SchedIntervalApply,
+    NightlyTimeInput(str),
+    NightlyTimeApply,
+    SyncDelayInput(str),
+    SyncPollInput(str),
+    SyncReconcileInput(str),
+    SyncTimingApply,
+    RefreshDaemon,
+    InstallService,
+    StartService,
+    StopService,
+    NoticeTimeout(u64),
+}
+
+@derive(Copy, Eq)
+pub enum Page {
+    Wizard
+    Backup
+    Sync
+    Restore
+    Settings
+}
+
+/// Rasterized Blood Icons, uploaded once when the window opens.
+pub struct IconSet {
+    pub brand: ui.ImageId = ui.ImageId.none()
+    pub nav_backup: ui.ImageId = ui.ImageId.none()
+    pub nav_sync: ui.ImageId = ui.ImageId.none()
+    pub nav_restore: ui.ImageId = ui.ImageId.none()
+    pub nav_settings: ui.ImageId = ui.ImageId.none()
+    pub nav_backup_on: ui.ImageId = ui.ImageId.none()
+    pub nav_sync_on: ui.ImageId = ui.ImageId.none()
+    pub nav_restore_on: ui.ImageId = ui.ImageId.none()
+    pub nav_settings_on: ui.ImageId = ui.ImageId.none()
+    pub folder: ui.ImageId = ui.ImageId.none()
+    pub folder_open: ui.ImageId = ui.ImageId.none()
+    pub file: ui.ImageId = ui.ImageId.none()
+    pub shield: ui.ImageId = ui.ImageId.none()
+    pub key: ui.ImageId = ui.ImageId.none()
+    pub drive: ui.ImageId = ui.ImageId.none()
+    pub laptop: ui.ImageId = ui.ImageId.none()
+    pub plus: ui.ImageId = ui.ImageId.none()
+    pub save_plus: ui.ImageId = ui.ImageId.none()
+    pub save_check: ui.ImageId = ui.ImageId.none()
+    pub x: ui.ImageId = ui.ImageId.none()
+    pub play: ui.ImageId = ui.ImageId.none()
+    pub circle_play: ui.ImageId = ui.ImageId.none()
+    pub download: ui.ImageId = ui.ImageId.none()
+    pub upload: ui.ImageId = ui.ImageId.none()
+    pub lock: ui.ImageId = ui.ImageId.none()
+    pub eye: ui.ImageId = ui.ImageId.none()
+    pub eye_off: ui.ImageId = ui.ImageId.none()
+    pub alert: ui.ImageId = ui.ImageId.none()
+    pub check: ui.ImageId = ui.ImageId.none()
+    pub arrow_right: ui.ImageId = ui.ImageId.none()
+    pub arrow_left: ui.ImageId = ui.ImageId.none()
+    pub arrow_big_left: ui.ImageId = ui.ImageId.none()
+    pub arrow_big_right: ui.ImageId = ui.ImageId.none()
+    pub trash: ui.ImageId = ui.ImageId.none()
+    pub cloud: ui.ImageId = ui.ImageId.none()
+    pub server: ui.ImageId = ui.ImageId.none()
+    pub database: ui.ImageId = ui.ImageId.none()
+    pub sparkles: ui.ImageId = ui.ImageId.none()
+    pub zap: ui.ImageId = ui.ImageId.none()
+    pub refresh: ui.ImageId = ui.ImageId.none()
+    pub merge: ui.ImageId = ui.ImageId.none()
+    pub heart: ui.ImageId = ui.ImageId.none()
+    pub search: ui.ImageId = ui.ImageId.none()
+    pub arrow_up: ui.ImageId = ui.ImageId.none()
+    pub home: ui.ImageId = ui.ImageId.none()
+}
+
+@derive(Eq)
+pub struct BrowseEntry {
+    pub name: str = ""
+    pub rel: str = ""
+    pub path: str = ""
+    pub is_dir: bool = false
+    pub size: u64 = 0
+}
+
+pub struct BrowseCrumb {
+    pub label: str = ""
+    pub rel: str = ""
+}
+
+@derive(Eq)
+pub struct SyncRow {
+    pub key: str = ""
+    pub is_dir: bool = false
+    pub size: u64 = 0
+    pub enabled: bool = false
+    pub active: bool = false
+    pub conflicted: bool = false
+    pub suggestion: bool = false
+}
+
+@derive(Eq)
+pub struct PreviewData {
+    pub files: u64 = 0
+    pub dirs: u64 = 0
+    pub symlinks: u64 = 0
+    pub bytes: u64 = 0
+    pub excluded_files: u64 = 0
+    pub excluded_dirs: u64 = 0
+    pub excluded_bytes: u64 = 0
+    pub skipped_internal: u64 = 0
+    pub listings: Vec<donor.scan.FolderListing> = []
+    pub hits: Vec<donor.scan.RuleHit> = []
+    pub errors: Vec<str> = []
+}
+
+pub const SECRET_ACCESS: u64 = 0
+pub const SECRET_KEY: u64 = 1
+pub const SECRET_PASS: u64 = 2
+pub const SECRET_RECOVERY_CODE: u64 = 3
+pub const SECRET_RECOVERY_PASS: u64 = 4
+pub const SECRET_WRAPPED: u64 = 5
+pub const SECRET_SECRETS_NONCE: u64 = 6
+pub const SECRET_SECRETS: u64 = 7
+
+/// Owns the displayed editor state for one masked credential field.
+/// `field.value` is masked unless `shown` is explicitly enabled.
+pub struct SecretField {
+    pub field: ui.TextField = ui.TextField {}
+    pub shown: bool = false
+}
+
+pub struct App {
+    pub page: Page = Page.Backup
+    pub page_ix: u64 = 0
+    pub wizard_step: u64 = 0
+    pub data_dir: str = ""
+    pub cfg: donor.model.MachineConfig = donor.model.MachineConfig {}
+    pub ident: donor.model.Identity = donor.model.Identity {}
+    pub has_vault: bool = false
+    pub has_passphrase: bool = false
+    pub font_ok: bool = false
+    pub icons: IconSet = IconSet {}
+    // inputs
+    pub src_input: str = ""
+    pub excl_kind: u64 = 0
+    pub excl_input: str = ""
+    pub excl_sort: u64 = 0
+    pub dest_kind_ix: u64 = 0
+    pub f_endpoint: str = ""
+    pub f_bucket: str = ""
+    pub f_region: str = "us-east-1"
+    pub f_account: str = ""
+    pub f_role: str = ""
+    pub f_external: str = ""
+    pub f_prefix: str = ""
+    pub f_access: str = ""
+    pub f_secret: str = ""
+    pub f_pass: str = ""
+    pub sec_access: SecretField = SecretField {}
+    pub sec_secret: SecretField = SecretField {}
+    pub sec_pass: SecretField = SecretField {}
+    pub sec_recovery_code: SecretField = SecretField {}
+    pub sec_recovery_pass: SecretField = SecretField {}
+    pub sec_wrapped: SecretField = SecretField {}
+    pub sec_secrets_nonce: SecretField = SecretField {}
+    pub sec_secrets: SecretField = SecretField {}
+    pub recovery_open: bool = false
+    pub recovery_manual: bool = false
+    pub recovery_code: str = ""
+    pub recovery_pass: str = ""
+    pub r_machine_id: str = ""
+    pub r_ed25519_pub: str = ""
+    pub r_trusted: str = ""
+    pub r_salt: str = ""
+    pub r_nonce: str = ""
+    pub r_wrapped: str = ""
+    pub r_mem: str = "65536"
+    pub r_iter: str = "3"
+    pub r_par: str = "1"
+    pub r_secrets_nonce: str = ""
+    pub r_secrets: str = ""
+    pub f_name: str = ""
+    pub f_target: str = ""
+    pub f_only: str = ""
+    // automation / daemon
+    pub daemon_status: donor.daemon.DaemonStatus = donor.daemon.DaemonStatus {}
+    pub daemon_live: bool = false
+    pub service_active: str = ""
+    pub f_sched_interval: str = "5"
+    pub f_nightly_time: str = "02:00"
+    pub f_sync_delay: str = "30"
+    pub f_sync_poll: str = "5"
+    pub f_sync_reconcile: str = "60"
+    // preview
+    pub has_preview: bool = false
+    pub preview: PreviewData = PreviewData {}
+    pub preview_path: str = ""
+    // results
+    pub snapshots: Vec<donor.dispatch.MachineEntry> = []
+    pub sync_rows: Vec<SyncRow> = []
+    pub backup_report: Option<donor.backup.BackupReport> = .None
+    pub sync_report: Option<donor.sync.SyncReport> = .None
+    pub restore_report: Option<donor.restore.RestoreReport> = .None
+    pub notice: str = ""
+    pub notice_kind: u8 = 0
+    pub notice_seq: u64 = 0
+    pub notice_timer_seq: u64 = 0
+    pub selected_machine: str = ""
+    pub selected_snapshot: str = ""
+    pub restore_overwrite: bool = true
+    pub restore_with_root: bool = false
+    pub conflict_count: u64 = 0
+    // In-app file browser: sync paths over configured sources, or an absolute folder picker.
+    pub browser_open: bool = false
+    pub browser_mode: BrowseMode = BrowseMode.SyncPath
+    pub browser_folder_target: FolderTarget = FolderTarget.Source
+    pub browser_source: str = ""
+    pub browser_rel: str = ""
+    pub browser_dir: str = ""
+    pub browser_home: str = ""
+    pub browser_selected: str = ""
+    pub browser_filter: str = ""
+    pub browser_error: str = ""
+    pub browser_entries: Vec<BrowseEntry> = []
+}
+
+// ── small helpers ────────────────────────────────────────────────────────────
+
+fn kind_of_ix(ix: u64) -> donor.model.DestinationKind {
+    match ix {
+        1 => .CloudflareR2,
+        2 => .AwsIam,
+        3 => .AwsAssumeRole,
+        4 => .LocalFolder,
+        _ => .S3Compatible,
+    }
+}
+
+fn ix_of_kind(k: donor.model.DestinationKind) -> u64 {
+    match k {
+        .S3Compatible => 0,
+        .CloudflareR2 => 1,
+        .AwsIam => 2,
+        .AwsAssumeRole => 3,
+        .LocalFolder => 4,
+    }
+}
+
+pub fn mode_of_ix(ix: u64) -> donor.model.MachineMode {
+    match ix {
+        1 => .Sync,
+        2 => .Restore,
+        _ => .Backup,
+    }
+}
+
+pub fn backup_mode_of_ix(ix: u64) -> donor.model.BackupScheduleMode {
+    match ix {
+        1 => .Continuous,
+        2 => .Every,
+        3 => .Hourly,
+        4 => .Nightly,
+        _ => .Manual,
+    }
+}
+
+pub fn backup_mode_ix(m: donor.model.BackupScheduleMode) -> u64 {
+    match m {
+        .Manual => 0,
+        .Continuous => 1,
+        .Every => 2,
+        .Hourly => 3,
+        .Nightly => 4,
+    }
+}
+
+pub fn sync_freq_of_ix(ix: u64) -> donor.model.SyncFrequency {
+    match ix {
+        1 => .Immediate,
+        2 => .Delayed,
+        _ => .Manual,
+    }
+}
+
+pub fn sync_freq_ix(f: donor.model.SyncFrequency) -> u64 {
+    match f {
+        .Manual => 0,
+        .Immediate => 1,
+        .Delayed => 2,
+    }
+}
+
+pub fn load_sched_fields(mut app: App) {
+    app.f_sched_interval = "${app.cfg.schedule.backup.interval_minutes}"
+    app.f_nightly_time = donor.schedule.format_hhmm(app.cfg.schedule.backup.nightly_hour, app.cfg.schedule.backup.nightly_minute)
+    app.f_sync_delay = "${if app.cfg.schedule.sync.delay_secs < 1 { 1 } else { app.cfg.schedule.sync.delay_secs }}"
+    app.f_sync_poll = "${donor.schedule.sync_poll_secs(app.cfg.schedule.sync)}"
+    app.f_sync_reconcile = "${donor.schedule.sync_reconcile_secs(app.cfg.schedule.sync)}"
+}
+
+pub fn refresh_daemon_view(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let st = donor.daemon.load_status(app.data_dir)
+    app.daemon_live = st.running && donor.daemon.pid_alive(st.pid)
+    app.daemon_status = st
+    let unit = donor.service.unit_path()
+    let installed = std.sys.Fs.exists(unit) catch { _ => false }
+    app.service_active = if installed { donor.service.active_state() } else { "not installed".clone() }
+}
+
+fn dest_from_fields(app: App) -> donor.model.Destination {
+    donor.model.Destination {
+        name: "default"
+        kind: kind_of_ix(app.dest_kind_ix)
+        bucket: app.f_bucket.trim().clone()
+        aws_region: if app.f_region.trim().is_empty() { "us-east-1" } else { app.f_region.trim().clone() }
+        endpoint: app.f_endpoint.trim().clone()
+        path_style: true
+        account_id: app.f_account.trim().clone()
+        role_arn: app.f_role.trim().clone()
+        external_id: app.f_external.trim().clone()
+        session_name: "blood-donor"
+        prefix: app.f_prefix.trim().clone()
+    }
+}
+
+fn load_dest_fields(mut app: App) {
+    let d = app.cfg.destination
+    app.dest_kind_ix = ix_of_kind(d.kind)
+    app.f_endpoint = d.endpoint.clone()
+    app.f_bucket = d.bucket.clone()
+    app.f_region = if d.aws_region.is_empty() { "us-east-1" } else { d.aws_region.clone() }
+    app.f_account = d.account_id.clone()
+    app.f_role = d.role_arn.clone()
+    app.f_external = d.external_id.clone()
+    app.f_prefix = d.prefix.clone()
+}
+
+const NOTICE_TOAST_DELAY_MS: i64 = 5000i64
+
+fn set_notice(mut app: App, kind: u8, text: str) {
+    app.notice = text.clone()
+    app.notice_kind = kind
+    app.notice_seq += 1u64
+}
+
+fn clear_notice(mut app: App) {
+    app.notice = ""
+    app.notice_kind = 0
+    app.notice_seq += 1u64
+}
+
+// ── masked credential fields ─────────────────────────────────────────────────
+
+fn char_offsets(s: str) -> Vec<u64> {
+    let offs: Vec<u64> = Vec.new()
+    let at = 0u64
+    while at < s.len {
+        offs.push(at)
+        let c = std.text.decode_char(s, at)
+        at += c.len
+    }
+    offs.push(at)
+    offs
+}
+
+fn char_index_at_byte(offs: [u64], byte_at: u64) -> u64 {
+    let idx = 0u64
+    while idx + 1u64 < offs.len() && offs[idx + 1u64] <= byte_at {
+        idx += 1u64
+    }
+    idx
+}
+
+/// One bullet per Unicode scalar, so caret and selection offsets map 1:1 to characters.
+pub fn mask_secret(value: str) -> str {
+    let out = ""
+    let at = 0u64
+    while at < value.len {
+        let c = std.text.decode_char(value, at)
+        at += c.len
+        out.push("•")
+    }
+    out
+}
+
+pub fn secret_display(value: str, shown: bool) -> str {
+    if shown { value.clone() } else { mask_secret(value) }
+}
+
+/// Recover the real value from an edit made against its masked display.
+/// Common prefix/suffix bullets cancel out; the changed middle is the raw edit text.
+pub fn apply_secret_edit(actual: str, new_display: str) -> str {
+    let old_mask = mask_secret(actual)
+    if std.bytes.eq(old_mask, new_display) {
+        return actual.clone()
+    }
+    let old_offs = char_offsets(old_mask)
+    let new_offs = char_offsets(new_display)
+    let act_offs = char_offsets(actual)
+    let old_n = old_offs.len() - 1u64
+    let new_n = new_offs.len() - 1u64
+    let act_n = act_offs.len() - 1u64
+    let pre = 0u64
+    while pre < old_n && pre < new_n {
+        let oc = std.text.decode_char(old_mask, old_offs[pre])
+        let nc = std.text.decode_char(new_display, new_offs[pre])
+        if oc.c != nc.c { break }
+        pre += 1u64
+    }
+    let suf = 0u64
+    let old_left = old_n - pre
+    let new_left = new_n - pre
+    while suf < old_left && suf < new_left {
+        let oc = std.text.decode_char(old_mask, old_offs[old_n - 1u64 - suf])
+        let nc = std.text.decode_char(new_display, new_offs[new_n - 1u64 - suf])
+        if oc.c != nc.c { break }
+        suf += 1u64
+    }
+    let a_pre = if pre > act_n { act_n } else { pre }
+    let old_end = old_n - suf
+    let a_end = if old_end > act_n { act_n } else { old_end }
+    let prefix = actual[0..act_offs[a_pre]].clone()
+    let suffix = actual[act_offs[a_end]..].clone()
+    let inserted = new_display[new_offs[pre]..new_offs[new_n - suf]].clone()
+    let out = "$prefix$inserted$suffix"
+    out
+}
+
+/// Apply one field edit to a secret field. Hidden fields never retain raw text or raw undo history.
+pub fn secret_apply_change(actual: str, mut st: SecretField, move change: ui.FieldChange) -> str {
+    let _ = st.field.apply_change(change)
+    if st.shown {
+        return st.field.value.clone()
+    }
+    let temp = st.field.value.clone()
+    let next = apply_secret_edit(actual, temp.clone())
+    let masked = mask_secret(next.clone())
+    let old_offs = char_offsets(temp)
+    let anchor_chars = char_index_at_byte(old_offs, st.field.selection.anchor)
+    let caret_chars = char_index_at_byte(old_offs, st.field.selection.caret)
+    st.field.value = masked.clone()
+    st.field.line.dirty = true
+    st.field.unmark()
+    let new_offs = char_offsets(masked)
+    let max_chars = new_offs.len() - 1u64
+    let anchor_ix = if anchor_chars > max_chars { max_chars } else { anchor_chars }
+    let caret_ix = if caret_chars > max_chars { max_chars } else { caret_chars }
+    st.field.select(new_offs[anchor_ix], new_offs[caret_ix])
+    next
+}
+
+pub fn toggle_secret_field(actual: str, mut st: SecretField) {
+    st.shown = !st.shown
+    let display = if st.shown { actual } else { mask_secret(actual) }
+    st.field.set(display)
+}
+
+pub fn hide_secret_field(actual: str, mut st: SecretField) {
+    st.shown = false
+    st.field.set(mask_secret(actual))
+}
+
+pub fn clear_secret_field(mut st: SecretField) {
+    st.shown = false
+    st.field.set("")
+}
+
+fn hide_all_secret_fields(mut app: App) {
+    hide_secret_field(app.f_access.clone(), mut app.sec_access)
+    hide_secret_field(app.f_secret.clone(), mut app.sec_secret)
+    hide_secret_field(app.f_pass.clone(), mut app.sec_pass)
+    hide_secret_field(app.recovery_code.clone(), mut app.sec_recovery_code)
+    hide_secret_field(app.recovery_pass.clone(), mut app.sec_recovery_pass)
+    hide_secret_field(app.r_wrapped.clone(), mut app.sec_wrapped)
+    hide_secret_field(app.r_secrets_nonce.clone(), mut app.sec_secrets_nonce)
+    hide_secret_field(app.r_secrets.clone(), mut app.sec_secrets)
+}
+
+fn toggle_secret(mut app: App, id: u64) {
+    if id == SECRET_ACCESS {
+        toggle_secret_field(app.f_access.clone(), mut app.sec_access)
+    } else if id == SECRET_KEY {
+        toggle_secret_field(app.f_secret.clone(), mut app.sec_secret)
+    } else if id == SECRET_PASS {
+        toggle_secret_field(app.f_pass.clone(), mut app.sec_pass)
+    } else if id == SECRET_RECOVERY_CODE {
+        toggle_secret_field(app.recovery_code.clone(), mut app.sec_recovery_code)
+    } else if id == SECRET_RECOVERY_PASS {
+        toggle_secret_field(app.recovery_pass.clone(), mut app.sec_recovery_pass)
+    } else if id == SECRET_WRAPPED {
+        toggle_secret_field(app.r_wrapped.clone(), mut app.sec_wrapped)
+    } else if id == SECRET_SECRETS_NONCE {
+        toggle_secret_field(app.r_secrets_nonce.clone(), mut app.sec_secrets_nonce)
+    } else if id == SECRET_SECRETS {
+        toggle_secret_field(app.r_secrets.clone(), mut app.sec_secrets)
+    }
+}
+
+/// Schedules auto-dismiss for a newly shown notice. Repeated calls for the same notice are no-ops,
+/// and stale timeout messages are ignored by sequence number in `handle`.
+pub fn arm_notice_timer(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if app.notice.is_empty() {
+        app.notice_timer_seq = app.notice_seq
+        return
+    }
+    if app.notice_timer_seq == app.notice_seq {
+        return
+    }
+    app.notice_timer_seq = app.notice_seq
+    cmds.after(std.time.millis(NOTICE_TOAST_DELAY_MS), Msg.NoticeTimeout(app.notice_seq))
+}
+
+fn refresh_vault_flags(mut app: App) needs { std.os.Libc, std.sys.Host } {
+    app.has_vault = donor.vault.exists(app.data_dir) catch { _ => false }
+    let has_p = false
+    if app.has_vault {
+        let doc_opt: Option<donor.model.VaultDoc> = try { .Some(donor.vault.load_doc(app.data_dir)?) } catch { _ => .None }
+        if doc_opt is .Some(doc) {
+            has_p = doc.passphrase is .Some(_)
+        }
+    }
+    app.has_passphrase = has_p
+}
+
+fn persist(mut app: App) -> bool needs { std.sys.Host } {
+    app.cfg.wizard_step = app.wizard_step
+    donor.config.save(app.data_dir, app.cfg) catch {
+        _ => {
+            set_notice(mut app, 2, "Cannot save config")
+            return false
+        }
+    }
+    true
+}
+
+/// While onboarding, keep the non-secret destination draft on disk as it is edited.
+fn save_dest_draft(mut app: App) needs { std.sys.Host } {
+    if !app.cfg.onboarded {
+        app.cfg.destination = dest_from_fields(app)
+        let _ = persist(mut app)
+    }
+}
+
+/// Recomputes the wizard preview from the current sources and exclusion rules.
+fn compute_preview(mut app: App) needs { std.sys.Fs } {
+    let res = donor.scan.scan(app.cfg, app.data_dir, 14)
+    let data = PreviewData {
+        files: res.stats.files
+        dirs: res.stats.dirs
+        symlinks: res.stats.symlinks
+        bytes: res.stats.bytes
+        excluded_files: res.stats.excluded_files
+        excluded_dirs: res.stats.excluded_dirs
+        excluded_bytes: res.stats.excluded_bytes
+        skipped_internal: res.stats.skipped_internal
+        listings: donor.scan.folder_listings(res)
+        hits: donor.scan.rule_hits(res, app.cfg.exclusions)
+        errors: res.errors.clone()
+    }
+    app.preview = data
+    app.preview_path = ""
+    app.has_preview = true
+}
+
+fn creds_from_fields(app: App) -> donor.model.DestinationCreds {
+    donor.model.DestinationCreds {
+        name: "default"
+        access_key_id: app.f_access.trim().clone()
+        secret_access_key: app.f_secret.clone()
+        session_token: ""
+    }
+}
+
+fn has_enterable_creds(app: App) -> bool {
+    !app.f_access.trim().is_empty() && !app.f_secret.is_empty()
+}
+
+/// Validates the destination editor fields and returns "" or an error message.
+fn validate_dest(app: App) -> str {
+    let kind = kind_of_ix(app.dest_kind_ix)
+    match kind {
+        .LocalFolder => {
+            if app.f_prefix.trim().is_empty() && app.f_endpoint.trim().is_empty() {
+                return "Enter the local folder path"
+            }
+            ""
+        }
+        .S3Compatible => {
+            if app.f_endpoint.trim().is_empty() {
+                return "Enter the S3-compatible endpoint URL"
+            }
+            if app.f_bucket.trim().is_empty() {
+                return "Enter the bucket name"
+            }
+            if !has_enterable_creds(app) && !app.has_vault {
+                return "Enter the access key and secret key"
+            }
+            ""
+        }
+        .CloudflareR2 => {
+            if app.f_account.trim().is_empty() && app.f_endpoint.trim().is_empty() {
+                return "Enter the Cloudflare account ID"
+            }
+            if app.f_bucket.trim().is_empty() {
+                return "Enter the R2 bucket name"
+            }
+            if !has_enterable_creds(app) && !app.has_vault {
+                return "Enter the R2 access key and secret key"
+            }
+            ""
+        }
+        .AwsIam => {
+            if app.f_bucket.trim().is_empty() {
+                return "Enter the S3 bucket name"
+            }
+            if !has_enterable_creds(app) && !app.has_vault {
+                return "Enter the IAM access key and secret key"
+            }
+            ""
+        }
+        .AwsAssumeRole => {
+            if app.f_bucket.trim().is_empty() {
+                return "Enter the S3 bucket name"
+            }
+            if app.f_role.trim().is_empty() {
+                return "Enter the role ARN to assume"
+            }
+            if !has_enterable_creds(app) && !app.has_vault {
+                return "Enter the base access key and secret key"
+            }
+            ""
+        }
+    }
+}
+
+/// Saves the destination fields into the config and vault (initializing the vault on first run).
+fn commit_destination(mut app: App) -> bool needs { std.os.Libc, std.sys.Host } {
+    app.cfg.destination = dest_from_fields(app)
+    let creds = creds_from_fields(app)
+    if !app.has_vault {
+        let secrets = donor.model.VaultSecrets { creds: [creds.clone()] }
+        donor.vault.initialize(app.data_dir, app.ident.machine_id, secrets) catch {
+            _ => {
+                set_notice(mut app, 2, "Cannot initialize vault")
+                return false
+            }
+        }
+        app.has_vault = true
+    } else if !creds.access_key_id.is_empty() || !creds.secret_access_key.is_empty() {
+        donor.vault.put_creds(app.data_dir, creds) catch {
+            _ => {
+                set_notice(mut app, 2, "Cannot store credentials")
+                return false
+            }
+        }
+    }
+    refresh_vault_flags(mut app)
+    persist(mut app)
+}
+
+// ── data refresh from the destination ────────────────────────────────────────
+
+fn refresh_snapshots(mut app: App) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    let (ok, entries, msg) = donor.dispatch.machines(app.data_dir, app.cfg, app.ident)
+    if !ok {
+        set_notice(mut app, 2, msg)
+        return
+    }
+    app.snapshots = entries
+    // Keep the machine selection valid.
+    let found = false
+    for e in app.snapshots {
+        if e.machine_id == app.selected_machine {
+            found = true
+        }
+    }
+    if !found {
+        app.selected_machine = app.cfg.machine_id.clone()
+        app.selected_snapshot = ""
+    }
+    // Auto-select the newest snapshot of the selected machine when none is chosen.
+    if app.selected_snapshot.is_empty() {
+        for e in app.snapshots {
+            if e.machine_id == app.selected_machine && e.snapshots.len() > 0 {
+                app.selected_snapshot = e.snapshots[0].id.clone()
+            }
+        }
+    }
+}
+
+// ── sync path browser ────────────────────────────────────────────────────────
+
+pub fn browser_filter_query(filter: str) -> str {
+    std.text.lower(filter.trim())
+}
+
+pub fn browser_name_matches(name: str, query: str) -> bool {
+    if query.len() == 0u64 { return true }
+    std.text.lower(name).contains(query)
+}
+
+pub fn browser_source_rooted(app: App) -> bool {
+    app.browser_mode != .Folder
+}
+
+pub fn browser_visible_count(app: App, query: str) -> u64 {
+    let count = 0u64
+    if browser_source_rooted(app) && app.browser_source.is_empty() {
+        for s in app.cfg.sources {
+            if browser_name_matches(s.label, query) { count += 1u64 }
+        }
+        return count
+    }
+    for e in app.browser_entries {
+        if browser_name_matches(e.name, query) { count += 1u64 }
+    }
+    count
+}
+
+pub fn browser_target_key(app: App) -> str {
+    if app.browser_mode != .SyncPath || app.browser_source.is_empty() { return "" }
+    let rel = if app.browser_selected.is_empty() { app.browser_rel.clone() } else { app.browser_selected.clone() }
+    if rel.is_empty() { "${app.browser_source}/." } else { "${app.browser_source}/$rel" }
+}
+
+fn trim_dir_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == '/' { end -= 1u64 }
+    p[0..end].clone()
+}
+
+pub fn browser_crumbs(app: App) -> Vec<BrowseCrumb> {
+    let out: Vec<BrowseCrumb> = []
+    if app.browser_mode == .Folder {
+        let d = trim_dir_slash(if app.browser_dir.is_empty() { "/" } else { app.browser_dir.clone() })
+        let h = trim_dir_slash(if app.browser_home.is_empty() { "/" } else { app.browser_home.clone() })
+        let in_home = h.len() > 0u64 && h != "/"
+            && (d == h || (d.len() > h.len() && d.starts_with(h) && d.byte(h.len()) == '/'))
+        let base = ""
+        let start = 0u64
+        if in_home {
+            out.push(BrowseCrumb { label: "Home", rel: h.clone() })
+            base = h.clone()
+            start = if d == h { d.len() } else { h.len() + 1u64 }
+        } else if d.starts_with("/") {
+            out.push(BrowseCrumb { label: "/", rel: "/" })
+            base = "/"
+            start = if d == "/" { d.len() } else { 1u64 }
+        }
+        let acc = base.clone()
+        let seg_start = start
+        for i in start..=d.len() {
+            if i == d.len() || d.byte(i) == '/' {
+                if i > seg_start {
+                    let seg = d[seg_start..i].clone()
+                    acc = if acc == "/" { "/$seg" } else if acc.is_empty() { seg.clone() } else { "$acc/$seg" }
+                    out.push(BrowseCrumb { label: seg, rel: acc.clone() })
+                }
+                seg_start = i + 1u64
+            }
+        }
+        return out
+    }
+    if app.browser_source.is_empty() { return out }
+    out.push(BrowseCrumb { label: app.browser_source.clone(), rel: "" })
+    let rel = app.browser_rel.clone()
+    let acc = ""
+    let start = 0u64
+    for i in 0..=rel.len() {
+        if i == rel.len() || rel.byte(i) == '/' {
+            if i > start {
+                let seg = rel[start..i].clone()
+                acc = if acc.is_empty() { seg.clone() } else { "$acc/$seg" }
+                out.push(BrowseCrumb { label: seg, rel: acc.clone() })
+            }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+fn rel_parent(rel: str) -> str {
+    let cut: i64 = -1
+    for i in 0..rel.len() {
+        if rel.byte(i) == '/' { cut = i.to_i64() }
+    }
+    if cut < 0 { return "" }
+    rel[0..cut.to_u64()].clone()
+}
+
+fn source_path(app: App, label: str) -> str {
+    for s in app.cfg.sources {
+        if s.label == label { return std.path.normalize(s.path) }
+    }
+    ""
+}
+
+fn sync_browser_reload(mut app: App) needs { std.sys.Fs } {
+    let entries: Vec<BrowseEntry> = []
+    app.browser_entries = entries
+    app.browser_error = ""
+    if app.browser_source.is_empty() { return }
+    let root = source_path(app, app.browser_source.clone())
+    if root.is_empty() {
+        app.browser_error = "That source folder is no longer configured."
+        return
+    }
+    let abs_dir = if app.browser_rel.is_empty() { root } else { std.path.join(root, app.browser_rel.clone()) }
+    let listed = std.sys.Fs.list(abs_dir.clone()) catch {
+        std.sys.IoError { .. } => {
+            app.browser_error = "Cannot open that folder."
+            return
+        }
+    }
+    let show_hidden = app.browser_mode != .SyncPath
+    let show_files = app.browser_mode != .ExcludeFolder
+    let entries: Vec<BrowseEntry> = []
+    for e in listed {
+        let name = e.name.clone()
+        let abs = std.path.join(abs_dir.clone(), name.clone())
+        let skip = (name.starts_with(".") && !show_hidden) || (!app.data_dir.is_empty() && donor.util.is_under(abs.clone(), std.path.normalize(app.data_dir.clone())))
+        if !skip {
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs.clone())?) } catch { std.sys.IoError { .. } => .None }
+            if st_opt is .Some(st) {
+                let is_dir = st.kind == .Dir
+                if is_dir || show_files {
+                    let rel = if app.browser_rel.is_empty() { name.clone() } else { "${app.browser_rel}/$name" }
+                    entries.push(BrowseEntry {
+                        name
+                        rel
+                        path: abs
+                        is_dir
+                        size: if is_dir { 0u64 } else { st.len }
+                    })
+                }
+            }
+        }
+    }
+    entries.sort_by(|a: BrowseEntry, b: BrowseEntry| -> std.Ordering {
+        if a.is_dir != b.is_dir {
+            if a.is_dir { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            a.name.cmp(b.name)
+        }
+    })
+    app.browser_entries = entries
+}
+
+fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    st.kind == .Dir
+}
+
+fn expand_folder_input(raw: str) -> str needs { std.sys.Env } {
+    let p = raw.trim().clone()
+    let home = donor.util.home_dir()
+    if p == "~" { return home }
+    if p.starts_with("~/") { return std.path.join(home, p[2..].clone()) }
+    p
+}
+
+fn folder_start_dir(app: App, target: FolderTarget) -> str needs { std.sys.Env, std.sys.Fs } {
+    let raw = match target {
+        .Source => app.src_input.trim().clone(),
+        .Destination => app.f_prefix.trim().clone(),
+        .RestoreTarget => app.f_target.trim().clone(),
+    }
+    let home = donor.util.home_dir()
+    let picked = if raw.is_empty() { home.clone() } else { expand_folder_input(raw.clone()) }
+    let norm = std.path.normalize(picked)
+    if dir_exists(norm.clone()) { return norm }
+    let parent = std.path.parent(norm.clone()) ?? ""
+    if !parent.is_empty() && parent != norm && dir_exists(parent.clone()) { return parent }
+    if dir_exists(home.clone()) { return home }
+    "/".clone()
+}
+
+fn folder_browser_reload(mut app: App) needs { std.sys.Fs } {
+    let entries: Vec<BrowseEntry> = []
+    app.browser_entries = entries
+    app.browser_error = ""
+    let dir = trim_dir_slash(if app.browser_dir.is_empty() { "/" } else { app.browser_dir.clone() })
+    app.browser_dir = dir.clone()
+    let listed = std.sys.Fs.list(dir.clone()) catch {
+        std.sys.IoError { .. } => {
+            app.browser_error = "Cannot open that folder."
+            return
+        }
+    }
+    let entries: Vec<BrowseEntry> = []
+    for e in listed {
+        let name = e.name.clone()
+        let abs = std.path.join(dir.clone(), name.clone())
+        if !name.starts_with(".") {
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs.clone())?) } catch { std.sys.IoError { .. } => .None }
+            if st_opt is .Some(st) {
+                if st.kind == .Dir {
+                    entries.push(BrowseEntry { name, rel: "", path: abs, is_dir: true, size: 0u64 })
+                }
+            }
+        }
+    }
+    entries.sort_by(|a: BrowseEntry, b: BrowseEntry| -> std.Ordering { a.name.cmp(b.name) })
+    app.browser_entries = entries
+}
+
+fn open_sync_browser(mut app: App) {
+    app.browser_open = true
+    app.browser_mode = .SyncPath
+    app.browser_source = ""
+    app.browser_rel = ""
+    app.browser_dir = ""
+    app.browser_home = ""
+    app.browser_selected = ""
+    app.browser_filter = ""
+    app.browser_error = ""
+    app.browser_entries = []
+}
+
+fn open_folder_browser(mut app: App, target: FolderTarget) needs { std.sys.Env, std.sys.Fs } {
+    app.browser_open = true
+    app.browser_mode = .Folder
+    app.browser_folder_target = target
+    app.browser_source = ""
+    app.browser_rel = ""
+    app.browser_home = donor.util.home_dir()
+    app.browser_dir = folder_start_dir(app, target)
+    app.browser_selected = ""
+    app.browser_filter = ""
+    app.browser_error = ""
+    folder_browser_reload(mut app)
+}
+
+fn open_exclusion_browser(mut app: App) {
+    app.browser_open = true
+    app.browser_mode = if app.excl_kind == 1 { .ExcludeFile } else { .ExcludeFolder }
+    app.browser_source = ""
+    app.browser_rel = ""
+    app.browser_dir = ""
+    app.browser_home = ""
+    app.browser_selected = ""
+    app.browser_filter = ""
+    app.browser_error = ""
+    app.browser_entries = []
+}
+
+fn close_browser(mut app: App) {
+    app.browser_open = false
+    app.browser_mode = .SyncPath
+    app.browser_source = ""
+    app.browser_rel = ""
+    app.browser_dir = ""
+    app.browser_home = ""
+    app.browser_selected = ""
+    app.browser_filter = ""
+    app.browser_error = ""
+    app.browser_entries = []
+}
+
+fn sync_browser_root(mut app: App) {
+    app.browser_source = ""
+    app.browser_rel = ""
+    app.browser_selected = ""
+    app.browser_filter = ""
+    app.browser_error = ""
+    app.browser_entries = []
+}
+
+fn refresh_sync_rows(mut app: App) needs { std.sys.Host } {
+    let rows: Vec<SyncRow> = []
+    let st = donor.state.load(app.data_dir, app.cfg.machine_id)
+    app.conflict_count = st.conflicts.len()
+    let scan = donor.scan.scan(app.cfg, app.data_dir, 0)
+    // Policy rows first.
+    for k in app.cfg.sync.enabled {
+        let is_dir = true
+        let conflicted = false
+        for c in st.conflicts {
+            if c.key == k {
+                conflicted = true
+            }
+        }
+        rows.push(SyncRow {
+            key: k.clone()
+            is_dir
+            enabled: true
+            active: app.cfg.sync.active.contains(k)
+            conflicted
+            suggestion: false
+        })
+    }
+    // Suggestions: not yet covered by any policy, at most 80 entries (folders first).
+    let added: u64 = 0
+    for f in scan.files {
+        if added >= 80 {
+            break
+        }
+        if !donor.model.is_sync_enabled(app.cfg.sync.enabled, f.root, f.path) {
+            let key = "${f.root}/${f.path}"
+            rows.push(SyncRow {
+                key
+                is_dir: f.kind == .Dir
+                size: f.size
+                enabled: false
+                active: false
+                conflicted: false
+                suggestion: true
+            })
+            added += 1
+        }
+    }
+    app.sync_rows = rows
+}
+
+// ── message handling ─────────────────────────────────────────────────────────
+
+fn set_recovery_field(mut app: App, ix: u64, value: str) {
+    match ix {
+        0 => app.r_machine_id = value.clone(),
+        1 => app.r_ed25519_pub = value.clone(),
+        2 => app.r_trusted = value.clone(),
+        3 => app.r_salt = value.clone(),
+        4 => app.r_nonce = value.clone(),
+        5 => app.r_wrapped = value.clone(),
+        6 => app.r_mem = value.clone(),
+        7 => app.r_iter = value.clone(),
+        8 => app.r_par = value.clone(),
+        9 => app.r_secrets_nonce = value.clone(),
+        10 => app.r_secrets = value.clone(),
+        _ => {},
+    }
+}
+
+fn parse_kdf_u64(raw: str, fallback: u64) -> u64 {
+    let v = std.num.parse_u64(raw.trim()) catch { _ => fallback }
+    if v == 0u64 { fallback } else { v }
+}
+
+fn manual_recovery_kit(app: App) -> Option<donor.model.RecoveryKit> {
+    let machine = app.r_machine_id.trim().clone()
+    let pubkey = app.r_ed25519_pub.trim().clone()
+    let salt = app.r_salt.trim().clone()
+    let nonce = app.r_nonce.trim().clone()
+    let wrapped = app.r_wrapped.trim().clone()
+    let secrets_nonce = app.r_secrets_nonce.trim().clone()
+    let secrets = app.r_secrets.trim().clone()
+    if machine.is_empty() || pubkey.is_empty() || salt.is_empty() || nonce.is_empty()
+        || wrapped.is_empty() || secrets_nonce.is_empty() || secrets.is_empty() {
+        return .None
+    }
+    let trusted: Vec<str> = []
+    for chunk in app.r_trusted.split("\n") {
+        for part in chunk.split(",") {
+            let t = part.trim()
+            if !t.is_empty() {
+                trusted.push(t.clone())
+            }
+        }
+    }
+    .Some(donor.model.RecoveryKit {
+        version: 1
+        machine_id: machine
+        ed25519_pub: pubkey
+        trusted_keys: trusted
+        passphrase: donor.model.PassphraseEnvelope {
+            salt
+            nonce
+            wrapped_key: wrapped
+            argon2_mem_kib: parse_kdf_u64(app.r_mem, 65536u64).to_u32()
+            argon2_iterations: parse_kdf_u64(app.r_iter, 3u64).to_u32()
+            argon2_parallelism: parse_kdf_u64(app.r_par, 1u64).to_u32()
+        }
+        secrets_nonce
+        secrets
+    })
+}
+
+pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    match message {
+        .Nav(ix) => {
+            clear_notice(mut app)
+            hide_all_secret_fields(mut app)
+            app.page_ix = ix
+            match ix {
+                0 => {
+                    app.page = .Backup
+                    refresh_snapshots(mut app)
+                }
+                1 => {
+                    app.page = .Sync
+                    refresh_sync_rows(mut app)
+                    refresh_snapshots(mut app)
+                }
+                2 => {
+                    app.page = .Restore
+                    refresh_snapshots(mut app)
+                }
+                _ => {
+                    app.page = .Settings
+                    load_dest_fields(mut app)
+                    load_sched_fields(mut app)
+                    app.f_name = app.cfg.name.clone()
+                    refresh_vault_flags(mut app)
+                    refresh_daemon_view(mut app)
+                }
+            }
+        }
+        .WizNext => {
+            if app.wizard_step < 3 {
+                app.wizard_step += 1
+                let _ = persist(mut app)
+                if app.wizard_step == 2 {
+                    handle(mut app, .RunPreview)
+                }
+            }
+        }
+        .WizBack => {
+            if app.wizard_step > 0 {
+                app.wizard_step -= 1
+                let _ = persist(mut app)
+            }
+        }
+        .SourceInput(s) => app.src_input = s.clone(),
+        .SourceAdd => {
+            let path = app.src_input.trim().clone()
+            if path.is_empty() {
+                set_notice(mut app, 2, "Enter a folder path to add")
+                return
+            }
+            let expanded = if path == "~" {
+        donor.util.home_dir()
+    } else if path.starts_with("~/") {
+        let tail: view str = path[2..]
+        std.path.join(donor.util.home_dir(), tail.to_owned())
+    } else {
+        path.clone()
+    }
+            let exists = std.sys.Fs.exists(std.path.normalize(expanded.clone())) catch { _ => false }
+            if !exists {
+                set_notice(mut app, 2, "Folder does not exist: $path")
+                return
+            }
+            if donor.config.add_source(mut app.cfg, expanded) is .Some(_) {
+                app.src_input = ""
+                app.has_preview = false
+                let _ = persist(mut app)
+                set_notice(mut app, 1, "Source added: $path")
+            } else {
+                set_notice(mut app, 2, "That folder is already a source")
+            }
+        }
+        .SourceRemove(i) => {
+            if i < app.cfg.sources.len() {
+                let label = app.cfg.sources[i].label.clone()
+                donor.config.remove_source(mut app.cfg, label)
+                app.has_preview = false
+                let _ = persist(mut app)
+            }
+        }
+        .ExclInput(s) => app.excl_input = s.clone(),
+        .ExclKind(k) => app.excl_kind = k,
+        .ExclAdd => {
+            let pat = app.excl_input.trim().clone()
+            if pat.is_empty() {
+                set_notice(mut app, 2, "Enter a name, glob or extension for the rule")
+                return
+            }
+            let kind = match app.excl_kind {
+                1 => donor.exclude.RuleKind.File,
+                2 => donor.exclude.RuleKind.Extension,
+                _ => donor.exclude.RuleKind.Folder,
+            }
+            let next: Vec<donor.exclude.Rule> = Vec.new()
+            next.push(donor.exclude.Rule { kind, pattern: pat, enabled: true })
+            for r in app.cfg.exclusions {
+                next.push(r.clone())
+            }
+            app.cfg.exclusions = next
+            app.excl_input = ""
+            app.has_preview = false
+            let _ = persist(mut app)
+        }
+        .ExclToggle(i) => {
+            if i < app.cfg.exclusions.len() {
+                app.cfg.exclusions[i].enabled = !app.cfg.exclusions[i].enabled
+                app.has_preview = false
+                let _ = persist(mut app)
+            }
+        }
+        .ExclRemove(i) => {
+            if i < app.cfg.exclusions.len() {
+                let kept: Vec<donor.exclude.Rule> = []
+                let n: u64 = 0
+                for r in app.cfg.exclusions {
+                    if n != i {
+                        kept.push(r.clone())
+                    }
+                    n += 1
+                }
+                app.cfg.exclusions = kept
+                app.has_preview = false
+                let _ = persist(mut app)
+            }
+        }
+        .ExclSortToggle => {
+            app.excl_sort = if app.excl_sort == 0 { 1 } else if app.excl_sort == 1 { 2 } else { 0 }
+        }
+        .RunPreview => compute_preview(mut app),
+        .PreviewDrill(path) => {
+            app.preview_path = path.clone()
+        },
+        .ModePick(ix) => {
+            donor.model.set_mode(mut app.cfg, mode_of_ix(ix))
+            let _ = persist(mut app)
+            if app.cfg.onboarded {
+                set_notice(mut app, 1, "Mode updated: ${donor.ui_draw.mode_title(app.cfg)}")
+            }
+        }
+        .BackupSourceToggle => {
+            if app.cfg.mode == .Sync {
+                app.cfg.backup_source = !app.cfg.backup_source
+                let _ = persist(mut app)
+            }
+        }
+        .DestKind(ix) => {
+            app.dest_kind_ix = ix
+            save_dest_draft(mut app)
+        }
+        .DestField(id, s) => {
+            match id {
+                0 => app.f_endpoint = s.clone(),
+                1 => app.f_bucket = s.clone(),
+                2 => app.f_region = s.clone(),
+                3 => app.f_account = s.clone(),
+                4 => app.f_role = s.clone(),
+                5 => app.f_external = s.clone(),
+                _ => app.f_prefix = s.clone(),
+            }
+            save_dest_draft(mut app)
+        }
+        .CredField(id, change) => {
+            if id == 0u64 {
+                app.f_access = secret_apply_change(app.f_access.clone(), mut app.sec_access, move change)
+            } else {
+                app.f_secret = secret_apply_change(app.f_secret.clone(), mut app.sec_secret, move change)
+            }
+        }
+        .PassInput(change) => {
+            app.f_pass = secret_apply_change(app.f_pass.clone(), mut app.sec_pass, move change)
+        }
+        .TestDest => {
+            let problem = validate_dest(app)
+            if !problem.is_empty() {
+                set_notice(mut app, 2, problem)
+                return
+            }
+            let ok_save = commit_destination(mut app)
+            if !ok_save {
+                return
+            }
+            let (ok, msg) = donor.dispatch.check_destination(app.data_dir, app.cfg)
+            if ok {
+                set_notice(mut app, 1, "Connection test passed: $msg")
+            } else {
+                set_notice(mut app, 2, "Connection test failed: $msg")
+            }
+        }
+        .FinishSetup => {
+            if app.cfg.sources.len() == 0 {
+                app.wizard_step = 0
+                let _ = persist(mut app)
+                set_notice(mut app, 2, "Add at least one source folder")
+                return
+            }
+            let problem = validate_dest(app)
+            if !problem.is_empty() {
+                set_notice(mut app, 2, problem)
+                return
+            }
+            if !app.f_pass.is_empty() && app.f_pass.len() < 8 {
+                set_notice(mut app, 2, "Passphrase must be 8+ characters (or empty)")
+                return
+            }
+            if !commit_destination(mut app) {
+                return
+            }
+            if !app.f_pass.is_empty() {
+                donor.vault.set_passphrase(app.data_dir, app.f_pass) catch {
+                    _ => {}
+                }
+                refresh_vault_flags(mut app)
+            }
+            let (ok, msg) = donor.dispatch.check_destination(app.data_dir, app.cfg)
+            if !ok {
+                set_notice(mut app, 2, "Destination unreachable: $msg")
+                return
+            }
+            app.cfg.onboarded = true
+            app.wizard_step = 0
+            if !persist(mut app) {
+                return
+            }
+            app.page = .Backup
+            app.page_ix = 0
+            app.f_secret = ""
+            app.f_pass = ""
+            clear_secret_field(mut app.sec_secret)
+            clear_secret_field(mut app.sec_pass)
+            hide_secret_field(app.f_access.clone(), mut app.sec_access)
+            set_notice(mut app, 1, "Setup complete · ${app.cfg.machine_id}")
+            refresh_snapshots(mut app)
+        }
+        .BackupNow => {
+            let (ok, rep, msg) = donor.dispatch.backup(app.data_dir, app.cfg, app.ident)
+            if !ok {
+                set_notice(mut app, 2, msg)
+                return
+            }
+            let lines = "Snapshot ${donor.util.short(rep.snapshot_id, 30)} · ${rep.files} files · ${donor.util.format_bytes(rep.total_bytes)} · ${rep.new_chunks} new chunks · ${rep.elapsed_ms} ms"
+            app.backup_report = .Some(rep.clone())
+            set_notice(mut app, 1, lines)
+            refresh_snapshots(mut app)
+        }
+        .RefreshSnapshots => refresh_snapshots(mut app),
+        .SyncNow => {
+            let (ok, rep, msg) = donor.dispatch.sync(app.data_dir, app.cfg, app.ident)
+            if !ok {
+                set_notice(mut app, 2, msg)
+                return
+            }
+            let text = "Sync done · pushed ${rep.pushed} · pulled ${rep.pulled} · conflicts ${rep.conflicts} · ${rep.elapsed_ms} ms"
+            app.sync_report = .Some(rep.clone())
+            var_to_notice(mut app, rep, text)
+            refresh_snapshots(mut app)
+            refresh_sync_rows(mut app)
+        }
+        .BrowseOpenSync => open_sync_browser(mut app),
+        .BrowseOpenFolder(target) => open_folder_browser(mut app, target),
+        .BrowseOpenExclusion => open_exclusion_browser(mut app),
+        .BrowseClose => close_browser(mut app),
+        .BrowseRoot => {
+            if browser_source_rooted(app) { sync_browser_root(mut app) }
+        }
+        .BrowseSource(i) => {
+            if browser_source_rooted(app) && i < app.cfg.sources.len() {
+                app.browser_source = app.cfg.sources[i].label.clone()
+                app.browser_rel = ""
+                app.browser_selected = ""
+                app.browser_filter = ""
+                app.browser_error = ""
+                sync_browser_reload(mut app)
+            }
+        }
+        .BrowseDir(target) => {
+            if browser_source_rooted(app) {
+                app.browser_rel = target.clone()
+                app.browser_selected = ""
+                app.browser_filter = ""
+                app.browser_error = ""
+                sync_browser_reload(mut app)
+            } else {
+                app.browser_dir = target.clone()
+                app.browser_filter = ""
+                app.browser_error = ""
+                folder_browser_reload(mut app)
+            }
+        }
+        .BrowseUp => {
+            if browser_source_rooted(app) {
+                if app.browser_source.is_empty() { return }
+                if app.browser_rel.is_empty() {
+                    sync_browser_root(mut app)
+                } else {
+                    app.browser_rel = rel_parent(app.browser_rel.clone())
+                    app.browser_selected = ""
+                    app.browser_filter = ""
+                    app.browser_error = ""
+                    sync_browser_reload(mut app)
+                }
+            } else {
+                let cur = trim_dir_slash(if app.browser_dir.is_empty() { "/" } else { app.browser_dir.clone() })
+                let parent = std.path.parent(cur.clone()) ?? "/"
+                let next = trim_dir_slash(if parent.is_empty() { "/" } else { parent })
+                if next != cur {
+                    app.browser_dir = next
+                    app.browser_filter = ""
+                    app.browser_error = ""
+                    folder_browser_reload(mut app)
+                }
+            }
+        }
+        .BrowsePick(rel) => {
+            if app.browser_mode != .SyncPath && app.browser_mode != .ExcludeFile { return }
+            if app.browser_selected == rel {
+                app.browser_selected = ""
+            } else {
+                app.browser_selected = rel.clone()
+            }
+            app.browser_error = ""
+        }
+        .BrowseFilter(s) => {
+            app.browser_filter = s.clone()
+            if app.browser_mode == .SyncPath || app.browser_mode == .ExcludeFile { app.browser_selected = "" }
+        }
+        .BrowseConfirm => {
+            if app.browser_mode == .SyncPath {
+                let key = browser_target_key(app)
+                if key.is_empty() { return }
+                donor.config.enable_sync(mut app.cfg, key.clone())
+                let _ = persist(mut app)
+                set_notice(mut app, 1, "Sync enabled for ${donor.ui_draw.key_label(key)}")
+                close_browser(mut app)
+                refresh_sync_rows(mut app)
+            } else if app.browser_mode == .ExcludeFolder {
+                let pattern = app.browser_rel.clone()
+                if pattern.is_empty() { return }
+                close_browser(mut app)
+                app.excl_input = pattern
+                handle(mut app, .ExclAdd)
+            } else if app.browser_mode == .ExcludeFile {
+                let pattern = app.browser_selected.clone()
+                if pattern.is_empty() { return }
+                close_browser(mut app)
+                app.excl_input = pattern
+                handle(mut app, .ExclAdd)
+            } else {
+                let chosen = trim_dir_slash(if app.browser_dir.is_empty() { "/" } else { app.browser_dir.clone() })
+                let target = app.browser_folder_target
+                close_browser(mut app)
+                match target {
+                    .Source => {
+                        app.src_input = chosen
+                        handle(mut app, .SourceAdd)
+                    }
+                    .Destination => {
+                        app.f_prefix = chosen
+                        save_dest_draft(mut app)
+                    }
+                    .RestoreTarget => app.f_target = chosen,
+                }
+            }
+        }
+        .SyncAddPreset(key) => {
+            donor.config.enable_sync(mut app.cfg, key.clone())
+            let _ = persist(mut app)
+            set_notice(mut app, 1, "Sync enabled for ${donor.ui_draw.key_label(key)}")
+            refresh_sync_rows(mut app)
+        }
+        .SyncToggle(i) => {
+            if i < app.sync_rows.len() {
+                let key = app.sync_rows[i].key.clone()
+                if app.sync_rows[i].enabled {
+                    donor.config.disable_sync(mut app.cfg, key.clone())
+                    set_notice(mut app, 0, "Sync disabled for ${donor.ui_draw.key_label(key)}")
+                } else {
+                    donor.config.enable_sync(mut app.cfg, key.clone())
+                    set_notice(mut app, 0, "Sync enabled for ${donor.ui_draw.key_label(key)}")
+                }
+                let _ = persist(mut app)
+                refresh_sync_rows(mut app)
+            }
+        }
+        .SyncPromote(i) => {
+            if i < app.sync_rows.len() {
+                let key = app.sync_rows[i].key.clone()
+                let (ok, msg) = donor.dispatch.promote(app.data_dir, app.cfg, app.ident, key.clone())
+                if ok {
+                    donor.config.mark_active(mut app.cfg, key.clone())
+                    let _ = persist(mut app)
+                    set_notice(mut app, 1, "${donor.ui_draw.key_label(key)} is now active everywhere")
+                    refresh_sync_rows(mut app)
+                    refresh_snapshots(mut app)
+                } else {
+                    set_notice(mut app, 2, msg)
+                }
+            }
+        }
+        .SyncUnpromote(i) => {
+            if i < app.sync_rows.len() {
+                let key = app.sync_rows[i].key.clone()
+                let (_, msg) = donor.dispatch.unpromote(app.data_dir, app.cfg, key.clone())
+                donor.config.clear_active(mut app.cfg, key.clone())
+                let _ = persist(mut app)
+                if msg.is_empty() {
+                    set_notice(mut app, 1, "${donor.ui_draw.key_label(key)} is no longer active")
+                } else {
+                    set_notice(mut app, 2, msg)
+                }
+                refresh_sync_rows(mut app)
+            }
+        }
+        .RefreshSyncRows => refresh_sync_rows(mut app),
+        .PickMachine(i) => {
+            if i < app.snapshots.len() {
+                app.selected_machine = app.snapshots[i].machine_id.clone()
+                app.selected_snapshot = ""
+                for e in app.snapshots {
+                    if e.machine_id == app.selected_machine && e.snapshots.len() > 0 {
+                        app.selected_snapshot = e.snapshots[0].id.clone()
+                    }
+                }
+            }
+        }
+        .PickSnapshot(id) => app.selected_snapshot = id.clone(),
+        .TargetInput(s) => app.f_target = s.clone(),
+        .OnlyInput(s) => app.f_only = s.clone(),
+        .OptOverwrite => app.restore_overwrite = !app.restore_overwrite,
+        .OptWithRoot => app.restore_with_root = !app.restore_with_root,
+        .RestoreNow => {
+            if app.f_target.trim().is_empty() {
+                set_notice(mut app, 2, "Enter a target folder for the restore")
+                return
+            }
+            if app.selected_machine.is_empty() || app.selected_snapshot.is_empty() {
+                set_notice(mut app, 2, "Select a machine and a snapshot to restore")
+                return
+            }
+            let opts = donor.restore.RestoreOptions {
+                target: app.f_target.trim().clone()
+                overwrite: app.restore_overwrite
+                symlinks: true
+                only_root: ""
+                only_prefix: app.f_only.trim().clone()
+                strip_root: !app.restore_with_root
+            }
+            let (ok, rep, msg) = donor.dispatch.restore(app.data_dir, app.cfg, app.ident, app.selected_machine.clone(), app.selected_snapshot.clone(), opts)
+            if !ok {
+                set_notice(mut app, 2, msg)
+                return
+            }
+            let text = "Restored ${rep.files} files (${donor.util.format_bytes(rep.bytes)}) to ${app.f_target.trim()} · ${rep.elapsed_ms} ms"
+            app.restore_report = .Some(rep.clone())
+            set_notice(mut app, 1, text)
+        }
+        .TrustMachine(mid) => {
+            let pubkey = ""
+            let sig_ok = false
+            for e in app.snapshots {
+                if e.machine_id == mid {
+                    pubkey = e.ed25519_pub.clone()
+                    sig_ok = e.signature_ok
+                }
+            }
+            if pubkey.is_empty() || !sig_ok {
+                set_notice(mut app, 2, "Invalid manifest signature")
+                return
+            }
+            let _ = donor.config.trust_machine(mut app.cfg, mid.clone(), pubkey)
+            let _ = persist(mut app)
+            set_notice(mut app, 1, "Pinned $mid · ${donor.model.key_fingerprint(pubkey)}")
+            refresh_snapshots(mut app)
+        }
+        .NameInput(s) => app.f_name = s.clone(),
+        .SaveName => {
+            let n = app.f_name.trim().clone()
+            if n.is_empty() {
+                set_notice(mut app, 2, "Machine name cannot be empty")
+                return
+            }
+            app.cfg.name = n.clone()
+            app.ident.name = n.clone()
+            donor.identity.write(app.data_dir, app.ident) catch { _ => {} }
+            let _ = persist(mut app)
+            set_notice(mut app, 1, "Machine name updated")
+        }
+        .SaveDestination => {
+            let problem = validate_dest(app)
+            if !problem.is_empty() {
+                set_notice(mut app, 2, problem)
+                return
+            }
+            if !commit_destination(mut app) {
+                return
+            }
+            app.f_secret = ""
+            clear_secret_field(mut app.sec_secret)
+            hide_secret_field(app.f_access.clone(), mut app.sec_access)
+            set_notice(mut app, 1, "Destination saved · credentials sealed in vault")
+            refresh_snapshots(mut app)
+        }
+        .TestDestination => {
+            let problem = validate_dest(app)
+            if !problem.is_empty() {
+                set_notice(mut app, 2, problem)
+                return
+            }
+            if !commit_destination(mut app) {
+                return
+            }
+            let (ok, msg) = donor.dispatch.check_destination(app.data_dir, app.cfg)
+            if ok {
+                set_notice(mut app, 1, "Connection test passed: $msg")
+            } else {
+                set_notice(mut app, 2, "Connection test failed: $msg")
+            }
+        }
+        .SetPassphrase => {
+            if app.f_pass.len() < 8 {
+                set_notice(mut app, 2, "Passphrase must be 8+ characters")
+                return
+            }
+            donor.vault.set_passphrase(app.data_dir, app.f_pass) catch {
+                _ => {
+                    set_notice(mut app, 2, "Cannot set passphrase (vault missing or locked)")
+                    return
+                }
+            }
+            app.f_pass = ""
+            clear_secret_field(mut app.sec_pass)
+            refresh_vault_flags(mut app)
+            set_notice(mut app, 1, "Recovery passphrase set")
+        }
+        .ClearPassphrase => {
+            donor.vault.clear_passphrase(app.data_dir) catch {
+                _ => {
+                    set_notice(mut app, 2, "Cannot clear passphrase")
+                    return
+                }
+            }
+            refresh_vault_flags(mut app)
+            set_notice(mut app, 1, "Recovery passphrase cleared")
+        }
+        .ExportKit => {
+            if app.f_pass.len() < 8 {
+                set_notice(mut app, 2, "Enter an 8+ character passphrase first")
+                return
+            }
+            let kit = donor.vault.export_recovery(app.data_dir, app.cfg.machine_id, app.ident.ed25519_pub, app.cfg.trusted_keys, app.f_pass) catch {
+                _ => {
+                    set_notice(mut app, 2, "Cannot export kit (vault missing or locked)")
+                    return
+                }
+            }
+            let pdf = donor.kitpdf.render(kit, app.data_dir)
+            if pdf.is_empty() {
+                set_notice(mut app, 2, "Cannot render the recovery kit PDF")
+                return
+            }
+            let path = std.path.join(app.data_dir, "recovery-kit.pdf")
+            std.sys.Fs.write_atomic(path, pdf) catch {
+                _ => {
+                    set_notice(mut app, 2, "Cannot write the recovery kit file")
+                    return
+                }
+            }
+            let _ = donor.secure.restrict_private(path)
+            app.f_pass = ""
+            clear_secret_field(mut app.sec_pass)
+            set_notice(mut app, 1, "Kit written to $path · keep it and its passphrase apart")
+        }
+        .RecoveryOpen => {
+            app.recovery_open = true
+            app.recovery_manual = false
+            clear_notice(mut app)
+        }
+        .RecoveryClose => {
+            app.recovery_open = false
+            app.recovery_manual = false
+            app.recovery_pass = ""
+            clear_secret_field(mut app.sec_recovery_pass)
+            hide_secret_field(app.recovery_code.clone(), mut app.sec_recovery_code)
+            clear_notice(mut app)
+        }
+        .RecoveryCodeInput(change) => {
+            app.recovery_code = secret_apply_change(app.recovery_code.clone(), mut app.sec_recovery_code, move change)
+        }
+        .RecoveryPassInput(change) => {
+            app.recovery_pass = secret_apply_change(app.recovery_pass.clone(), mut app.sec_recovery_pass, move change)
+        }
+        .RecoveryField(ix, s) => set_recovery_field(mut app, ix, s),
+        .RecoverySecretField(ix, change) => {
+            if ix == 5u64 {
+                app.r_wrapped = secret_apply_change(app.r_wrapped.clone(), mut app.sec_wrapped, move change)
+            } else if ix == 9u64 {
+                app.r_secrets_nonce = secret_apply_change(app.r_secrets_nonce.clone(), mut app.sec_secrets_nonce, move change)
+            } else {
+                app.r_secrets = secret_apply_change(app.r_secrets.clone(), mut app.sec_secrets, move change)
+            }
+        }
+        .ToggleSecret(id) => toggle_secret(mut app, id),
+        .RecoveryManualToggle => app.recovery_manual = !app.recovery_manual,
+        .RecoveryScanCamera => {
+            if donor.kitpdf.scan_camera() is .Some(code) {
+                app.recovery_code = code.clone()
+                hide_secret_field(code.clone(), mut app.sec_recovery_code)
+                app.recovery_manual = false
+                set_notice(mut app, 1, "Recovery QR captured - enter the passphrase and choose Import recovery kit")
+            } else {
+                set_notice(mut app, 2, "Camera scan failed: no recovery QR found (is ffmpeg installed and a camera available?)")
+            }
+        }
+        .RecoveryImport => {
+            if app.recovery_pass.len() < 8 {
+                set_notice(mut app, 2, "Enter the recovery passphrase (8+ characters)")
+                return
+            }
+            let kit_opt: Option<donor.model.RecoveryKit> = if app.recovery_manual {
+                manual_recovery_kit(app)
+            } else {
+                donor.kitpdf.decode_code(app.recovery_code)
+            }
+            let .Some(kit) = kit_opt else {
+                if app.recovery_manual {
+                    set_notice(mut app, 2, "Complete every recovery detail (machine id, keys, envelope and secrets)")
+                } else {
+                    set_notice(mut app, 2, "Recovery code is invalid or damaged")
+                }
+                return
+            }
+            donor.vault.import_recovery(app.data_dir, kit, app.ident.machine_id.clone(), app.recovery_pass) catch {
+                _ => {
+                    set_notice(mut app, 2, "Cannot import the recovery kit (wrong passphrase or damaged data?)")
+                    return
+                }
+            }
+            let cfg0 = donor.config.try_load(app.data_dir) ?? donor.config.default_config(app.ident.machine_id.clone(), app.ident.name.clone())
+            cfg0.machine_id = app.ident.machine_id.clone()
+            for k in kit.trusted_keys {
+                if donor.identity.split_trust_line(k) is .Some(pair) {
+                    let _ = donor.config.trust_machine(mut cfg0, pair.0, pair.1)
+                }
+            }
+            app.cfg = cfg0
+            if !persist(mut app) {
+                return
+            }
+            refresh_vault_flags(mut app)
+            app.recovery_open = false
+            app.recovery_manual = false
+            app.recovery_pass = ""
+            app.recovery_code = ""
+            clear_secret_field(mut app.sec_recovery_pass)
+            clear_secret_field(mut app.sec_recovery_code)
+            hide_secret_field(app.r_wrapped.clone(), mut app.sec_wrapped)
+            hide_secret_field(app.r_secrets_nonce.clone(), mut app.sec_secrets_nonce)
+            hide_secret_field(app.r_secrets.clone(), mut app.sec_secrets)
+            set_notice(mut app, 1, "Recovery kit imported: keys pinned, vault re-keyed to this device")
+        }
+        .BackupSchedPick(ix) => {
+            app.cfg.schedule.backup.mode = backup_mode_of_ix(ix)
+            let _ = persist(mut app)
+            set_notice(mut app, 1, "Backup schedule: ${donor.schedule.backup_summary(app.cfg.schedule.backup)}")
+            load_sched_fields(mut app)
+        }
+        .SyncFreqPick(ix) => {
+            app.cfg.schedule.sync.frequency = sync_freq_of_ix(ix)
+            let _ = persist(mut app)
+            set_notice(mut app, 1, "Sync frequency: ${donor.schedule.sync_summary(app.cfg.schedule.sync)}")
+            load_sched_fields(mut app)
+        }
+        .SchedIntervalInput(s) => app.f_sched_interval = s.clone(),
+        .SchedIntervalApply => {
+            let parsed = std.num.parse_u64(app.f_sched_interval.trim().clone()) catch { _ => {
+                set_notice(mut app, 2, "Interval must be a positive whole number of minutes")
+                return
+            } }
+            if parsed < 1 {
+                set_notice(mut app, 2, "Interval must be at least 1 minute")
+                return
+            }
+            app.cfg.schedule.backup.interval_minutes = parsed
+            let _ = persist(mut app)
+            load_sched_fields(mut app)
+            set_notice(mut app, 1, "Backup interval: every $parsed min")
+        }
+        .NightlyTimeInput(s) => app.f_nightly_time = s.clone(),
+        .NightlyTimeApply => {
+            let .Some(hm) = donor.schedule.parse_hhmm(app.f_nightly_time.clone()) else {
+                set_notice(mut app, 2, "Nightly time must be HH:MM (24-hour)")
+                return
+            }
+            let (h, m) = hm
+            app.cfg.schedule.backup.nightly_hour = h
+            app.cfg.schedule.backup.nightly_minute = m
+            let _ = persist(mut app)
+            load_sched_fields(mut app)
+            set_notice(mut app, 1, "Nightly backup time: ${donor.schedule.format_hhmm(h, m)}")
+        }
+        .SyncDelayInput(s) => app.f_sync_delay = s.clone(),
+        .SyncPollInput(s) => app.f_sync_poll = s.clone(),
+        .SyncReconcileInput(s) => app.f_sync_reconcile = s.clone(),
+        .SyncTimingApply => {
+            let delay = std.num.parse_u64(app.f_sync_delay.trim().clone()) catch { _ => {
+                set_notice(mut app, 2, "Sync delay must be a positive whole number of seconds")
+                return
+            } }
+            let poll = std.num.parse_u64(app.f_sync_poll.trim().clone()) catch { _ => {
+                set_notice(mut app, 2, "Sync poll must be a positive whole number of seconds")
+                return
+            } }
+            let reconcile = std.num.parse_u64(app.f_sync_reconcile.trim().clone()) catch { _ => {
+                set_notice(mut app, 2, "Sync reconcile must be a positive whole number of seconds")
+                return
+            } }
+            if delay < 1 || poll < 1 || reconcile < 1 {
+                set_notice(mut app, 2, "Sync delay, poll and reconcile must be at least 1 second")
+                return
+            }
+            app.cfg.schedule.sync.delay_secs = delay
+            app.cfg.schedule.sync.poll_secs = poll
+            app.cfg.schedule.sync.reconcile_secs = reconcile
+            let _ = persist(mut app)
+            load_sched_fields(mut app)
+            set_notice(mut app, 1, "Sync timing: ${donor.schedule.sync_summary(app.cfg.schedule.sync)}")
+        }
+        .RefreshDaemon => {
+            refresh_daemon_view(mut app)
+            set_notice(mut app, 0, "Daemon status refreshed")
+        }
+        .InstallService => {
+            let exe = donor.service.resolve_cli_exe()
+            if exe.trim().is_empty() {
+                set_notice(mut app, 2, "Cannot locate donor-cli; set DONOR_CLI to its path")
+                return
+            }
+            let (ok, msg) = donor.service.install(exe, app.data_dir, false)
+            refresh_daemon_view(mut app)
+            if ok {
+                set_notice(mut app, 1, msg)
+            } else {
+                set_notice(mut app, 2, msg)
+            }
+        }
+        .StartService => {
+            let (ok, msg) = donor.service.start()
+            refresh_daemon_view(mut app)
+            if ok { set_notice(mut app, 1, "Service started") } else { set_notice(mut app, 2, "Start failed: $msg") }
+        }
+        .StopService => {
+            let (ok, msg) = donor.service.stop()
+            refresh_daemon_view(mut app)
+            if ok { set_notice(mut app, 1, "Service stopped") } else { set_notice(mut app, 2, "Stop failed: $msg") }
+        }
+        .NoticeTimeout(seq) => {
+            if seq == app.notice_seq {
+                clear_notice(mut app)
+            }
+        }
+    }
+}
+
+fn var_to_notice(mut app: App, rep: donor.sync.SyncReport, text: str) {
+    let full = text.clone()
+    for k in rep.conflict_keys {
+        full.push("\n· $k")
+    }
+    for u in rep.untrusted {
+        full.push("\n· ignored untrusted machine $u")
+    }
+    if rep.conflicts > 0 {
+        set_notice(mut app, 2, full)
+    } else {
+        set_notice(mut app, 1, full)
+    }
+}
+
+// ── icons and fonts ──────────────────────────────────────────────────────────
+
+fn up_icon_px(mut sh: ui.Window, row: str, ink: str, side: u64) -> ui.ImageId needs { ui.WindowHost } {
+    let px = donor.icons.rasterize(row, ink, side)
+    if px.len() == side * side * 4 {
+        sh.upload_image(px, side, side)
+    } else {
+        ui.ImageId.none()
+    }
+}
+
+fn up_icon(mut sh: ui.Window, row: str, ink: str) -> ui.ImageId needs { ui.WindowHost } {
+    up_icon_px(mut sh, row, ink, 40)
+}
+
+pub fn upload_icons(mut sh: ui.Window) -> IconSet needs { ui.WindowHost } {
+    let ink = donor.icons.INK
+    let red = donor.icons.RED
+    IconSet {
+        brand: up_icon(mut sh, blood_icons.art.DROPLET, red)
+        nav_backup: up_icon(mut sh, blood_icons.art.CLOUD_UPLOAD, ink)
+        nav_sync: up_icon(mut sh, blood_icons.art.REFRESH_CW, ink)
+        nav_restore: up_icon(mut sh, blood_icons.art.ROTATE_CCW, ink)
+        nav_settings: up_icon(mut sh, blood_icons.art.SETTINGS, ink)
+        nav_backup_on: up_icon(mut sh, blood_icons.art.CLOUD_UPLOAD, red)
+        nav_sync_on: up_icon(mut sh, blood_icons.art.REFRESH_CW, red)
+        nav_restore_on: up_icon(mut sh, blood_icons.art.ROTATE_CCW, red)
+        nav_settings_on: up_icon(mut sh, blood_icons.art.SETTINGS, red)
+        folder: up_icon(mut sh, blood_icons.art.FOLDER, ink)
+        folder_open: up_icon(mut sh, blood_icons.art.FOLDER_OPEN, ink)
+        file: up_icon(mut sh, blood_icons.art.FILE, ink)
+        shield: up_icon(mut sh, blood_icons.art.SHIELD_CHECK, ink)
+        key: up_icon(mut sh, blood_icons.art.KEY_ROUND, ink)
+        drive: up_icon(mut sh, blood_icons.art.HARD_DRIVE, ink)
+        laptop: up_icon(mut sh, blood_icons.art.LAPTOP, ink)
+        plus: up_icon(mut sh, blood_icons.art.PLUS, ink)
+        save_plus: up_icon(mut sh, blood_icons.art.SAVE_PLUS, ink)
+        save_check: up_icon(mut sh, blood_icons.art.SAVE_CHECK, ink)
+        x: up_icon(mut sh, blood_icons.art.X, ink)
+        play: up_icon(mut sh, blood_icons.art.PLAY, ink)
+        circle_play: up_icon(mut sh, blood_icons.art.CIRCLE_PLAY, ink)
+        download: up_icon(mut sh, blood_icons.art.DOWNLOAD, ink)
+        upload: up_icon(mut sh, blood_icons.art.UPLOAD, ink)
+        lock: up_icon(mut sh, blood_icons.art.LOCK, ink)
+        eye: up_icon(mut sh, blood_icons.art.EYE, ink)
+        eye_off: up_icon(mut sh, blood_icons.art.EYE_OFF, ink)
+        alert: up_icon(mut sh, blood_icons.art.TRIANGLE_ALERT, ink)
+        check: up_icon(mut sh, blood_icons.art.CHECK, ink)
+        arrow_right: up_icon(mut sh, blood_icons.art.ARROW_RIGHT, ink)
+        arrow_left: up_icon(mut sh, blood_icons.art.ARROW_LEFT, ink)
+        arrow_big_left: up_icon_px(mut sh, blood_icons.art.ARROW_BIG_LEFT_DASH, red, 96)
+        arrow_big_right: up_icon_px(mut sh, blood_icons.art.ARROW_BIG_RIGHT_DASH, red, 96)
+        trash: up_icon(mut sh, blood_icons.art.TRASH_2, ink)
+        cloud: up_icon(mut sh, blood_icons.art.CLOUD, ink)
+        server: up_icon(mut sh, blood_icons.art.SERVER, ink)
+        database: up_icon(mut sh, blood_icons.art.DATABASE_BACKUP, ink)
+        sparkles: up_icon(mut sh, blood_icons.art.SPARKLES, ink)
+        zap: up_icon(mut sh, blood_icons.art.ZAP, ink)
+        refresh: up_icon_px(mut sh, blood_icons.art.REFRESH_CW, ink, 96)
+        merge: up_icon(mut sh, blood_icons.art.GIT_MERGE_CONFLICT, ink)
+        heart: up_icon(mut sh, blood_icons.art.HEART_PULSE, ink)
+        search: up_icon(mut sh, blood_icons.art.SEARCH, ink)
+        arrow_up: up_icon(mut sh, blood_icons.art.ARROW_UP, ink)
+        home: up_icon(mut sh, blood_icons.art.HOUSE, ink)
+    }
+}
+
+/// Finds the Blood Mono font file: `$DONOR_FONT`, `<data_dir>/assets/BloodMono.ttf`, or copies
+/// the bundled `assets/BloodMono.ttf` next to the working directory into the data directory.
+pub fn ensure_font(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("DONOR_FONT") is .Some(p) {
+        if !p.trim().is_empty() {
+            return p.trim().clone()
+        }
+    }
+    let target = std.path.join(std.path.join(dir, "assets"), "BloodMono.ttf")
+    let have = std.sys.Fs.exists(target) catch { _ => false }
+    if have {
+        return target
+    }
+    let bundled = "assets/BloodMono.ttf"
+    let bundled_ok = std.sys.Fs.exists(bundled) catch { _ => false }
+    if bundled_ok {
+        let bytes = std.sys.Fs.read(bundled) catch { _ => return "" }
+        let parent = std.path.join(dir, "assets")
+        std.sys.Fs.make_dir_all(parent) catch { _ => return "" }
+        std.sys.Fs.write_atomic(target, bytes) catch { _ => return "" }
+        return target
+    }
+    ""
+}
+
+pub fn init_app() -> App needs { std.os.Libc, std.sys.Host, std.sys.Process } {
+    let dir = donor.util.data_dir()
+    init_app_at(dir)
+}
+
+pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.Process } {
+    std.sys.Fs.make_dir_all(dir.clone()) catch { _ => {} }
+    let ident = donor.identity.load_or_create(dir.clone(), "machine") catch {
+        _ => donor.model.Identity { machine_id: "m_unknown", name: "machine" }
+    }
+    let loaded = donor.config.try_load(dir.clone())
+    let first_run = loaded is .None
+    let cfg0 = loaded ?? donor.config.default_config(ident.machine_id.clone(), ident.name.clone())
+    cfg0.machine_id = ident.machine_id.clone()
+    let app = App { data_dir: dir.clone(), cfg: cfg0, ident }
+    load_dest_fields(mut app)
+    load_sched_fields(mut app)
+    app.f_name = app.cfg.name.clone()
+    refresh_vault_flags(mut app)
+    refresh_daemon_view(mut app)
+    if app.cfg.onboarded {
+        app.page = .Backup
+        app.page_ix = 0
+        app.selected_machine = app.cfg.machine_id.clone()
+    } else {
+        app.page = .Wizard
+        app.wizard_step = if app.cfg.wizard_step > 3u64 { 3u64 } else { app.cfg.wizard_step }
+        // On a first run, start the wizard with the home directory as a suggested source.
+        if first_run {
+            let home = donor.util.home_dir()
+            if home != "/" {
+                let _ = donor.config.add_source(mut app.cfg, home)
+            }
+        }
+        if app.wizard_step == 2u64 {
+            compute_preview(mut app)
+        }
+    }
+    app
+}
+
+/// Startup refresh of destination data for an already configured machine.
+pub fn first_refresh(mut app: App) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    refresh_snapshots(mut app)
+}

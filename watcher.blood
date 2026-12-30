@@ -1,0 +1,156 @@
+/// Linux inotify watcher over sync-enabled directories. It is a low-latency wake-up hint only:
+/// events mark local sync dirty so the daemon scans/settles sooner; the periodic metadata
+/// reconcile and remote pull remain the source of truth. On non-Linux or when watches cannot be
+/// opened, `active` stays false and the daemon falls back to metadata polling.
+namespace donor.watcher
+
+const IN_MODIFY: u32 = 0x0000_0002
+const IN_ATTRIB: u32 = 0x0000_0004
+const IN_CLOSE_WRITE: u32 = 0x0000_0008
+const IN_MOVED_FROM: u32 = 0x0000_0040
+const IN_MOVED_TO: u32 = 0x0000_0080
+const IN_CREATE: u32 = 0x0000_0100
+const IN_DELETE: u32 = 0x0000_0200
+const IN_DELETE_SELF: u32 = 0x0000_0400
+const IN_MOVE_SELF: u32 = 0x0000_0800
+const IN_Q_OVERFLOW: u32 = 0x0000_4000
+const IN_IGNORED: u32 = 0x0000_8000
+const IN_ONLYDIR: u32 = 0x0100_0000
+const IN_EXCL_UNLINK: u32 = 0x0400_0000
+const IN_ISDIR: u32 = 0x4000_0000
+
+const EVENT_BITS: u32 = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
+const DIR_EVENT_BITS: u32 = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF
+const WATCH_MASK: u32 = EVENT_BITS | IN_ONLYDIR | IN_EXCL_UNLINK
+
+/// Borrowed kernel watcher state. `fd` is the inotify descriptor, `ep` its readiness epoll fd.
+/// Create via `ensure`; always release with `close` on shutdown.
+pub struct Watcher {
+    pub fd: i32 = -1
+    pub ep: i32 = -1
+    pub active: bool = false
+    pub watch_count: u64 = 0
+    pub needs_rearm: bool = false
+    pub signature: str = ""
+    pub tried: bool = false
+}
+
+fn signature(cfg: donor.model.MachineConfig, internal_dir: str) -> str {
+    let raw = "${std.json.encode(cfg.sources)}|${std.json.encode(cfg.sync.enabled)}|${std.json.encode(cfg.exclusions)}|$internal_dir"
+    donor.util.sha256_hex(std.bytes.of_str(raw))
+}
+
+fn release_fds(mut w: Watcher) needs { std.sys.Fs } {
+    if w.fd >= 0i32 || w.ep >= 0i32 {
+        std.sys.pal_watch_linux_close(w.fd, w.ep)
+    }
+    w.fd = -1
+    w.ep = -1
+    w.active = false
+    w.watch_count = 0
+}
+
+/// Releases the kernel descriptors and clears all watcher state.
+pub fn close(mut w: Watcher) needs { std.sys.Fs } {
+    release_fds(mut w)
+    w.signature = ""
+    w.needs_rearm = false
+    w.tried = false
+}
+
+fn open_watches(mut w: Watcher, cfg: donor.model.MachineConfig, internal_dir: str) needs { std.sys.Fs } {
+    let handles = std.sys.pal_watch_linux_open() catch {
+        _ => {
+            w.active = false
+            return
+        }
+    }
+    w.fd = handles.ifd
+    w.ep = handles.ep
+    let dirs = donor.scan.sync_dirs(cfg, internal_dir)
+    for dir in dirs {
+        let bytes = std.bytes.of_str(dir)
+        let wd = std.sys.pal_watch_linux_add_watch(w.fd, bytes.view_of(), WATCH_MASK)
+        if wd >= 0i32 {
+            w.watch_count += 1
+        }
+    }
+    if w.watch_count == 0 {
+        release_fds(mut w)
+        w.active = false
+    } else {
+        w.active = true
+        w.needs_rearm = false
+    }
+}
+
+/// Ensures watches match the current sync configuration. Cheap when unchanged (signature match
+/// and no directory/overflow rearm requested). Falls back to `active = false` when inotify cannot
+/// be opened, watched, or is unavailable on this host.
+pub fn ensure(mut w: Watcher, cfg: donor.model.MachineConfig, internal_dir: str) needs { std.sys.Fs } {
+    let sig = signature(cfg, internal_dir)
+    if w.active {
+        if sig == w.signature && !w.needs_rearm {
+            return
+        }
+        release_fds(mut w)
+    } else if w.tried && sig == w.signature {
+        return
+    }
+    w.signature = sig
+    w.tried = true
+    open_watches(mut w, cfg, internal_dir)
+}
+
+fn u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+/// Drains all queued inotify events non-blocking. Returns true when a sync-relevant filesystem
+/// event was seen. Directory create/delete/move events and queue overflow request a rearm so new
+/// subtrees get watched on the next `ensure`.
+pub fn drain(mut w: Watcher) -> bool needs { std.sys.Fs } {
+    if !w.active || w.fd < 0i32 {
+        return false
+    }
+    let saw = false
+    let buf: [u8; 8192] = [0u8; 8192]
+    loop {
+        let n = std.sys.pal_watch_linux_read(w.fd, mut buf)
+        if n <= 0i64 {
+            break
+        }
+        let total = n.to_u64()
+        let pos = 0u64
+        while pos + 16u64 <= total {
+            let mask = u32_le(buf, pos + 4u64)
+            let len = u32_le(buf, pos + 12u64).to_u64()
+            let next = pos + 16u64 + len
+            if next > total {
+                break
+            }
+            if (mask & IN_Q_OVERFLOW) != 0u32 {
+                w.needs_rearm = true
+                saw = true
+            }
+            if (mask & IN_IGNORED) != 0u32 {
+                w.needs_rearm = true
+            }
+            if (mask & EVENT_BITS) != 0u32 {
+                saw = true
+            }
+            if (mask & IN_ISDIR) != 0u32 && (mask & DIR_EVENT_BITS) != 0u32 {
+                w.needs_rearm = true
+            }
+            pos = next
+        }
+    }
+    saw
+}
+
+pub fn label(w: Watcher) -> str {
+    if w.active { "inotify".clone() } else { "polling".clone() }
+}

@@ -1,0 +1,903 @@
+/// Sync engine: three-way, path-scoped replication between machines through the shared store.
+///
+/// Rules:
+/// - Only paths covered by `cfg.sync.enabled` take part; everything else stays backup-only.
+/// - Each machine publishes a signed manifest with its latest revision per enabled path.
+///   Chunks are content-addressed and shared with backups.
+/// - A machine with `can_publish` off (Restore mode / receive-only) never uploads chunks or
+///   publishes a manifest; it only receives.
+/// - Merge compares local, remote and the last common baseline. One-sided changes fast-forward.
+///   When both sides changed differently, the local file stays, the remote version is saved as
+///   `<name>.conflict-<machine>-<hash>` beside it, and the path is marked conflicted. A remote
+///   deletion against a locally modified file keeps the local file. Nothing is overwritten.
+/// - A promoted dataset ("active everywhere", `sync/active.json`, signed) is applied once to
+///   machines whose baseline predates the promotion, keeping any differing local version as a
+///   conflict copy.
+namespace donor.sync
+
+@derive(Eq, Show)
+pub struct SyncReport {
+    pub pushed: u64 = 0
+    pub pulled: u64 = 0
+    pub pulled_bytes: u64 = 0
+    pub deletions: u64 = 0
+    pub uploaded_chunks: u64 = 0
+    pub uploaded_bytes: u64 = 0
+    pub dedup_chunks: u64 = 0
+    pub active_applied: u64 = 0
+    pub conflicts: u64 = 0
+    pub conflict_keys: Vec<str> = []
+    pub untrusted: Vec<str> = []
+    pub errors: Vec<str> = []
+    pub published_manifest: bool = false
+    pub seq: u64 = 0
+    pub elapsed_ms: u64 = 0
+}
+
+struct LocalItem {
+    key: str = ""
+    exists: bool = false
+    entry: donor.model.SyncEntry = donor.model.SyncEntry {}
+}
+
+struct Peer {
+    machine_id: str = ""
+    body: donor.model.ManifestBody = donor.model.ManifestBody {}
+}
+
+/// Content id of a symlink target.
+pub fn symlink_hash(target: str) -> str {
+    let raw = std.bytes.of_str("symlink:$target")
+    donor.chunker.hash_hex(raw)
+}
+
+/// Whether two `(deleted, hash)` states are the same.
+pub fn same_state(del_a: bool, hash_a: str, del_b: bool, hash_b: str) -> bool {
+    if del_a || del_b {
+        del_a == del_b
+    } else {
+        hash_a == hash_b
+    }
+}
+
+/// Whether `(deleted, hash)` differs from the recorded common baseline. Without a baseline a
+/// live value counts as changed and an absent value (deletion/tombstone) does not.
+pub fn changed_from_base(deleted: bool, hash: str, base: donor.state.SyncBase) -> bool {
+    if !base.has_base {
+        return !deleted
+    }
+    !same_state(deleted, hash, base.base_deleted, base.base_hash)
+}
+
+fn root_paths_of(cfg: donor.model.MachineConfig) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for s in cfg.sources {
+        m.insert(s.label.clone(), s.path.clone())
+    }
+    m
+}
+
+fn find_local(items: Vec<LocalItem>, key: str) -> Option<u64> {
+    let i: u64 = 0
+    for it in items {
+        if it.key == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn local_state(items: Vec<LocalItem>, key: str) -> (bool, str) {
+    if find_local(items, key) is .Some(i) {
+        if items[i].exists {
+            return (false, items[i].entry.hash.clone())
+        }
+    }
+    (true, "")
+}
+
+/// Refreshes the scan cache after a remote entry was written, so the next scan does not
+/// re-read or re-hash the applied file.
+fn cache_applied(mut st: donor.state.MachineState, roots: Map<str, str>, e: donor.model.SyncEntry) needs { std.sys.Fs } {
+    if e.deleted {
+        let kept: Vec<donor.state.CachedFile> = []
+        for f in st.files {
+            if f.root != e.root || f.path != e.path {
+                kept.push(f.clone())
+            }
+        }
+        st.files = kept
+        return
+    }
+    if e.kind != .File {
+        return
+    }
+    let root_dir = roots.lookup(e.root) ?? ""
+    if root_dir.is_empty() {
+        return
+    }
+    let dest = std.path.join(root_dir, e.path)
+    let mtime = e.mtime_ns
+    let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest)?) } catch { std.sys.IoError { .. } => .None }
+    if stat_opt is .Some(info) {
+        mtime = info.modified.ns
+    }
+    let cached = donor.state.CachedFile {
+        root: e.root.clone()
+        path: e.path.clone()
+        size: e.size
+        mtime_ns: mtime
+        hash: e.hash.clone()
+        chunks: e.chunks.clone()
+    }
+    if donor.state.find_file_index(st, e.root, e.path) is .Some(ci) {
+        st.files[ci] = cached
+    } else {
+        st.files.push(cached)
+    }
+}
+
+fn mark_local(mut items: Vec<LocalItem>, e: donor.model.SyncEntry) {
+    let key = donor.model.sync_key(e)
+    if find_local(items, key) is .Some(i) {
+        items[i].exists = !e.deleted
+        items[i].entry = e.clone()
+        return
+    }
+    if !e.deleted {
+        items.push(LocalItem { key, exists: true, entry: e.clone() })
+    }
+}
+
+fn own_trust_lines(cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> Vec<str> {
+    let out = Vec.with_capacity<str>(cfg.trusted_keys.len() + 1)
+    for k in cfg.trusted_keys {
+        out.push(k.clone())
+    }
+    out.push(donor.identity.trust_line(cfg.machine_id, ident.ed25519_pub))
+    out
+}
+
+/// Increments the manifest publish sequence and returns the new value.
+fn bump_seq(mut body: donor.model.ManifestBody, mut st: donor.state.MachineState) -> u64 {
+    let next = if body.seq > st.seq { body.seq } else { st.seq }
+    body.seq = next + 1
+    st.seq = next + 1
+    body.seq
+}
+
+/// Fetches and authenticates all chunks of a file entry into one buffer. Fails `.BadResponse`
+/// when a chunk cannot be decoded or does not match its content id.
+fn fetch_entry_bytes(e: donor.model.SyncEntry) -> Vec<u8> needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    let data = Vec.with_capacity<u8>(e.size)
+    for c in e.chunks {
+        let key = donor.chunker.chunk_key("", c.hash)
+        let stored = donor.store.BlobStore.get(key)?
+        let raw = donor.chunker.decode_chunk(stored, c.hash) catch {
+            donor.chunker.ChunkError.BadMagic | donor.chunker.ChunkError.BadVersion | donor.chunker.ChunkError.BadCodec | donor.chunker.ChunkError.BadLength | donor.chunker.ChunkError.Corrupt | donor.chunker.ChunkError.HashMismatch => fail donor.store.StoreError.BadResponse,
+        }
+        data.push_bytes(raw)
+    }
+    data
+}
+
+/// Writes a remote entry's content into the source tree: file, symlink, or trash-move for a
+/// deletion. Returns the number of bytes written.
+fn apply_local(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    roots: Map<str, str>,
+    e: donor.model.SyncEntry,
+    now: i64,
+) -> u64 needs { donor.store.BlobStore, std.sys.Fs } fails { donor.store.StoreError } {
+    let root_dir = roots.lookup(e.root) ?? ""
+    if root_dir.is_empty() {
+        return 0
+    }
+    let dest = std.path.join(root_dir, e.path)
+    if e.deleted {
+        let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
+        if exists {
+            let stamp = donor.util.file_stamp(std.time.Timestamp { ns: now })
+            let trash = std.path.join(std.path.join(dir, "trash/$stamp"), "${e.root}/${e.path}")
+            let parent = std.path.parent(trash) ?? ""
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {} }
+            }
+            std.sys.Fs.rename(dest, trash) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Fs.remove(dest) catch { std.sys.IoError { .. } => {} }
+                }
+            }
+        }
+        return 0
+    }
+    let parent = std.path.parent(dest) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {} }
+    }
+    match e.kind {
+        .Symlink => {
+            let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
+            if exists {
+                std.sys.Fs.remove(dest) catch { std.sys.IoError { .. } => {} }
+            }
+            std.sys.Fs.symlink(e.target, dest) catch { std.sys.IoError { .. } => {} }
+            0
+        }
+        _ => {
+            let data = fetch_entry_bytes(e)?
+            std.sys.Fs.write_atomic(dest, data) catch { std.sys.IoError { .. } => {} }
+            data.len()
+        }
+    }
+}
+
+/// Writes the remote version beside the local file as a conflict copy. Returns the copy's
+/// `root/rel` key, or `""` when there was nothing to copy.
+fn write_conflict_copy(
+    roots: Map<str, str>,
+    e: donor.model.SyncEntry,
+    remote_machine: str,
+) -> str needs { donor.store.BlobStore, std.sys.Fs } fails { donor.store.StoreError } {
+    if e.deleted {
+        return ""
+    }
+    let root_dir = roots.lookup(e.root) ?? ""
+    if root_dir.is_empty() {
+        return ""
+    }
+    let dir_part = std.path.parent(e.path) ?? ""
+    let base = donor.util.basename(e.path)
+    let mshort = remote_machine.replace("m_", "")
+    let mshort = donor.util.short(mshort, 6)
+    let hshort = donor.util.short(e.hash, 8)
+    let leaf = "$base.conflict-$mshort-$hshort"
+    let rel = if dir_part.is_empty() { leaf } else { "$dir_part/$leaf" }
+    let dest = std.path.join(root_dir, rel)
+    let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
+    if exists {
+        return "${e.root}/$rel"
+    }
+    if e.kind == .Symlink {
+        std.sys.Fs.symlink(e.target, dest) catch { std.sys.IoError { .. } => {} }
+        return "${e.root}/$rel"
+    }
+    let data = fetch_entry_bytes(e)?
+    std.sys.Fs.write_atomic(dest, data) catch { std.sys.IoError { .. } => {} }
+    "${e.root}/$rel"
+}
+
+/// Builds the current local view of every sync-enabled path, offering changed file chunks to
+/// `up` and refreshing the scan cache in `st`.
+fn build_local_items(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    mut st: donor.state.MachineState,
+    mut up: donor.upload.Uploader,
+    now: i64,
+) -> Vec<LocalItem> needs { std.sys.Fs, donor.store.BlobStore } {
+    let items: Vec<LocalItem> = []
+    let roots = root_paths_of(cfg)
+    let scan = donor.scan.scan(cfg, dir, 0)
+    let spans: Vec<donor.chunker.Span> = []
+    let stored: Vec<u8> = []
+    let empty_hash = donor.chunker.hash_hex(b"")
+    for f in scan.files {
+        if f.kind == .Dir {
+            continue
+        }
+        if !donor.model.is_sync_enabled(cfg.sync.enabled, f.root, f.path) {
+            continue
+        }
+        let key = "${f.root}/${f.path}"
+        match f.kind {
+            .Symlink => {
+                let h = symlink_hash(f.target)
+                items.push(LocalItem {
+                    key
+                    exists: true
+                    entry: donor.model.SyncEntry {
+                        root: f.root.clone()
+                        path: f.path.clone()
+                        kind: .Symlink
+                        hash: h
+                        size: 0
+                        mtime_ns: f.mtime_ns
+                        mode: f.mode
+                        target: f.target.clone()
+                        deleted: false
+                    }
+                })
+            }
+            _ => {
+                let abs_root = roots.lookup(f.root) ?? ""
+                if abs_root.is_empty() {
+                    continue
+                }
+                let chunks: Vec<donor.model.ChunkRef> = []
+                let fhash = empty_hash.clone()
+                let known_from_cache = false
+                let size = f.size
+                if f.size == 0 {
+                    // Empty file: no chunks, hash of the empty chunk-id list.
+                    let cached = donor.state.CachedFile {
+                        root: f.root.clone()
+                        path: f.path.clone()
+                        size: 0
+                        mtime_ns: f.mtime_ns
+                        hash: empty_hash.clone()
+                    }
+                    if donor.state.find_file_index(st, f.root, f.path) is .Some(ci) {
+                        st.files[ci] = cached
+                    } else {
+                        st.files.push(cached)
+                    }
+                } else if donor.state.find_file_index(st, f.root, f.path) is .Some(ci) {
+                    let c = st.files[ci]
+                    if c.size == f.size && c.mtime_ns == f.mtime_ns && !c.hash.is_empty() {
+                        chunks = c.chunks.clone()
+                        fhash = c.hash.clone()
+                        known_from_cache = true
+                    }
+                }
+                if !known_from_cache && f.size > 0 {
+                    let abs = std.path.join(abs_root, f.path)
+                    let data = std.sys.Fs.read(abs) catch { std.sys.IoError { .. } => continue }
+                    donor.chunker.chunk_with_options(data, cfg.backup, mut spans)
+                    for sp in spans {
+                        let raw: [u8] = data[sp.off..sp.off + sp.len]
+                        let h = donor.chunker.hash_hex(raw)
+                        if donor.model.can_publish(cfg) {
+                            donor.upload.offer(mut up, raw, h.clone(), cfg.backup.compression, mut stored) catch { _ => {} }
+                        } else {
+                            up.dedup_chunks += 1
+                        }
+                        chunks.push(donor.model.ChunkRef { hash: h, size: sp.len })
+                    }
+                    fhash = donor.chunker.file_hash_from_chunks(chunks)
+                    let cached = donor.state.CachedFile {
+                        root: f.root.clone()
+                        path: f.path.clone()
+                        size: data.len()
+                        mtime_ns: f.mtime_ns
+                        hash: fhash.clone()
+                        chunks: chunks.clone()
+                    }
+                    if donor.state.find_file_index(st, f.root, f.path) is .Some(ci) {
+                        st.files[ci] = cached
+                    } else {
+                        st.files.push(cached)
+                    }
+                }
+                items.push(LocalItem {
+                    key
+                    exists: true
+                    entry: donor.model.SyncEntry {
+                        root: f.root.clone()
+                        path: f.path.clone()
+                        kind: .File
+                        hash: fhash
+                        size
+                        mtime_ns: f.mtime_ns
+                        mode: f.mode
+                        chunks
+                        deleted: false
+                    }
+                })
+            }
+        }
+    }
+    // Local deletions: paths we published before that are no longer present on disk.
+    for b in st.bases {
+        if !donor.model.is_sync_enabled(cfg.sync.enabled, donor.model.key_root(b.key), donor.model.key_path(b.key)) {
+            continue
+        }
+        if !b.has_published || b.local_deleted || b.local_hash.is_empty() {
+            continue
+        }
+        if find_local(items, b.key) is .None {
+            let (root, path) = donor.model.split_key(b.key)
+            items.push(LocalItem {
+                key: b.key.clone()
+                exists: false
+                entry: donor.model.SyncEntry { root, path, kind: .File, deleted: true, hash: "" }
+            })
+        }
+    }
+    items
+}
+
+/// Runs a sync: applies promoted datasets, publishes local changes (unless receive-only), and
+/// pulls trusted peers' changes.
+pub fn run_sync(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+) -> SyncReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } fails { donor.store.StoreError } {
+    run_sync_inner(dir, cfg, ident, true)?
+}
+
+fn run_sync_inner(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+    do_pull: bool,
+) -> SyncReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } fails { donor.store.StoreError } {
+    let start_ns = std.sys.Clock.now()
+    let now = std.sys.Clock.wall().ns
+    let report = SyncReport {}
+    let publisher = donor.model.can_publish(cfg)
+    let st = donor.state.load(dir, cfg.machine_id)
+    let dest_id = donor.config.destination_id(cfg.destination)
+    let up = donor.upload.init(dir, dest_id)
+    let roots = root_paths_of(cfg)
+
+    // Local view + chunk upload of changed local files.
+    let items = build_local_items(dir, cfg, mut st, mut up, now)
+    if publisher {
+        donor.upload.finish(mut up, dir, now)?
+    }
+    report.uploaded_chunks = up.new_chunks
+    report.uploaded_bytes = up.new_bytes
+    report.dedup_chunks = up.dedup_chunks
+
+    // Own manifest body (local cache or fresh).
+    let body = donor.model.ManifestBody {
+        machine_id: cfg.machine_id.clone()
+        name: cfg.name.clone()
+        ed25519_pub: ident.ed25519_pub.clone()
+        mode: cfg.mode
+        backup_source: cfg.backup_source
+        receive_only: cfg.receive_only
+    }
+    if donor.manifest.load_local_manifest(dir) is .Some(prev) {
+        if prev.body.machine_id == cfg.machine_id {
+            body = prev.body
+        }
+    }
+    body.name = cfg.name.clone()
+    body.ed25519_pub = ident.ed25519_pub.clone()
+    body.mode = cfg.mode
+    body.backup_source = cfg.backup_source
+    body.receive_only = cfg.receive_only
+
+    // ── 1. Apply promoted datasets ("active everywhere") ─────────────────────
+    if do_pull {
+        let known_keys = own_trust_lines(cfg, ident)
+        let active = donor.manifest.get_active("")?
+        for d in active.entries {
+            let r = d.entry.clone()
+            if !donor.manifest.desired_trusted(d, known_keys) {
+                continue
+            }
+            if !donor.model.is_sync_enabled(cfg.sync.enabled, r.root, r.path) {
+                continue
+            }
+            let key = donor.model.sync_key(r)
+            let base = donor.state.base_for(st, key)
+            if base.base_at >= d.set_at {
+                continue
+            }
+            let (l_del, l_hash) = local_state(items, key)
+            if !same_state(l_del, l_hash, r.deleted, r.hash) {
+                // Keep any differing local file as a conflict copy before adopting the promoted one.
+                if !l_del {
+                    if find_local(items, key) is .Some(li) {
+                        let _ = write_conflict_copy(roots, items[li].entry.clone(), d.from_machine)?
+                        report.conflict_keys.push(key.clone())
+                    }
+                }
+                let _ = apply_local(dir, cfg, roots, r.clone(), now)?
+                mark_local(mut items, r)
+                report.active_applied += 1
+            }
+            let nb = donor.state.SyncBase {
+                key: key.clone()
+                base_hash: r.hash.clone()
+                base_deleted: r.deleted
+                local_hash: base.local_hash.clone()
+                local_deleted: base.local_deleted
+                rev: base.rev
+                base_at: d.set_at
+                has_base: true
+                has_published: base.has_published
+            }
+            nb.pub_has_based_on = base.pub_has_based_on
+            nb.pub_based_on_hash = base.pub_based_on_hash.clone()
+            nb.pub_based_on_deleted = base.pub_based_on_deleted
+            donor.state.set_base(mut st, move nb)
+            donor.state.clear_conflict(mut st, key)
+        }
+    }
+
+    // ── 2. Publish local changes ─────────────────────────────────────────────
+    let body_changed = false
+    if publisher {
+        for it in items {
+            let key = it.key.clone()
+            let cur_deleted = !it.exists
+            let cur_hash = if cur_deleted { "" } else { it.entry.hash.clone() }
+            let base0 = donor.state.base_for(st, key)
+            if same_state(cur_deleted, cur_hash, base0.local_deleted, base0.local_hash) {
+                continue
+            }
+            let seq = bump_seq(mut body, mut st)
+            let e = it.entry.clone()
+            e.deleted = cur_deleted
+            e.updated_at = now
+            e.rev = seq
+            e.origin_machine = cfg.machine_id.clone()
+            e.origin_rev = seq
+            if base0.has_base {
+                e.has_based_on = true
+                e.based_on_hash = base0.base_hash.clone()
+                e.based_on_deleted = base0.base_deleted
+            } else if base0.has_published {
+                e.has_based_on = true
+                e.based_on_hash = base0.local_hash.clone()
+                e.based_on_deleted = base0.local_deleted
+            } else {
+                e.has_based_on = false
+                e.based_on_hash = ""
+                e.based_on_deleted = false
+            }
+            if cur_deleted {
+                e.hash = ""
+                e.chunks = []
+                e.target = ""
+            }
+            donor.manifest.set_sync_entry(mut body, e)
+            let nb = donor.state.SyncBase {
+                key: key.clone()
+                base_hash: base0.base_hash.clone()
+                base_deleted: base0.base_deleted
+                local_hash: cur_hash.clone()
+                local_deleted: cur_deleted
+                rev: seq
+                base_at: base0.base_at
+                has_base: base0.has_base
+                has_published: true
+            }
+            nb.pub_has_based_on = e.has_based_on
+            nb.pub_based_on_hash = e.based_on_hash.clone()
+            nb.pub_based_on_deleted = e.based_on_deleted
+            donor.state.set_base(mut st, move nb)
+            report.pushed += 1
+            body_changed = true
+        }
+        // Forget manifest entries for paths no longer enabled.
+        let stale: Vec<str> = []
+        for e in body.sync {
+            if !donor.model.is_sync_enabled(cfg.sync.enabled, e.root, e.path) {
+                stale.push(donor.model.sync_key(e))
+            }
+        }
+        for k in stale {
+            let (root, path) = donor.model.split_key(k)
+            let _ = donor.manifest.remove_sync_entry(mut body, root, path)
+            body_changed = true
+        }
+        let kept_bases: Vec<donor.state.SyncBase> = []
+        for b in st.bases {
+            if donor.model.is_sync_enabled(cfg.sync.enabled, donor.model.key_root(b.key), donor.model.key_path(b.key)) {
+                kept_bases.push(b.clone())
+            }
+        }
+        st.bases = kept_bases
+    }
+
+    // ── 3. Pull peers ────────────────────────────────────────────────────────
+    if do_pull {
+        let peers: Vec<Peer> = []
+        let ids = donor.manifest.list_machines("")?
+        for pid in ids {
+            if pid == cfg.machine_id {
+                continue
+            }
+            let got = donor.manifest.get_manifest("", pid) catch {
+                donor.store.StoreError.NotFound => continue,
+                donor.store.StoreError.BadResponse => {
+                    report.untrusted.push(pid.clone())
+                    continue
+                },
+                donor.store.StoreError.Denied => fail donor.store.StoreError.Denied,
+                donor.store.StoreError.Network => fail donor.store.StoreError.Network,
+                donor.store.StoreError.Server => fail donor.store.StoreError.Server,
+                donor.store.StoreError.Io => fail donor.store.StoreError.Io,
+                donor.store.StoreError.Config => fail donor.store.StoreError.Config,
+                donor.store.StoreError.Unsupported => fail donor.store.StoreError.Unsupported,
+            }
+            if got.body.machine_id != pid || !donor.manifest.manifest_signature_ok(got) {
+                report.untrusted.push(pid.clone())
+                continue
+            }
+            if !donor.manifest.trust_check(got.body.machine_id, got.body.ed25519_pub, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys) {
+                report.untrusted.push(pid.clone())
+                continue
+            }
+            if got.body.receive_only || got.body.mode == .Restore {
+                // A receive-only machine never publishes; ignore anything it might carry.
+                continue
+            }
+            peers.push(Peer { machine_id: pid.clone(), body: got.body })
+        }
+        for peer in peers {
+            for r in peer.body.sync {
+                if !donor.model.is_sync_enabled(cfg.sync.enabled, r.root, r.path) {
+                    continue
+                }
+                if r.kind == .Dir {
+                    continue
+                }
+                let key = donor.model.sync_key(r)
+                let (l_del, l_hash) = local_state(items, key)
+                let base = donor.state.base_for(st, key)
+                let same = same_state(l_del, l_hash, r.deleted, r.hash)
+                // 1. Both sides already agree: record the common state as the new baseline.
+                if same {
+                    if !base.has_base || changed_from_base(l_del, l_hash, base) || base.base_at == 0 {
+                        let nb = donor.state.SyncBase {
+                            key: key.clone()
+                            base_hash: r.hash.clone()
+                            base_deleted: r.deleted
+                            local_hash: base.local_hash.clone()
+                            local_deleted: base.local_deleted
+                            rev: base.rev
+                            base_at: now
+                            has_base: true
+                            has_published: base.has_published
+                        }
+                        nb.pub_has_based_on = base.pub_has_based_on
+                        nb.pub_based_on_hash = base.pub_based_on_hash.clone()
+                        nb.pub_based_on_deleted = base.pub_based_on_deleted
+                        donor.state.set_base(mut st, move nb)
+                    }
+                    donor.state.clear_conflict(mut st, key)
+                    continue
+                }
+                // 2. A peer's manifest can still carry our own earlier revision as a mirror.
+                if r.origin_machine == cfg.machine_id && r.origin_rev <= base.rev {
+                    continue
+                }
+                // 3. The remote entry is exactly what we last published, or exactly the state our
+                // last published revision was based on (an ancestor we already moved past).
+                if base.has_published && same_state(r.deleted, r.hash, base.local_deleted, base.local_hash) {
+                    continue
+                }
+                if base.pub_has_based_on && same_state(r.deleted, r.hash, base.pub_based_on_deleted, base.pub_based_on_hash) {
+                    continue
+                }
+                // 4. Clean fast-forward when the remote change was built on our current local
+                // state, or when we have not changed since the shared baseline.
+                let local_is_based = if r.has_based_on {
+                    same_state(l_del, l_hash, r.based_on_deleted, r.based_on_hash)
+                } else {
+                    l_del
+                } || (l_del && !base.has_published && !base.has_base)
+                let local_at_base = base.has_base && same_state(l_del, l_hash, base.base_deleted, base.base_hash)
+                let clean_apply = local_is_based || local_at_base
+                if clean_apply {
+                    let _ = apply_local(dir, cfg, roots, r, now)?
+                    cache_applied(mut st, roots, r)
+                    if r.deleted {
+                        report.deletions += 1
+                    } else {
+                        report.pulled += 1
+                        report.pulled_bytes += r.size
+                    }
+                    let published_hash = base.local_hash.clone()
+                    let published_deleted = base.local_deleted
+                    if publisher {
+                        let next_seq = bump_seq(mut body, mut st)
+                        let mirror = r.clone()
+                        mirror.rev = next_seq
+                        mirror.updated_at = now
+                        donor.manifest.set_sync_entry(mut body, mirror)
+                        published_hash = r.hash.clone()
+                        published_deleted = r.deleted
+                        body_changed = true
+                    }
+                    mark_local(mut items, r)
+                    let nb = donor.state.SyncBase {
+                        key: key.clone()
+                        base_hash: r.hash.clone()
+                        base_deleted: r.deleted
+                        local_hash: published_hash
+                        local_deleted: published_deleted
+                        rev: base.rev
+                        base_at: now
+                        has_base: true
+                        has_published: publisher || base.has_published
+                    }
+                    if publisher {
+                        nb.pub_has_based_on = r.has_based_on
+                        nb.pub_based_on_hash = r.based_on_hash.clone()
+                        nb.pub_based_on_deleted = r.based_on_deleted
+                    } else {
+                        nb.pub_has_based_on = base.pub_has_based_on
+                        nb.pub_based_on_hash = base.pub_based_on_hash.clone()
+                        nb.pub_based_on_deleted = base.pub_based_on_deleted
+                    }
+                    donor.state.set_base(mut st, move nb)
+                    donor.state.clear_conflict(mut st, key)
+                    continue
+                }
+                // 5. Local deletion versus a remote edit: resurrect the edited file so work is
+                // not lost, and report the conflict.
+                if l_del && !r.deleted {
+                    let _ = apply_local(dir, cfg, roots, r, now)?
+                    cache_applied(mut st, roots, r)
+                    let published_hash = base.local_hash.clone()
+                    let published_deleted = base.local_deleted
+                    if publisher {
+                        let next_seq = bump_seq(mut body, mut st)
+                        let mirror = r.clone()
+                        mirror.rev = next_seq
+                        mirror.updated_at = now
+                        donor.manifest.set_sync_entry(mut body, mirror)
+                        published_hash = r.hash.clone()
+                        published_deleted = r.deleted
+                        body_changed = true
+                    }
+                    mark_local(mut items, r)
+                    let nb = donor.state.SyncBase {
+                        key: key.clone()
+                        base_hash: r.hash.clone()
+                        base_deleted: false
+                        local_hash: published_hash
+                        local_deleted: published_deleted
+                        rev: base.rev
+                        base_at: now
+                        has_base: true
+                        has_published: publisher || base.has_published
+                    }
+                    if publisher {
+                        nb.pub_has_based_on = r.has_based_on
+                        nb.pub_based_on_hash = r.based_on_hash.clone()
+                        nb.pub_based_on_deleted = r.based_on_deleted
+                    } else {
+                        nb.pub_has_based_on = base.pub_has_based_on
+                        nb.pub_based_on_hash = base.pub_based_on_hash.clone()
+                        nb.pub_based_on_deleted = base.pub_based_on_deleted
+                    }
+                    donor.state.set_base(mut st, move nb)
+                    donor.state.clear_conflict(mut st, key)
+                    report.conflicts += 1
+                    report.conflict_keys.push(key.clone())
+                    continue
+                }
+                // 6. Both sides changed differently: keep local, store the remote version as a
+                // conflict copy (unless it is a deletion), and pause automatic merging.
+                let c = donor.state.Conflict {
+                    key: key.clone()
+                    remote_machine: peer.machine_id.clone()
+                    remote_hash: r.hash.clone()
+                    remote_deleted: r.deleted
+                    local_hash: l_hash.clone()
+                    local_deleted: l_del
+                    at: now
+                }
+                if donor.state.conflict_matches(st, c.clone()) {
+                    continue
+                }
+                if !r.deleted {
+                    let copy_key = write_conflict_copy(roots, r.clone(), peer.machine_id)?
+                    if !copy_key.is_empty() {
+                        report.conflict_keys.push(copy_key)
+                    }
+                }
+                donor.state.set_conflict(mut st, move c)
+                report.conflicts += 1
+                report.conflict_keys.push(key.clone())
+            }
+        }
+    }
+
+    // ── 4. Publish the updated manifest ──────────────────────────────────────
+    if publisher && body_changed {
+        body.seq = if body.seq > st.seq { body.seq } else { st.seq }
+        let signed = donor.manifest.sign_manifest(ident, move body) catch {
+            donor.identity.IdentityError.Io => fail donor.store.StoreError.Io,
+            donor.identity.IdentityError.Malformed => fail donor.store.StoreError.BadResponse,
+            donor.identity.IdentityError.Keygen => fail donor.store.StoreError.BadResponse,
+        }
+        donor.manifest.put_manifest("", signed)?
+        donor.manifest.save_local_manifest(dir, signed)
+        st.seq = signed.body.seq
+        report.published_manifest = true
+        report.seq = signed.body.seq
+    }
+    st.last_sync_at = now
+    let _ = donor.state.save(dir, st)
+    report.elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+    report
+}
+
+/// Makes the current local content of `key` (`"<root>/<rel>"`, a file or a folder) the active
+/// data set on every machine: publishes the local state, then signs and stores promoted-dataset
+/// records for every sync entry the key covers. Returns `false` when the path is not
+/// sync-enabled or has no local state to promote.
+pub fn promote(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+    key: str,
+) -> bool needs { std.os.Libc, donor.store.BlobStore, std.sys.Fs, std.sys.Clock } fails { donor.store.StoreError } {
+    if !donor.model.can_publish(cfg) || !donor.model.is_sync_enabled(cfg.sync.enabled, donor.model.key_root(key), donor.model.key_path(key)) {
+        return false
+    }
+    // Publish without pulling, so the current local content is what gets promoted.
+    let _ = run_sync_inner(dir, cfg, ident, false)?
+    let st = donor.state.load(dir, cfg.machine_id)
+    let body = donor.model.ManifestBody {}
+    if donor.manifest.load_local_manifest(dir) is .Some(prev) {
+        if prev.body.machine_id == cfg.machine_id {
+            body = prev.body
+        }
+    }
+    let matches: Vec<donor.model.SyncEntry> = []
+    for e in body.sync {
+        if e.root == donor.model.key_root(key) && donor.model.policy_covers(key, e.root, e.path) {
+            matches.push(e.clone())
+        }
+    }
+    if matches.len() == 0 {
+        return false
+    }
+    let now = std.sys.Clock.wall().ns
+    let active = donor.manifest.get_active("")?
+    let out: Vec<donor.model.DesiredEntry> = []
+    for d in active.entries {
+        if !(d.entry.root == donor.model.key_root(key) && donor.model.policy_covers(key, d.entry.root, d.entry.path)) {
+            out.push(d.clone())
+        }
+    }
+    for e in matches {
+        let desired = donor.manifest.make_desired(ident, e.clone(), cfg.machine_id, now) catch { _ => return false }
+        out.push(desired)
+        let k = donor.model.sync_key(e)
+        let b0 = donor.state.base_for(st, k)
+        let nb = donor.state.SyncBase {
+            key: k.clone()
+            base_hash: e.hash.clone()
+            base_deleted: e.deleted
+            local_hash: b0.local_hash.clone()
+            local_deleted: b0.local_deleted
+            rev: b0.rev
+            base_at: now
+            has_base: true
+            has_published: b0.has_published
+            pub_has_based_on: b0.pub_has_based_on
+            pub_based_on_hash: b0.pub_based_on_hash.clone()
+            pub_based_on_deleted: b0.pub_based_on_deleted
+        }
+        donor.state.set_base(mut st, move nb)
+        donor.state.clear_conflict(mut st, k)
+    }
+    donor.manifest.put_active("", donor.model.ActiveDoc { version: 1, entries: out })?
+    let _ = donor.state.save(dir, st)
+    true
+}
+
+/// Removes the promoted-dataset records covered by `key` (a file or a folder).
+pub fn unpromote(dir: str, cfg: donor.model.MachineConfig, key: str) -> bool needs { std.os.Libc, donor.store.BlobStore } fails { donor.store.StoreError } {
+    if !donor.model.can_publish(cfg) {
+        return false
+    }
+    let active = donor.manifest.get_active("")?
+    let out: Vec<donor.model.DesiredEntry> = []
+    let removed = false
+    for d in active.entries {
+        if d.entry.root == donor.model.key_root(key) && donor.model.policy_covers(key, d.entry.root, d.entry.path) {
+            removed = true
+        } else {
+            out.push(d.clone())
+        }
+    }
+    if removed {
+        donor.manifest.put_active("", donor.model.ActiveDoc { version: 1, entries: out })?
+    }
+    removed
+}

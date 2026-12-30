@@ -1,0 +1,2174 @@
+namespace bloodpdf
+
+// ============================================================================
+// Pure-Blood Text Processing, UTF-8, Line Breaking, Justification,
+// Text-Transform, List Markers & Text Decoration (caps: [], zero unsafe)
+// ============================================================================
+
+pub struct WrappedLine {
+    pub text: str
+    pub width: f64
+    pub word_spacing: f64
+    pub is_last: bool
+    pub hard_break: bool
+}
+
+// ============================================================================
+// Safe Full UTF-8 Decoder / Encoder (Zero Panic on Malformed Bytes)
+// ============================================================================
+
+pub fn decode_utf8_bytes_lossy(bytes: [u8]) -> Vec<u32> {
+    let n = bytes.len()
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80 {
+            out.push(b0.to_u32())
+            i += 1
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1 < n {
+            let b1 = bytes[i + 1]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+                if cp >= 0x80 {
+                    out.push(cp)
+                    i += 2
+                    continue
+                }
+            }
+            out.push(0xFFFDu32)
+            i += 1
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2 < n {
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                    | ((b1 & 0x3Fu8).to_u32() << 6)
+                    | (b2 & 0x3Fu8).to_u32()
+                if cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF) {
+                    out.push(cp)
+                    i += 3
+                    continue
+                }
+            }
+            out.push(0xFFFDu32)
+            i += 1
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3 < n {
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            let b3 = bytes[i + 3]
+            if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18)
+                    | ((b1 & 0x3Fu8).to_u32() << 12)
+                    | ((b2 & 0x3Fu8).to_u32() << 6)
+                    | (b3 & 0x3Fu8).to_u32()
+                if cp >= 0x10000 && cp <= 0x10FFFF {
+                    out.push(cp)
+                    i += 4
+                    continue
+                }
+            }
+            out.push(0xFFFDu32)
+            i += 1
+        } else {
+            out.push(0xFFFDu32)
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn decode_utf8_codepoints(s: str) -> Vec<u32> {
+    let raw = std.bytes.of_str(s)
+    decode_utf8_bytes_lossy(raw.view_of())
+}
+
+pub fn encode_utf8_codepoints(cps: Vec<u32>) -> str {
+    let out = std.bytes.Bytes.with_capacity(cps.len() * 2)
+    for i in 0..cps.len() {
+        let cp = cps[i]
+        let valid = if cp <= 0x10FFFF && (cp < 0xD800 || cp > 0xDFFF) { cp } else { 0xFFFDu32 }
+        let _ = out.push_scalar(valid)
+    }
+    out.into_str_lossy()
+}
+
+pub fn is_format_ignorable_cp(cp: u32) -> bool {
+    cp == 0x00ADu32 || cp == 0x034Fu32 || cp == 0x061Cu32 || cp == 0xFEFFu32
+        || (cp >= 0x200Bu32 && cp <= 0x200Fu32)
+        || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+        || (cp >= 0x2060u32 && cp <= 0x2069u32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+}
+
+pub fn text_strip_format_ignorables(s: str) -> str {
+    let has_hi = for i in 0..s.len() {
+        if s.byte(i) >= 0xC2u8 { break true }
+    } else { false }
+    if !has_hi { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if !is_format_ignorable_cp(cp) {
+            let _ = out.push_scalar(cp)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn text_strip_soft_hyphens(s: str) -> str {
+    if !s.contains("\u{00AD}") {
+        return s.clone()
+    }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && s.byte(i) == 0xC2u8 && s.byte(i + 1) == 0xADu8 {
+            i += 2
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn text_encode_range(cps: [u32], from: u64, to: u64, append_hyphen: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity((to - from) * 2 + 1)
+    for i in from..to {
+        let cp = cps[i]
+        if cp == 0x00ADu32 || cp == 0x200Bu32 || cp == 0x2060u32 { continue }
+        let valid = if cp <= 0x10FFFF && (cp < 0xD800 || cp > 0xDFFF) { cp } else { 0xFFFDu32 }
+        let _ = out.push_scalar(valid)
+    }
+    if append_hyphen {
+        out.push_byte(45u8)
+    }
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// Text Transform (Unicode + Turkish Aware)
+// ============================================================================
+
+priv const TEXT_CASE_PAIRS: [u16; 20] = [
+    0x011F, 0x011E, 0x015F, 0x015E, 0x00FF, 0x0178, 0x0153, 0x0152, 0x0161, 0x0160,
+    0x017E, 0x017D, 0x03AC, 0x0386, 0x03CC, 0x038C, 0x0491, 0x0490, 0x0131, 0x0049,
+]
+
+priv fn text_to_upper_cp(cp: u32) -> u32 {
+    if (cp >= 97 && cp <= 122) || (cp >= 0x00E0 && cp <= 0x00FE && cp != 0x00F7)
+        || (cp >= 0x0430 && cp <= 0x044F) { return cp - 32 }
+    if cp >= 0x03B1 && cp <= 0x03CB { return if cp == 0x03C2 { 0x03A3u32 } else { cp - 32 } }
+    if cp >= 0x03AD && cp <= 0x03AF { return cp - 0x25 }
+    if cp >= 0x03CD && cp <= 0x03CE { return cp - 0x3F }
+    if cp >= 0x0450 && cp <= 0x045F { return cp - 80 }
+    if cp <= 0xFFFF {
+        let c16 = cp.to_u16()
+        let i: u64 = 0
+        while i < 20 {
+            if TEXT_CASE_PAIRS[i] == c16 { return TEXT_CASE_PAIRS[i + 1].to_u32() }
+            i += 2
+        }
+    }
+    cp
+}
+
+priv fn text_to_lower_cp(cp: u32) -> u32 {
+    if (cp >= 65 && cp <= 90) || (cp >= 0x00C0 && cp <= 0x00DE && cp != 0x00D7)
+        || (cp >= 0x0391 && cp <= 0x03AB && cp != 0x03A2)
+        || (cp >= 0x0410 && cp <= 0x042F) { return cp + 32 }
+    if cp >= 0x0388 && cp <= 0x038A { return cp + 0x25 }
+    if cp >= 0x038E && cp <= 0x038F { return cp + 0x3F }
+    if cp >= 0x0400 && cp <= 0x040F { return cp + 80 }
+    if cp == 0x0130 { return 0x0069 }
+    if cp <= 0xFFFF {
+        let c16 = cp.to_u16()
+        let i: u64 = 0
+        while i < 18 {
+            if TEXT_CASE_PAIRS[i + 1] == c16 { return TEXT_CASE_PAIRS[i].to_u32() }
+            i += 2
+        }
+    }
+    cp
+}
+
+priv fn text_is_word_sep(cp: u32) -> bool {
+    // UAX #29 word-break non-word separators for CSS text-transform: capitalize
+    // Keeps '_' (95), '\'' (39), and U+2019 (right single quote) inside words ("foo_bar" -> "Foo_bar", "don't" -> "Don't").
+    cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 12 || cp == 0x00A0
+        || (cp >= 33 && cp <= 38) // ! " # $ % &
+        || (cp >= 40 && cp <= 47) // ( ) * + , - . /
+        || (cp >= 58 && cp <= 64) // : ; < = > ? @
+        || (cp >= 91 && cp <= 94) // [ \ ] ^
+        || cp == 96 // `
+        || (cp >= 123 && cp <= 126) // { | } ~
+        || (cp >= 0x00A1 && cp <= 0x00BF)
+        || (cp >= 0x2000 && cp <= 0x206F && cp != 0x2019)
+}
+
+priv fn text_is_capitalize_skip_punct(cp: u32) -> bool {
+    cp <= 47 || (cp >= 58 && cp <= 64) || (cp >= 91 && cp <= 96) || (cp >= 123 && cp <= 126)
+        || (cp >= 0x00A0 && cp <= 0x00BF) || (cp >= 0x2000 && cp <= 0x206F)
+}
+
+priv fn text_is_turkic_lang(lang: str) -> bool {
+    let t = std.text.ascii_lower_str(lang.trim())
+    if t.len() < 2 {
+        return false
+    }
+    let is_tr = t.starts_with("tr")
+    let is_az = t.starts_with("az")
+    if !is_tr && !is_az {
+        return false
+    }
+    t.len() == 2 || t.byte(2) == 45 || t.byte(2) == 95 // '-' or '_'
+}
+
+priv fn text_push_upper_char(mut out: std.bytes.Bytes, ch: std.text.Char, turkic: bool) {
+    let cp: u32 = ch
+    if cp == 0x00DF { // German ß -> SS
+        out.push_byte(83u8)
+        out.push_byte(83u8)
+        return
+    }
+    if turkic && cp == 0x0069 { // Turkish/Azeri i -> İ
+        let _ = out.push_scalar(0x0130u32)
+        return
+    }
+    let up = text_to_upper_cp(cp)
+    if up == cp && cp > 127 {
+        let std_up: u32 = std.text.upper_char(ch)
+        let _ = out.push_scalar(std_up)
+    } else {
+        let _ = out.push_scalar(up)
+    }
+}
+
+priv fn text_push_lower_char(mut out: std.bytes.Bytes, ch: std.text.Char, turkic: bool) {
+    let cp: u32 = ch
+    if turkic && cp == 0x0049 { // Turkish/Azeri I -> ı
+        let _ = out.push_scalar(0x0131u32)
+        return
+    }
+    let lo = text_to_lower_cp(cp)
+    if lo == cp && cp > 127 {
+        let std_lo: u32 = std.text.lower_char(ch)
+        let _ = out.push_scalar(std_lo)
+    } else {
+        let _ = out.push_scalar(lo)
+    }
+}
+
+pub fn transform_text_lang_state(text: str, transform: TextTransform, lang: str, mut at_word_start: bool) -> str {
+    if transform == TextTransform.None || text.is_empty() {
+        if !text.is_empty() {
+            // Keep capitalize word-start state accurate across inline runs even if an inner run has text-transform: none
+            for ch in text.chars() {
+                let cp: u32 = ch
+                if text_is_word_sep(cp) {
+                    at_word_start = true
+                } else if !text_is_capitalize_skip_punct(cp) {
+                    at_word_start = false
+                }
+            }
+        }
+        return text.clone()
+    }
+    let turkic = text_is_turkic_lang(lang)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    match transform {
+        TextTransform.None => return text.clone()
+        TextTransform.Uppercase => {
+            for ch in text.chars() {
+                text_push_upper_char(mut out, ch, turkic)
+                let cp: u32 = ch
+                if text_is_word_sep(cp) { at_word_start = true } else if !text_is_capitalize_skip_punct(cp) { at_word_start = false }
+            }
+        }
+        TextTransform.Lowercase => {
+            for ch in text.chars() {
+                text_push_lower_char(mut out, ch, turkic)
+                let cp: u32 = ch
+                if text_is_word_sep(cp) { at_word_start = true } else if !text_is_capitalize_skip_punct(cp) { at_word_start = false }
+            }
+        }
+        TextTransform.Capitalize => {
+            for ch in text.chars() {
+                let cp: u32 = ch
+                if text_is_word_sep(cp) {
+                    let _ = out.push_scalar(cp)
+                    at_word_start = true
+                } else if at_word_start {
+                    if text_is_capitalize_skip_punct(cp) {
+                        let _ = out.push_scalar(cp)
+                    } else {
+                        if cp == 0x00DF { // Titlecase ß -> Ss
+                            out.push_byte(83u8)
+                            out.push_byte(115u8)
+                        } else {
+                            text_push_upper_char(mut out, ch, turkic)
+                        }
+                        at_word_start = false
+                    }
+                } else {
+                    let _ = out.push_scalar(cp)
+                }
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn transform_text_lang(text: str, transform: TextTransform, lang: str) -> str {
+    let at_word_start = true
+    transform_text_lang_state(text, transform, lang, mut at_word_start)
+}
+
+pub fn transform_text(text: str, transform: TextTransform) -> str {
+    transform_text_lang(text, transform, "")
+}
+
+// ============================================================================
+// Small-Caps Segmentation & Shaping (font-variant: small-caps)
+// ============================================================================
+
+pub struct SmallCapsSegment {
+    pub text: str
+    pub is_small_cap: bool
+    pub font_size: f64
+}
+
+pub fn is_small_caps_lowercase_cp(cp: u32) -> bool {
+    if cp >= 97 && cp <= 122 {
+        return true
+    }
+    if cp == 0x00DF {
+        return true
+    }
+    text_to_upper_cp(cp) != cp
+}
+
+// Exact Blink FontPlatformData synthetic small-caps size: lroundf(size_px * 0.7f)
+pub fn blink_small_caps_size_pt(font_size: f64) -> f64 {
+    if font_size <= 0.0 {
+        return 0.0
+    }
+    let px = font_size * (96.0 / 72.0)
+    let sc_px = std.f64.floor(px * 0.7 + 0.5)
+    sc_px * 0.75
+}
+
+pub fn split_small_caps_segments(text: str, font_size: f64, lang: str) -> Vec<SmallCapsSegment> {
+    let segs: Vec<SmallCapsSegment> = []
+    if text.is_empty() {
+        return segs
+    }
+    let turkic = text_is_turkic_lang(lang)
+    let small_size = blink_small_caps_size_pt(font_size)
+    let cur = std.bytes.Bytes.new()
+    let cur_small = false
+    let has_cur = false
+
+    for ch in text.chars() {
+        let cp: u32 = ch
+        let is_low = is_small_caps_lowercase_cp(cp)
+        if has_cur && is_low != cur_small {
+            segs.push(SmallCapsSegment {
+                text: cur.into_str_lossy()
+                is_small_cap: cur_small
+                font_size: if cur_small { small_size } else { font_size }
+            })
+            cur = std.bytes.Bytes.new()
+        }
+        cur_small = is_low
+        has_cur = true
+        if is_low {
+            text_push_upper_char(mut cur, ch, turkic)
+        } else {
+            let _ = cur.push_scalar(cp)
+        }
+    }
+    if has_cur {
+        segs.push(SmallCapsSegment {
+            text: cur.into_str_lossy()
+            is_small_cap: cur_small
+            font_size: if cur_small { small_size } else { font_size }
+        })
+    }
+    segs
+}
+
+pub fn shape_small_caps_runs(
+    mut reg: FontRegistry,
+    font_id: u32,
+    text: str,
+    font_size: f64,
+    color: Color,
+    x: f64,
+    y: f64,
+    letter_spacing: f64,
+    word_spacing: f64,
+    lang: str,
+) -> Vec<TextRun> {
+    let segs = split_small_caps_segments(text, font_size, lang)
+    let runs: Vec<TextRun> = []
+    let cur_x = x
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        let run = reg.shape_run(
+            font_id, seg.text, seg.font_size, color, cur_x, y, letter_spacing, word_spacing
+        )
+        cur_x += run.width
+        runs.push(run)
+    }
+    runs
+}
+
+// ============================================================================
+// Arabic Contextual Joining, Presentation Forms-B Fallback & BiDi Reordering
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ArabicJoinType {
+    NonJoining   // U (spaces, digits, Hamza U+0621, ZWNJ U+200C)
+    RightJoining // R (Alef, Dal, Thal, Reh, Zain, Waw, Teh Marbuta, ...)
+    DualJoining  // D (Beh, Teh, Seen, Lam, Meem, Noon, Heh, Yeh, ...)
+    JoinCausing  // C (Tatweel U+0640, ZWJ U+200D)
+    Transparent  // T (Harakat & combining marks)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ArabicForm {
+    Isol
+    Init
+    Medi
+    Fina
+}
+
+@derive(Copy)
+pub struct BidiRunSpan {
+    pub start: u64
+    pub end: u64
+    pub is_rtl: bool
+}
+
+// Packed 256-byte O(1) property table for U+0600..U+06FF:
+// bits 0..2 = ArabicJoinType (0=U, 1=R, 2=D, 3=C, 4=T), bit 3 = is_combining_mark, bits 4..7 = bidi_char_class
+priv const ARABIC_PROPS_0600: [u8; 256] = [
+    80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 128u8, 48u8, 48u8, 48u8,
+    156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 48u8, 52u8, 48u8, 48u8, 48u8,
+    50u8, 48u8, 49u8, 49u8, 49u8, 49u8, 50u8, 49u8, 50u8, 49u8, 50u8, 50u8, 50u8, 50u8, 50u8, 49u8,
+    49u8, 49u8, 49u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8,
+    51u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 49u8, 50u8, 50u8, 156u8, 156u8, 156u8, 156u8, 156u8,
+    156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8,
+    80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 80u8, 112u8, 80u8, 80u8, 48u8, 50u8, 50u8,
+    156u8, 49u8, 49u8, 49u8, 48u8, 49u8, 49u8, 49u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8,
+    50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 49u8, 49u8, 49u8, 49u8, 49u8, 49u8, 49u8, 49u8,
+    49u8, 49u8, 49u8, 49u8, 49u8, 49u8, 49u8, 49u8, 49u8, 49u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8,
+    50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8,
+    50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8, 50u8,
+    49u8, 50u8, 50u8, 49u8, 49u8, 49u8, 49u8, 49u8, 49u8, 49u8, 49u8, 49u8, 50u8, 49u8, 50u8, 49u8,
+    50u8, 50u8, 49u8, 49u8, 48u8, 49u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 156u8, 80u8, 48u8, 156u8,
+    156u8, 156u8, 156u8, 156u8, 156u8, 48u8, 48u8, 156u8, 156u8, 48u8, 156u8, 156u8, 156u8, 156u8, 49u8, 49u8,
+    64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 50u8, 50u8, 50u8, 48u8, 48u8, 50u8
+]
+
+pub fn text_is_combining_mark(cp: u32) -> bool {
+    if cp >= 0x0600 && cp <= 0x06FF {
+        return (ARABIC_PROPS_0600[(cp - 0x0600).to_u64()] & 8u8) != 0u8
+    }
+    if cp < 0x0300 { return false }
+    (cp >= 0x08CA && cp <= 0x08FF && cp != 0x08E2) // Arabic Extended-A marks
+        || (cp >= 0x0591 && cp <= 0x05BD) // Hebrew cantillation & niqqud marks
+        || cp == 0x05BF || cp == 0x05C1 || cp == 0x05C2 || cp == 0x05C4 || cp == 0x05C5 || cp == 0x05C7
+        || (cp >= 0x0900 && cp <= 0x0902) // Devanagari chandrabindu / anusvara
+        || cp == 0x093A || cp == 0x093C || cp == 0x094D // Devanagari nukta / virama
+        || (cp >= 0x0941 && cp <= 0x0948) // Devanagari non-spacing vowel signs
+        || (cp >= 0x0951 && cp <= 0x0957) || cp == 0x0962 || cp == 0x0963
+        || cp == 0x0E31 || (cp >= 0x0E34 && cp <= 0x0E3A) // Thai non-spacing vowel marks
+        || (cp >= 0x0E47 && cp <= 0x0E4E)                 // Thai tone & sign marks
+        || (cp >= 0x0300 && cp <= 0x036F) // Combining Diacritical Marks (Latin/Vietnamese/Greek)
+        || (cp >= 0x1AB0 && cp <= 0x1AFF)
+        || (cp >= 0x1DC0 && cp <= 0x1DFF)
+        || (cp >= 0x20D0 && cp <= 0x20FF)
+        || (cp >= 0xFE20 && cp <= 0xFE2F)
+}
+
+pub fn arabic_join_type(cp: u32) -> ArabicJoinType {
+    if cp >= 0x0600 && cp <= 0x06FF {
+        let jt = ARABIC_PROPS_0600[(cp - 0x0600).to_u64()] & 7u8
+        if jt == 2u8 { return ArabicJoinType.DualJoining }
+        if jt == 4u8 { return ArabicJoinType.Transparent }
+        if jt == 1u8 { return ArabicJoinType.RightJoining }
+        if jt == 3u8 { return ArabicJoinType.JoinCausing }
+        return ArabicJoinType.NonJoining
+    }
+    if cp == 0x200D {
+        return ArabicJoinType.JoinCausing
+    }
+    if cp == 0x200B || cp == 0x200C {
+        return ArabicJoinType.NonJoining
+    }
+    if text_is_combining_mark(cp) || is_format_ignorable_cp(cp) {
+        return ArabicJoinType.Transparent
+    }
+    // Arabic Supplement (U+0750..U+077F)
+    if cp >= 0x0750 && cp <= 0x077F {
+        if (cp >= 0x0759 && cp <= 0x075B)
+            || cp == 0x076B || cp == 0x076C
+            || cp == 0x0771
+            || cp == 0x0773 || cp == 0x0774
+            || cp == 0x0778 || cp == 0x0779
+        {
+            return ArabicJoinType.RightJoining
+        }
+        return ArabicJoinType.DualJoining
+    }
+    // Arabic Extended-A (U+08A0..U+08C8; U+08AD & U+08C9 are NonJoining; U+08CA..U+08D2 are marks)
+    if cp >= 0x08A0 && cp <= 0x08C8 {
+        if cp == 0x08AD {
+            return ArabicJoinType.NonJoining
+        }
+        if cp == 0x08AA || cp == 0x08AB || cp == 0x08AC || cp == 0x08AE || cp == 0x08B1 || cp == 0x08B2 || cp == 0x08B9 {
+            return ArabicJoinType.RightJoining
+        }
+        return ArabicJoinType.DualJoining
+    }
+    ArabicJoinType.NonJoining
+}
+
+// Compute contextual Arabic joining forms (Isol / Init / Medi / Fina) in logical order,
+// transparently skipping combining marks (T) on both sides per Unicode §9.2.
+pub fn arabic_compute_forms(cps: [u32]) -> Vec<ArabicForm> {
+    let n = cps.len()
+    let forms = Vec.filled<ArabicForm>(n, ArabicForm.Isol)
+    if n == 0 {
+        return forms
+    }
+    let jtypes = Vec.filled<ArabicJoinType>(n, ArabicJoinType.NonJoining)
+    let prev_left = Vec.filled<bool>(n, false)
+    let cur_left = false
+    for i in 0..n {
+        let jt = arabic_join_type(cps[i])
+        jtypes[i] = jt
+        prev_left[i] = cur_left
+        if jt != ArabicJoinType.Transparent {
+            cur_left = jt == ArabicJoinType.DualJoining || jt == ArabicJoinType.JoinCausing
+        }
+    }
+    let cur_right = false
+    let i = n
+    while i > 0 {
+        i -= 1
+        let jt = jtypes[i]
+        if jt == ArabicJoinType.RightJoining {
+            forms[i] = if prev_left[i] { ArabicForm.Fina } else { ArabicForm.Isol }
+        } else if jt == ArabicJoinType.DualJoining {
+            forms[i] = if prev_left[i] && cur_right {
+                ArabicForm.Medi
+            } else if prev_left[i] {
+                ArabicForm.Fina
+            } else if cur_right {
+                ArabicForm.Init
+            } else {
+                ArabicForm.Isol
+            }
+        }
+        if jt != ArabicJoinType.Transparent {
+            cur_right = jt == ArabicJoinType.RightJoining
+                || jt == ArabicJoinType.DualJoining
+                || jt == ArabicJoinType.JoinCausing
+        }
+    }
+    forms
+}
+
+// Packed 41-byte table for Arabic U+0622..U+064A -> Presentation Forms-B (0xFE80 + low7)
+// Bit 7 (0x80) = dual-joining (4 forms), 0 = right-joining (2 forms), 0xFF = gap.
+const ARABIC_PFB_PACKED: [u8; 41] = [
+    1u8, 3u8, 5u8, 7u8, 137u8, 13u8, 143u8, 19u8, 149u8, 153u8,
+    157u8, 161u8, 165u8, 41u8, 43u8, 45u8, 47u8, 177u8, 181u8, 185u8,
+    189u8, 193u8, 197u8, 201u8, 205u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 209u8, 213u8, 217u8, 221u8, 225u8, 229u8, 233u8, 109u8, 111u8,
+    241u8
+]
+
+// Compact Arabic Presentation Forms-B (U+FE80..U+FEFC) + Persian/Urdu Forms-A fallback
+// Used when a font lacks OpenType GSUB Arabic contextual tables.
+pub fn arabic_presentation_form(cp: u32, form: ArabicForm) -> u32 {
+    if cp == 0x0621 {
+        return 0xFE80u32
+    }
+    let off: u32 = match form {
+        ArabicForm.Isol => 0u32
+        ArabicForm.Fina => 1u32
+        ArabicForm.Init => 2u32
+        ArabicForm.Medi => 3u32
+    }
+    let r_off: u32 = if form == ArabicForm.Fina || form == ArabicForm.Medi { 1u32 } else { 0u32 }
+    if cp >= 0x0622 && cp <= 0x064A {
+        let entry = ARABIC_PFB_PACKED[(cp - 0x0622).to_u64()]
+        if entry == 0xFFu8 {
+            return cp
+        }
+        let base = 0xFE80u32 + (entry & 0x7Fu8).to_u32()
+        return base + (if (entry & 0x80u8) != 0 { off } else { r_off })
+    }
+    // Compact Persian / Urdu Presentation Forms-A
+    match cp {
+        0x067E => 0xFB56u32 + off, 0x0686 => 0xFB7Au32 + off, 0x0698 => 0xFB8Au32 + r_off
+        0x06A9 => 0xFB8Eu32 + off, 0x06AF => 0xFB92u32 + off, 0x06C1 => 0xFBA6u32 + off
+        0x06CC => 0xFBFCu32 + off, 0x06D2 => 0xFBAEu32 + r_off, _ => cp
+    }
+}
+
+// Lam (U+0644) + Alef variant ligature fallback in Presentation Forms-B
+pub fn arabic_lam_alef_form(alef_cp: u32, lam_joins_prev: bool) -> Option<u32> {
+    let f: u32 = if lam_joins_prev { 1u32 } else { 0u32 }
+    match alef_cp {
+        0x0622 => .Some(0xFEF5u32 + f) // لآ
+        0x0623 => .Some(0xFEF7u32 + f) // لأ
+        0x0625 => .Some(0xFEF9u32 + f) // لإ
+        0x0627 => .Some(0xFEFBu32 + f) // لا
+        _ => .None
+    }
+}
+
+pub fn text_is_rtl_cp(cp: u32) -> bool {
+    (cp >= 0x0590 && cp <= 0x05FF)       // Hebrew
+        || (cp >= 0x0600 && cp <= 0x06FF) // Arabic
+        || (cp >= 0x0700 && cp <= 0x08FF) // Syriac / Thaana / NKo / Arabic Extended
+        || (cp >= 0xFB50 && cp <= 0xFDFF) // Arabic Presentation Forms-A
+        || (cp >= 0xFE70 && cp <= 0xFEFF) // Arabic Presentation Forms-B
+}
+
+priv fn text_is_arabic_digit(cp: u32) -> bool {
+    (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9)
+}
+
+priv const RTL_MIRROR_PAIRS: [u16; 18] = [
+    40, 41, 91, 93, 123, 125, 60, 62, 0x00AB, 0x00BB,
+    0x2039, 0x203A, 0x2329, 0x232A, 0x3008, 0x3009, 0xFF08, 0xFF09,
+]
+
+pub fn text_mirror_rtl_cp(cp: u32) -> u32 {
+    if cp <= 0xFFFF {
+        let c16 = cp.to_u16()
+        for i in 0u64..18u64 {
+            if RTL_MIRROR_PAIRS[i] == c16 { return RTL_MIRROR_PAIRS[i ^ 1u64].to_u32() }
+        }
+    }
+    cp
+}
+
+pub fn text_has_bidi_controls(text: str) -> bool {
+    let has_hi = for i in 0..text.len() {
+        if text.byte(i) >= 0xD8u8 { break true }
+    } else { false }
+    if !has_hi { return false }
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp == 0x061Cu32 || cp == 0x200Eu32 || cp == 0x200Fu32
+            || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+            || (cp >= 0x2066u32 && cp <= 0x2069u32)
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn text_has_rtl_chars(text: str) -> bool {
+    // Fast ASCII/Latin-1 check: UTF-8 RTL codepoints (>= U+0590) always have lead byte >= 0xD6
+    let has_hi = for i in 0..text.len() {
+        if text.byte(i) >= 0xD6u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_hi {
+        return false
+    }
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if text_is_rtl_cp(cp) && !text_is_arabic_digit(cp) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn text_has_arabic_chars(text: str) -> bool {
+    let has_hi = for i in 0..text.len() {
+        if text.byte(i) >= 0xD8u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_hi {
+        return false
+    }
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if (cp >= 0x0600 && cp <= 0x06FF)
+            || (cp >= 0x0750 && cp <= 0x077F)
+            || (cp >= 0x08A0 && cp <= 0x08FF)
+            || (cp >= 0xFB50 && cp <= 0xFDFF)
+            || (cp >= 0xFE70 && cp <= 0xFEFF)
+        {
+            return true
+        }
+    }
+    false
+}
+
+// UAX #9 Bidi character classes (compact u8 encoding):
+// 0=ON, 1=L, 2=R, 3=AL, 4=EN, 5=AN, 6=ES, 7=ET, 8=CS, 9=NSM,
+// 10=BN, 11=WS, 12=LRE, 13=RLE, 14=PDF, 15=LRO, 16=RLO,
+// 17=LRI, 18=RLI, 19=FSI, 20=PDI, 21=B, 22=S
+priv fn bidi_char_class(cp: u32) -> u8 {
+    if cp >= 0x0600 && cp <= 0x06FF {
+        return ARABIC_PROPS_0600[(cp - 0x0600).to_u64()] >> 4u8
+    }
+    if cp == 0x200Eu32 { return 1u8 }
+    if cp == 0x200Fu32 { return 2u8 }
+    if cp == 0x061Cu32 { return 3u8 }
+    if cp >= 0x202Au32 && cp <= 0x202Eu32 { return (12u32 + (cp - 0x202Au32)).to_u8() }
+    if cp >= 0x2066u32 && cp <= 0x2069u32 { return (17u32 + (cp - 0x2066u32)).to_u8() }
+    if cp == 10 || cp == 13 || (cp >= 28 && cp <= 30) || cp == 0x0085u32 || cp == 0x2029u32 { return 21u8 }
+    if cp == 9 || cp == 11 || cp == 31 { return 22u8 }
+    if cp == 32 || cp == 12 || cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32 || cp == 0x205Fu32 || cp == 0x3000u32
+    {
+        return 11u8
+    }
+    if cp <= 8 || (cp >= 14 && cp <= 27) || (cp >= 0x7F && cp <= 0x84) || (cp >= 0x86 && cp <= 0x9F)
+        || cp == 0x00ADu32 || (cp >= 0x200Bu32 && cp <= 0x200Du32)
+        || (cp >= 0x2060u32 && cp <= 0x2064u32) || cp == 0xFEFFu32
+    {
+        return 10u8
+    }
+    if text_is_combining_mark(cp) || cp == 0x034Fu32 || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) { return 9u8 }
+    if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) { return 1u8 }
+    if (cp >= 48 && cp <= 57) || (cp >= 0x06F0 && cp <= 0x06F9)
+        || cp == 0x00B2 || cp == 0x00B3 || cp == 0x00B9
+    {
+        return 4u8
+    }
+    if cp == 43 || cp == 45 { return 6u8 } // + -
+    if cp == 44 || cp == 46 || cp == 47 || cp == 58 || cp == 0x00A0 || cp == 0x060C
+        || cp == 0xFF0C || cp == 0xFF0E || cp == 0xFF0F || cp == 0xFF1A
+    {
+        return 8u8
+    }
+    if cp == 37 || cp == 36 || cp == 35 || cp == 0x00A2 || cp == 0x00A3 || cp == 0x00A4 || cp == 0x00A5
+        || cp == 0x00B0 || cp == 0x00B1 || cp == 0x066A
+        || (cp >= 0x20A0 && cp <= 0x20CF)
+    {
+        return 7u8
+    }
+    if (cp >= 0x0660 && cp <= 0x0669) || cp == 0x066B || cp == 0x066C
+        || (cp >= 0x0600 && cp <= 0x0605) || cp == 0x06DD || cp == 0x08E2
+    {
+        return 5u8
+    }
+    if (cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0x07C0 && cp <= 0x07FF) || (cp >= 0xFB1D && cp <= 0xFB4F) {
+        return 2u8
+    }
+    if (cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x08FF)
+        || (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF)
+    {
+        return 3u8
+    }
+    if cp == 0xFFFCu32 || cp < 0x00C0 || (cp >= 0x2000 && cp <= 0x2BFF) || (cp >= 0x3000 && cp <= 0x303F)
+        || cp == 0x00D7 || cp == 0x00F7
+        || (cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20)
+        || (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65)
+    {
+        return 0u8
+    }
+    1u8
+}
+
+pub fn text_bidi_char_class(cp: u32) -> u8 {
+    bidi_char_class(cp)
+}
+
+priv fn bidi_norm_bracket(cp: u32) -> u32 {
+    if cp == 0x2329u32 { 0x3008u32 } else if cp == 0x232Au32 { 0x3009u32 } else { cp }
+}
+
+priv const BIDI_BRACKETS: [u16; 14] = [
+    40, 41, 91, 93, 123, 125, 0x3008, 0x3009, 0xFF08, 0xFF09, 0xFF3B, 0xFF3D, 0xFF5B, 0xFF5D,
+]
+
+priv fn bidi_open_bracket_close(cp: u32) -> u32 {
+    let n = bidi_norm_bracket(cp)
+    if n <= 0xFFFF {
+        let c16 = n.to_u16()
+        let i: u64 = 0
+        while i < 14 {
+            if BIDI_BRACKETS[i] == c16 { return BIDI_BRACKETS[i + 1].to_u32() }
+            i += 2
+        }
+    }
+    0u32
+}
+
+priv fn bidi_is_close_bracket(cp: u32) -> bool {
+    let n = bidi_norm_bracket(cp)
+    if n <= 0xFFFF {
+        let c16 = n.to_u16()
+        let i: u64 = 1
+        while i < 14 {
+            if BIDI_BRACKETS[i] == c16 { return true }
+            i += 2
+        }
+    }
+    false
+}
+
+priv fn bidi_strong_for_neutral(c: u8) -> u8 {
+    if c == 1u8 { 1u8 } else if c == 2u8 || c == 4u8 || c == 5u8 { 2u8 } else { 0u8 }
+}
+
+priv fn bidi_is_ni(c: u8) -> bool {
+    c != 1u8 && c != 2u8 && c != 4u8 && c != 5u8
+}
+
+priv fn bidi_is_x9(c: u8) -> bool {
+    c == 10u8 || (c >= 12u8 && c <= 16u8)
+}
+
+priv fn bidi_first_strong_impl(cps: [u32], stop_on_pdi: bool) -> i8 {
+    let iso_depth: u32 = 0
+    for i in 0..cps.len() {
+        let cp = cps[i]
+        if cp == 0x2066u32 || cp == 0x2067u32 || cp == 0x2068u32 {
+            iso_depth += 1
+        } else if cp == 0x2069u32 {
+            if iso_depth > 0 { iso_depth -= 1 } else if stop_on_pdi { return 0i8 }
+        } else if iso_depth == 0 {
+            let c = bidi_char_class(cp)
+            if c == 1u8 { return -1i8 }
+            if c == 2u8 || c == 3u8 { return 1i8 }
+        }
+    }
+    0i8
+}
+
+pub fn bidi_first_strong_dir(cps: [u32]) -> i8 {
+    bidi_first_strong_impl(cps, false)
+}
+
+pub fn bidi_first_strong_rtl(cps: [u32]) -> bool {
+    bidi_first_strong_impl(cps, false) == 1i8
+}
+
+priv fn bidi_resolve_irs(
+    cps: [u32],
+    orig_cls: [u8],
+    seq: [u32],
+    seq_lv: u8,
+    sos: u8,
+    eos: u8,
+    mut cls: Vec<u8>,
+    mut levels: Vec<u8>,
+) {
+    let m = seq.len()
+    if m == 0 { return }
+    let is_odd = (seq_lv & 1u8) == 1u8
+    let embed_dir: u8 = if is_odd { 2u8 } else { 1u8 }
+    let opp_dir: u8 = if is_odd { 1u8 } else { 2u8 }
+
+    // W1: NSM takes preceding char's type (or ON after LRI/RLI/FSI/PDI, or sos at start)
+    for k in 0..m {
+        let idx = seq[k].to_u64()
+        if cls[idx] == 9u8 {
+            if k == 0 {
+                cls[idx] = sos
+            } else {
+                let prev_idx = seq[k - 1].to_u64()
+                let poc = orig_cls[prev_idx]
+                cls[idx] = if poc >= 17u8 && poc <= 20u8 { 0u8 } else { cls[prev_idx] }
+            }
+        }
+    }
+
+    // W2: EN -> AN when last strong type is AL; W3: AL -> R
+    let last_strong = sos
+    for k in 0..m {
+        let idx = seq[k].to_u64()
+        let c = cls[idx]
+        if c == 1u8 || c == 2u8 || c == 3u8 {
+            last_strong = c
+            if c == 3u8 { cls[idx] = 2u8 }
+        } else if c == 4u8 && last_strong == 3u8 {
+            cls[idx] = 5u8
+        }
+    }
+
+    // W4: Single ES between EN..EN -> EN; single CS between EN..EN -> EN or AN..AN -> AN
+    for k in 1..m {
+        if k + 1 >= m { break }
+        let idx = seq[k].to_u64()
+        let c = cls[idx]
+        let p = cls[seq[k - 1].to_u64()]
+        let nx = cls[seq[k + 1].to_u64()]
+        if c == 6u8 && p == 4u8 && nx == 4u8 {
+            cls[idx] = 4u8
+        } else if c == 8u8 && p == nx && (p == 4u8 || p == 5u8) {
+            cls[idx] = p
+        }
+    }
+
+    // W5: Contiguous ET adjacent to EN -> EN
+    let wi: u64 = 0
+    while wi < m {
+        if cls[seq[wi].to_u64()] != 7u8 { wi += 1; continue }
+        let wj = wi
+        while wj < m && cls[seq[wj].to_u64()] == 7u8 { wj += 1 }
+        if (wi > 0 && cls[seq[wi - 1].to_u64()] == 4u8) || (wj < m && cls[seq[wj].to_u64()] == 4u8) {
+            for k in wi..wj { cls[seq[k].to_u64()] = 4u8 }
+        }
+        wi = wj
+    }
+
+    // W6: Remaining ES/ET/CS -> ON
+    for k in 0..m {
+        let idx = seq[k].to_u64()
+        let c = cls[idx]
+        if c == 6u8 || c == 7u8 || c == 8u8 {
+            cls[idx] = 0u8
+        }
+    }
+
+    // W7: EN -> L when last strong type is L
+    let ls7 = sos
+    for k in 0..m {
+        let idx = seq[k].to_u64()
+        let c = cls[idx]
+        if c == 1u8 || c == 2u8 {
+            ls7 = c
+        } else if c == 4u8 && ls7 == 1u8 {
+            cls[idx] = 1u8
+        }
+    }
+
+    // N0: Paired Brackets Algorithm (BD16 + N0)
+    let st_idx: Vec<u32> = []
+    let st_close: Vec<u32> = []
+    let pair_o: Vec<u32> = []
+    let pair_c: Vec<u32> = []
+    for k in 0..m {
+        let idx = seq[k].to_u64()
+        if cls[idx] != 0u8 { continue }
+        let cp = cps[idx]
+        let expected_c = bidi_open_bracket_close(cp)
+        if expected_c != 0u32 {
+            if st_idx.len() >= 63 {
+                pair_o.truncate(0)
+                pair_c.truncate(0)
+                break
+            }
+            st_idx.push(k.to_u32())
+            st_close.push(expected_c)
+        } else if bidi_is_close_bracket(cp) && !st_idx.is_empty() {
+            let ncp = bidi_norm_bracket(cp)
+            let sp = st_idx.len()
+            while sp > 0 {
+                sp -= 1
+                if st_close[sp] == ncp {
+                    pair_o.push(st_idx[sp])
+                    pair_c.push(k.to_u32())
+                    st_idx.truncate(sp)
+                    st_close.truncate(sp)
+                    break
+                }
+            }
+        }
+    }
+    for pi in 1..pair_o.len() {
+        let ko = pair_o[pi]
+        let kc = pair_c[pi]
+        let pj = pi
+        while pj > 0 && pair_o[pj - 1] > ko {
+            pair_o[pj] = pair_o[pj - 1]
+            pair_c[pj] = pair_c[pj - 1]
+            pj -= 1
+        }
+        pair_o[pj] = ko
+        pair_c[pj] = kc
+    }
+    for pi in 0..pair_o.len() {
+        let o = pair_o[pi].to_u64()
+        let c = pair_c[pi].to_u64()
+        let has_embed = false
+        let has_opp = false
+        for k in (o + 1)..c {
+            let s = bidi_strong_for_neutral(cls[seq[k].to_u64()])
+            if s == embed_dir { has_embed = true; break }
+            if s == opp_dir { has_opp = true }
+        }
+        let res_dir: u8 = if has_embed {
+            embed_dir
+        } else if has_opp {
+            let ctx_dir = sos
+            let p = o
+            while p > 0 {
+                p -= 1
+                let s = bidi_strong_for_neutral(cls[seq[p].to_u64()])
+                if s != 0u8 {
+                    ctx_dir = s
+                    break
+                }
+            }
+            ctx_dir
+        } else {
+            0u8
+        }
+        if res_dir != 0u8 {
+            cls[seq[o].to_u64()] = res_dir
+            cls[seq[c].to_u64()] = res_dir
+            let mo = o + 1
+            while mo < m && orig_cls[seq[mo].to_u64()] == 9u8 { cls[seq[mo].to_u64()] = res_dir; mo += 1 }
+            let mc = c + 1
+            while mc < m && orig_cls[seq[mc].to_u64()] == 9u8 { cls[seq[mc].to_u64()] = res_dir; mc += 1 }
+        }
+    }
+
+    // N1 & N2: Resolve remaining NI runs using surrounding strong types (EN/AN count as R)
+    let ni: u64 = 0
+    while ni < m {
+        if !bidi_is_ni(cls[seq[ni].to_u64()]) { ni += 1; continue }
+        let nj = ni
+        while nj < m && bidi_is_ni(cls[seq[nj].to_u64()]) { nj += 1 }
+        let prev_s = if ni > 0 { bidi_strong_for_neutral(cls[seq[ni - 1].to_u64()]) } else { sos }
+        let next_s = if nj < m { bidi_strong_for_neutral(cls[seq[nj].to_u64()]) } else { eos }
+        let res = if prev_s != 0u8 && prev_s == next_s { prev_s } else { embed_dir }
+        for k in ni..nj { cls[seq[k].to_u64()] = res }
+        ni = nj
+    }
+
+    // I1 & I2: Assign implicit embedding levels
+    for k in 0..m {
+        let idx = seq[k].to_u64()
+        let c = cls[idx]
+        if !is_odd {
+            levels[idx] = if c == 2u8 { seq_lv + 1u8 } else if c == 4u8 || c == 5u8 { seq_lv + 2u8 } else { seq_lv }
+        } else {
+            levels[idx] = if c == 1u8 || c == 4u8 || c == 5u8 { seq_lv + 1u8 } else { seq_lv }
+        }
+    }
+}
+
+// UAX #9 BiDi level resolver (X1-X10, W1-W7, N0 paired brackets, N1-N2, I1-I2, L1).
+// Returns per-codepoint embedding levels (even = LTR, odd = RTL).
+pub fn bidi_resolve_levels(cps: [u32], base_rtl: bool) -> Vec<u8> {
+    let n = cps.len()
+    let base_lv: u8 = if base_rtl { 1u8 } else { 0u8 }
+    let levels = Vec.filled<u8>(n, base_lv)
+    if n == 0 {
+        return levels
+    }
+
+    let orig_cls = Vec.filled<u8>(n, 0u8)
+    let cls = Vec.filled<u8>(n, 0u8)
+    let has_explicit = false
+    for i in 0..n {
+        let c = bidi_char_class(cps[i])
+        orig_cls[i] = c
+        cls[i] = c
+        if c == 10u8 || (c >= 12u8 && c <= 20u8) {
+            has_explicit = true
+        }
+    }
+
+    if !has_explicit {
+        let seq: Vec<u32> = Vec.with_capacity<u32>(n)
+        for i in 0..n { seq.push(i.to_u32()) }
+        let dir: u8 = if base_rtl { 2u8 } else { 1u8 }
+        bidi_resolve_irs(cps, orig_cls.view_of(), seq.view_of(), base_lv, dir, dir, mut cls, mut levels)
+    } else {
+        // X1-X8: Directional status stack (max_depth = 125), packed u32 = lv | (ov << 8) | (iso << 10)
+        let n32 = n.to_u32()
+        let st: Vec<u32> = [base_lv.to_u32()]
+        let st_open: Vec<u32> = []
+        let iso_pair = Vec.filled<u32>(n, n32)
+        let is_matched_pdi = Vec.filled<bool>(n, false)
+        let overflow_iso: u32 = 0
+        let overflow_emb: u32 = 0
+        let valid_iso: u32 = 0
+
+        for i in 0..n {
+            let c = orig_cls[i]
+            let top = st.len() - 1
+            let entry = st[top]
+            let cur_lv = (entry & 0xFFu32).to_u8()
+            let cur_ov = ((entry >> 8) & 3u32).to_u8()
+            if c == 12u8 || c == 13u8 || c == 15u8 || c == 16u8 {
+                levels[i] = cur_lv
+                let nlv: u8 = if c == 13u8 || c == 16u8 { (cur_lv + 1u8) | 1u8 } else { (cur_lv + 2u8) & 0xFEu8 }
+                if nlv <= 125u8 && overflow_iso == 0 && overflow_emb == 0 {
+                    let ov: u32 = if c == 15u8 { 1u32 } else if c == 16u8 { 2u32 } else { 0u32 }
+                    st.push(nlv.to_u32() | (ov << 8))
+                } else if overflow_iso == 0 {
+                    overflow_emb += 1
+                }
+            } else if c == 17u8 || c == 18u8 || c == 19u8 {
+                levels[i] = cur_lv
+                if cur_ov != 0u8 { cls[i] = cur_ov }
+                let is_r = c == 18u8 || (c == 19u8 && bidi_first_strong_impl(cps[i + 1..n], true) == 1i8)
+                let nlv: u8 = if is_r { (cur_lv + 1u8) | 1u8 } else { (cur_lv + 2u8) & 0xFEu8 }
+                if nlv <= 125u8 && overflow_iso == 0 && overflow_emb == 0 {
+                    valid_iso += 1
+                    st.push(nlv.to_u32() | 0x400u32)
+                    st_open.push(i.to_u32())
+                } else {
+                    overflow_iso += 1
+                }
+            } else if c == 20u8 {
+                if overflow_iso > 0 {
+                    overflow_iso -= 1
+                } else if valid_iso > 0 {
+                    overflow_emb = 0
+                    while st.len() > 1 && (st[st.len() - 1] & 0x400u32) == 0u32 {
+                        st.truncate(st.len() - 1)
+                    }
+                    if st.len() > 1 { st.truncate(st.len() - 1) }
+                    valid_iso -= 1
+                    if !st_open.is_empty() {
+                        let oi = st_open[st_open.len() - 1].to_u64()
+                        st_open.truncate(st_open.len() - 1)
+                        iso_pair[oi] = i.to_u32()
+                        is_matched_pdi[i] = true
+                    }
+                }
+                let ne = st[st.len() - 1]
+                levels[i] = (ne & 0xFFu32).to_u8()
+                let nov = ((ne >> 8) & 3u32).to_u8()
+                if nov != 0u8 { cls[i] = nov }
+            } else if c == 14u8 {
+                levels[i] = cur_lv
+                if overflow_iso == 0 {
+                    if overflow_emb > 0 {
+                        overflow_emb -= 1
+                    } else if (entry & 0x400u32) == 0u32 && st.len() >= 2 {
+                        st.truncate(top)
+                    }
+                }
+            } else if c == 21u8 {
+                levels[i] = base_lv
+                st.truncate(1); st_open.truncate(0)
+                overflow_iso = 0; overflow_emb = 0; valid_iso = 0
+            } else {
+                levels[i] = cur_lv
+                if c != 10u8 && cur_ov != 0u8 {
+                    cls[i] = cur_ov
+                }
+            }
+        }
+
+        // X9 & X10: Build non-X9 level runs and link isolate pairs into Isolating Run Sequences
+        let non_x9: Vec<u32> = Vec.with_capacity<u32>(n)
+        for i in 0..n {
+            if !bidi_is_x9(orig_cls[i]) { non_x9.push(i.to_u32()) }
+        }
+        let run_s: Vec<u32> = []
+        let run_e: Vec<u32> = []
+        let run_of_idx = Vec.filled<u32>(n, n32)
+        let nx_len = non_x9.len()
+        let ri: u64 = 0
+        while ri < nx_len {
+            let r_lv = levels[non_x9[ri].to_u64()]
+            let r_id = run_s.len().to_u32()
+            let rj = ri
+            while rj < nx_len && levels[non_x9[rj].to_u64()] == r_lv {
+                let idx = non_x9[rj].to_u64()
+                if rj > ri && is_matched_pdi[idx] { break }
+                run_of_idx[idx] = r_id
+                rj += 1
+                if iso_pair[idx] < n32 { break }
+            }
+            run_s.push(ri.to_u32())
+            run_e.push(rj.to_u32())
+            ri = rj
+        }
+        let orig_lv = levels.clone()
+        for r in 0..run_s.len() {
+            let first_idx = non_x9[run_s[r].to_u64()].to_u64()
+            if is_matched_pdi[first_idx] { continue }
+            let seq: Vec<u32> = []
+            let cur_r = r
+            let last_nx_pos = run_e[r].to_u64() - 1
+            loop {
+                for p in run_s[cur_r].to_u64()..run_e[cur_r].to_u64() { seq.push(non_x9[p]) }
+                last_nx_pos = run_e[cur_r].to_u64() - 1
+                let tail_idx = non_x9[last_nx_pos].to_u64()
+                let mate = iso_pair[tail_idx]
+                if mate < n32 && run_of_idx[mate.to_u64()].to_u64() < run_s.len() {
+                    cur_r = run_of_idx[mate.to_u64()].to_u64()
+                } else {
+                    break
+                }
+            }
+            let slv = orig_lv[first_idx]
+            let prev_lv = if run_s[r] > 0u32 { orig_lv[non_x9[run_s[r].to_u64() - 1].to_u64()] } else { base_lv }
+            let sos_lv = if prev_lv > slv { prev_lv } else { slv }
+            let sos: u8 = if (sos_lv & 1u8) == 1u8 { 2u8 } else { 1u8 }
+            let tail_oc = orig_cls[non_x9[last_nx_pos].to_u64()]
+            let next_lv = if (tail_oc >= 17u8 && tail_oc <= 19u8) || last_nx_pos + 1 >= nx_len {
+                base_lv
+            } else {
+                orig_lv[non_x9[last_nx_pos + 1].to_u64()]
+            }
+            let eos_lv = if next_lv > slv { next_lv } else { slv }
+            let eos: u8 = if (eos_lv & 1u8) == 1u8 { 2u8 } else { 1u8 }
+            bidi_resolve_irs(cps, orig_cls.view_of(), seq.view_of(), slv, sos, eos, mut cls, mut levels)
+        }
+    }
+
+    // L1: Reset B, S, and preceding/trailing WS + isolate + X9 sequences to paragraph embedding level
+    for i in 0..(n + 1) {
+        if i == n || orig_cls[i] == 21u8 || orig_cls[i] == 22u8 {
+            if i < n { levels[i] = base_lv }
+            let j = i
+            while j > 0 {
+                j -= 1
+                let jc = orig_cls[j]
+                if jc >= 10u8 && jc <= 20u8 { levels[j] = base_lv } else { break }
+            }
+        }
+    }
+    levels
+}
+
+// Split logical codepoints into visual-order BiDi runs (UAX #9 + Rule L2).
+pub fn bidi_split_visual_runs(cps: [u32], base_rtl: bool) -> Vec<BidiRunSpan> {
+    let n = cps.len()
+    let spans: Vec<BidiRunSpan> = []
+    if n == 0 {
+        return spans
+    }
+    let levels = bidi_resolve_levels(cps, base_rtl)
+
+    // Group into contiguous same-level runs (ignoring X9 chars so they never split L2 runs,
+    // while keeping leading X9/ZWJ inside `start` so Arabic medial shaping sees leading U+200D)
+    let run_lv: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < n {
+        let start = pos
+        while pos < n && bidi_is_x9(bidi_char_class(cps[pos])) { pos += 1 }
+        if pos >= n { break }
+        let lv = levels[pos]
+        let end = pos + 1
+        while end < n && (levels[end] == lv || bidi_is_x9(bidi_char_class(cps[end]))) {
+            end += 1
+        }
+        spans.push(BidiRunSpan { start, end, is_rtl: (lv & 1u8) == 1u8 })
+        run_lv.push(lv)
+        pos = end
+    }
+
+    // UAX #9 Rule L2: reverse contiguous sequences of runs at level >= lv (lv = max_lv down to 1)
+    let lv: u8 = 0u8
+    for i in 0..run_lv.len() {
+        if run_lv[i] > lv { lv = run_lv[i] }
+    }
+    while lv >= 1u8 {
+        let ri: u64 = 0
+        while ri < spans.len() {
+            if run_lv[ri] < lv { ri += 1; continue }
+            let rj = ri
+            while rj < spans.len() && run_lv[rj] >= lv { rj += 1 }
+            let a = ri
+            let b = rj - 1
+            while a < b {
+                let ts = spans[a]; spans[a] = spans[b]; spans[b] = ts
+                let tl = run_lv[a]; run_lv[a] = run_lv[b]; run_lv[b] = tl
+                a += 1
+                b -= 1
+            }
+            ri = rj
+        }
+        lv -= 1u8
+    }
+    spans
+}
+
+// Reorder logical Unicode text into left-to-right visual order for an RTL paragraph:
+// - Strong RTL runs reverse base cluster order (keeping combining marks after their base!)
+// - Embedded LTR / digit runs keep left-to-right character order
+// - Top-level runs reverse so RTL flow progresses right-to-left
+pub fn reorder_rtl_visual(text: str) -> str {
+    let cps = decode_utf8_codepoints(text)
+    let n = cps.len()
+    if n == 0 {
+        return ""
+    }
+    let runs = bidi_split_visual_runs(cps.view_of(), true)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for ri in 0..runs.len() {
+        let span = runs[ri]
+        if !span.is_rtl {
+            for k in span.start..span.end {
+                let _ = out.push_scalar(cps[k])
+            }
+        } else {
+            // Collect base clusters [cluster_start..cluster_end) so combining marks stay after their base!
+            let c_starts: Vec<u64> = []
+            let c_ends: Vec<u64> = []
+            let p = span.start
+            while p < span.end {
+                let cs = p
+                p += 1
+                while p < span.end && text_is_combining_mark(cps[p]) {
+                    p += 1
+                }
+                c_starts.push(cs)
+                c_ends.push(p)
+            }
+            let ci = c_starts.len()
+            while ci > 0 {
+                ci -= 1
+                let cs = c_starts[ci]
+                let ce = c_ends[ci]
+                let _ = out.push_scalar(text_mirror_rtl_cp(cps[cs]))
+                for m in (cs + 1)..ce {
+                    let _ = out.push_scalar(cps[m])
+                }
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// White-Space Normalization
+// ============================================================================
+
+priv fn text_is_horiz_ws(cp: u32) -> bool {
+    cp == 32 || cp == 9 || cp == 12
+}
+
+pub fn collapse_whitespace_tab(text: str, ws: WhiteSpace, tab_size: f64) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    if ws == WhiteSpace.Normal || ws == WhiteSpace.Nowrap {
+        let n = text.len()
+        let needs_work = false
+        let prev_sp = false
+        for i in 0..n {
+            let b = text.byte(i)
+            if b == 32u8 {
+                if prev_sp {
+                    needs_work = true
+                    break
+                }
+                prev_sp = true
+            } else if b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+                needs_work = true
+                break
+            } else {
+                prev_sp = false
+            }
+        }
+        if !needs_work {
+            return text.clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        let prev_space = false
+        for i in 0..n {
+            let b = text.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+                if !prev_space {
+                    out.push_byte(32u8)
+                    prev_space = true
+                }
+            } else {
+                out.push_byte(b)
+                prev_space = false
+            }
+        }
+        return out.into_str_lossy()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    match ws {
+        WhiteSpace.Normal | WhiteSpace.Nowrap => {}
+        WhiteSpace.Pre | WhiteSpace.PreWrap | WhiteSpace.BreakSpaces => {
+            let ts: u64 = if tab_size <= 0.0 { 0u64 } else { std.f64.round(tab_size).to_u64() }
+            let col: u64 = 0
+            let prev_cr = false
+            for ch in text.chars() {
+                let cp: u32 = ch
+                if cp == 13 {
+                    out.push_byte(10)
+                    col = 0
+                    prev_cr = true
+                } else if cp == 10 {
+                    if !prev_cr {
+                        out.push_byte(10)
+                        col = 0
+                    }
+                    prev_cr = false
+                } else if cp == 9 {
+                    if ts > 0 {
+                        let step = ts - (col % ts)
+                        for _ in 0..step { out.push_byte(32) }
+                        col += step
+                    }
+                    prev_cr = false
+                } else {
+                    let _ = out.push_scalar(cp)
+                    col += 1
+                    prev_cr = false
+                }
+            }
+        }
+        WhiteSpace.PreLine => {
+            let prev_space = false
+            let prev_cr = false
+            for ch in text.chars() {
+                let cp: u32 = ch
+                if cp == 13 {
+                    out.push_byte(10)
+                    prev_space = true
+                    prev_cr = true
+                } else if cp == 10 {
+                    if !prev_cr {
+                        out.push_byte(10)
+                    }
+                    prev_space = true
+                    prev_cr = false
+                } else if text_is_horiz_ws(cp) {
+                    if !prev_space {
+                        out.push_byte(32)
+                        prev_space = true
+                    }
+                    prev_cr = false
+                } else {
+                    let _ = out.push_scalar(cp)
+                    prev_space = false
+                    prev_cr = false
+                }
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn collapse_whitespace_keep_tabs(text: str, ws: WhiteSpace) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    if ws == WhiteSpace.Pre || ws == WhiteSpace.PreWrap || ws == WhiteSpace.BreakSpaces {
+        let out = std.bytes.Bytes.with_capacity(text.len())
+        let prev_cr = false
+        for ch in text.chars() {
+            let cp: u32 = ch
+            if cp == 13 {
+                out.push_byte(10)
+                prev_cr = true
+            } else if cp == 10 {
+                if !prev_cr {
+                    out.push_byte(10)
+                }
+                prev_cr = false
+            } else {
+                let _ = out.push_scalar(cp)
+                prev_cr = false
+            }
+        }
+        return out.into_str_lossy()
+    }
+    collapse_whitespace_tab(text, ws, 8.0)
+}
+
+pub fn collapse_whitespace(text: str, ws: WhiteSpace) -> str {
+    collapse_whitespace_tab(text, ws, 8.0)
+}
+
+// ============================================================================
+// Word Wrapping & Justification
+// ============================================================================
+
+priv fn text_measure_slice(
+    reg: FontRegistry,
+    font_id: u32,
+    cps: [u32],
+    from: u64,
+    to: u64,
+    font_size: f64,
+    letter_spacing: f64,
+    word_spacing: f64,
+    ligatures: FontLigatures,
+    append_hyphen: bool,
+) -> f64 {
+    let allow_liga = ligatures.enabled(letter_spacing)
+    let w: f64 = 0.0
+    let prev_cp: u32 = 0
+    for i in from..to {
+        let cp = cps[i]
+        if is_format_ignorable_cp(cp) { continue }
+        if prev_cp != 0u32 {
+            w += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga)
+        }
+        w += reg.measure_codepoint(font_id, cp, font_size, allow_liga) + letter_spacing
+        if cp == 32u32 {
+            w += word_spacing
+        }
+        prev_cp = cp
+    }
+    if append_hyphen {
+        w += reg.measure_codepoint(font_id, 45u32, font_size, allow_liga) + letter_spacing
+    }
+    w
+}
+
+priv fn text_count_spaces(cps: [u32], from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    for i in from..to {
+        if cps[i] == 32u32 {
+            count += 1
+        }
+    }
+    count
+}
+
+// UAX #14 CJK Ideographs / Kana / Hangul line-breaking & Thai leading-vowel syllable breaks
+pub fn text_is_cjk_breakable(cp: u32) -> bool {
+    if cp >= 0x0E40 && cp <= 0x0E44 { return true } // Thai leading vowels (เ แ โ ใ ไ) start new syllables
+    if cp < 0x1100 { return false }
+    (cp >= 0x4E00 && cp <= 0x9FFF)       // CJK Unified Ideographs
+        || (cp >= 0x3400 && cp <= 0x4DBF) // CJK Ext A
+        || (cp >= 0x3000 && cp <= 0x30FF) // CJK Punctuation, Hiragana, Katakana
+        || (cp >= 0x31F0 && cp <= 0x31FF) // Katakana Phonetic Extensions
+        || (cp >= 0xAC00 && cp <= 0xD7AF) // Hangul Syllables
+        || (cp >= 0x1100 && cp <= 0x11FF) // Hangul Jamo
+        || (cp >= 0xF900 && cp <= 0xFAFF) // CJK Compatibility Ideographs
+        || (cp >= 0xFF01 && cp <= 0xFF9F) // Fullwidth Forms & Halfwidth Katakana
+}
+
+pub fn text_is_kinsoku_no_start(cp: u32) -> bool {
+    cp == 0x3001 || cp == 0x3002 // 、 。
+        || cp == 0xFF0C || cp == 0xFF0E || cp == 0xFF01 || cp == 0xFF1F // ， ． ！ ？
+        || cp == 0xFF1A || cp == 0xFF1B || cp == 0xFF09                 // ： ； ）
+        || cp == 0x3009 || cp == 0x300B || cp == 0x300D || cp == 0x300F // 〉 》 」 』
+        || cp == 0x3011 || cp == 0x3015 || cp == 0x30FB                 // 】 〕 ・
+}
+
+pub fn text_is_kinsoku_no_end(cp: u32) -> bool {
+    (cp >= 0x0E40 && cp <= 0x0E44) // Thai leading vowels never break AFTER
+        || cp == 0xFF08 || cp == 0x3008 || cp == 0x300A || cp == 0x300C || cp == 0x300E || cp == 0x3010 || cp == 0x3014
+}
+
+priv fn text_is_break_after(cp: u32) -> bool {
+    cp == 45 || cp == 47 || cp == 0x2010 || cp == 0x2013 || cp == 0x2014 // '-', '/', hyphen, en/em-dash
+}
+
+priv fn text_emit_line(
+    reg: FontRegistry,
+    font_id: u32,
+    cps: [u32],
+    from: u64,
+    to: u64,
+    font_size: f64,
+    avail_width: f64,
+    style: ComputedStyle,
+    is_last: bool,
+    hard_break: bool,
+    preserve_ws: bool,
+    append_hyphen: bool,
+    mut lines: Vec<WrappedLine>,
+) {
+    let s = from
+    let e = to
+    if !preserve_ws {
+        while s < e && cps[s] == 32u32 {
+            s += 1
+        }
+        while e > s && cps[e - 1] == 32u32 {
+            e -= 1
+        }
+    }
+    let w = text_measure_slice(
+        reg, font_id, cps, s, e, font_size, style.letter_spacing, style.word_spacing, style.ligatures, append_hyphen
+    )
+    let ws_extra = style.word_spacing
+    if style.text_align == TextAlign.Justify && !is_last && !hard_break && avail_width > 0.0 {
+        let spaces = text_count_spaces(cps, s, e)
+        if spaces > 0 && avail_width > w {
+            let extra = (avail_width - w) / spaces.to_f64()
+            // Cap extreme justification stretching on very short lines
+            let max_extra = font_size * 3.0
+            let clamped = if extra > max_extra { max_extra } else { extra }
+            ws_extra += clamped
+            w += clamped * spaces.to_f64()
+        }
+    }
+    lines.push(WrappedLine {
+        text: text_encode_range(cps, s, e, append_hyphen)
+        width: w
+        word_spacing: ws_extra
+        is_last
+        hard_break
+    })
+}
+
+priv fn text_wrap_paragraph(
+    reg: FontRegistry,
+    font_id: u32,
+    cps: [u32],
+    para_start: u64,
+    para_end: u64,
+    font_size: f64,
+    max_width: f64,
+    style: ComputedStyle,
+    preserve_ws: bool,
+    allow_wrap: bool,
+    is_final_para: bool,
+    is_first_line_global: bool,
+    mut lines: Vec<WrappedLine>,
+) {
+    let start = para_start
+    let end = para_end
+    if !preserve_ws {
+        while start < end && cps[start] == 32u32 {
+            start += 1
+        }
+        while end > start && cps[end - 1] == 32u32 {
+            end -= 1
+        }
+    }
+
+    if start >= end {
+        if preserve_ws {
+            lines.push(WrappedLine {
+                text: ""
+                width: 0.0
+                word_spacing: style.word_spacing
+                is_last: is_final_para
+                hard_break: !is_final_para
+            })
+        }
+        return
+    }
+
+    if !allow_wrap || max_width <= 0.0 {
+        text_emit_line(
+            reg, font_id, cps, start, end, font_size, max_width, style,
+            is_final_para, !is_final_para, preserve_ws, false, mut lines,
+        )
+        return
+    }
+
+    let pos = start
+    let first_line = is_first_line_global
+    let allow_liga = style.ligatures.enabled(style.letter_spacing)
+    let hyphen_w: f64 = -1.0
+
+    while pos < end {
+        if !preserve_ws {
+            while pos < end && cps[pos] == 32u32 {
+                pos += 1
+            }
+            if pos >= end {
+                break
+            }
+        }
+
+        let indent = if first_line { style.text_indent } else { 0.0 }
+        let avail = if max_width > indent { max_width - indent } else { max_width }
+        let line_start = pos
+        let cur_w: f64 = 0.0
+        let last_break_pos = line_start
+        let last_break_is_shy = false
+        let broke_at_shy = false
+        let prev_cp: u32 = 0
+        let i = pos
+
+        while i < end {
+            let cp = cps[i]
+            if cp == 0x00ADu32 {
+                if !style.hyphens_none && prev_cp != 0u32 && prev_cp != 32u32 && prev_cp != 45u32
+                    && i + 1 < end && cps[i + 1] != 32u32 && cps[i + 1] != 0x00ADu32 && cps[i + 1] != 0x2060u32
+                {
+                    if hyphen_w < 0.0 {
+                        hyphen_w = reg.measure_codepoint(font_id, 45u32, font_size, allow_liga) + style.letter_spacing
+                    }
+                    if cur_w + hyphen_w <= avail + 0.001 || last_break_pos == line_start {
+                        last_break_pos = i + 1
+                        last_break_is_shy = true
+                    }
+                }
+                i += 1
+                continue
+            }
+            if cp == 0x200Bu32 {
+                if i + 1 < end && cps[i + 1] != 0x2060u32 {
+                    last_break_pos = i + 1
+                    last_break_is_shy = false
+                }
+                i += 1
+                continue
+            }
+            if is_format_ignorable_cp(cp) {
+                i += 1
+                continue
+            }
+            let step: f64 = reg.measure_codepoint(font_id, cp, font_size, allow_liga) + style.letter_spacing
+            if cp == 32u32 {
+                step += style.word_spacing
+            }
+            if prev_cp != 0u32 {
+                step += reg.measure_pair_adjust(font_id, prev_cp, cp, font_size, allow_liga)
+            }
+
+            if cur_w + step > avail + 0.001 && prev_cp != 0u32 {
+                if cp == 32u32 && !preserve_ws {
+                    break
+                }
+                if style.word_break_all {
+                    break
+                }
+                if last_break_pos > line_start {
+                    i = last_break_pos
+                    broke_at_shy = last_break_is_shy
+                    break
+                }
+                break
+            }
+
+            cur_w += step
+            prev_cp = cp
+            i += 1
+
+            if cp == 32u32 || (i < end && cps[i] != 0x2060u32 && !text_is_combining_mark(cps[i]) && (
+                text_is_break_after(cp)
+                || (!style.word_break_keep_all
+                    && (text_is_cjk_breakable(cp) || text_is_cjk_breakable(cps[i]))
+                    && !text_is_kinsoku_no_end(cp)
+                    && !text_is_kinsoku_no_start(cps[i]))
+            )) {
+                last_break_pos = i
+                last_break_is_shy = false
+            }
+        }
+
+        // Always advance by at least 1 character to prevent infinite loops
+        if i <= line_start {
+            i = line_start + 1
+        }
+
+        let reached_end = i >= end
+        if !preserve_ws && !reached_end {
+            // Check if remaining characters are only trailing spaces
+            let tail = i
+            while tail < end && cps[tail] == 32u32 {
+                tail += 1
+            }
+            if tail >= end {
+                i = end
+                reached_end = true
+                broke_at_shy = false
+            }
+        }
+
+        let line_is_last = reached_end
+        let line_hard_break = reached_end && !is_final_para
+        text_emit_line(
+            reg, font_id, cps, line_start, i, font_size, avail, style,
+            line_is_last, line_hard_break, preserve_ws, broke_at_shy, mut lines,
+        )
+
+        pos = i
+        first_line = false
+    }
+}
+
+pub fn wrap_text(
+    reg: FontRegistry,
+    font_id: u32,
+    text: str,
+    font_size: f64,
+    max_width: f64,
+    style: ComputedStyle,
+) -> Vec<WrappedLine> {
+    let transformed = transform_text_lang(text, style.text_transform, style.lang)
+    let normalized = collapse_whitespace_tab(transformed, style.white_space, style.tab_size)
+    let cps = decode_utf8_codepoints(normalized)
+    let lines: Vec<WrappedLine> = []
+
+    if cps.is_empty() {
+        return lines
+    }
+
+    let preserve_ws = style.white_space == WhiteSpace.Pre
+        || style.white_space == WhiteSpace.PreWrap
+        || style.white_space == WhiteSpace.BreakSpaces
+    let allow_wrap = style.white_space != WhiteSpace.Nowrap && style.white_space != WhiteSpace.Pre
+    let honor_newlines = preserve_ws || style.white_space == WhiteSpace.PreLine
+
+    let cps_view = cps.view_of()
+    if !honor_newlines {
+        text_wrap_paragraph(
+            reg, font_id, cps_view, 0, cps.len(), font_size, max_width, style,
+            preserve_ws, allow_wrap, true, true, mut lines,
+        )
+        return lines
+    }
+
+    // Split on explicit '\n' hard line breaks
+    let n = cps.len()
+    let seg_start: u64 = 0
+    let first_global = true
+    let i: u64 = 0
+    while i <= n {
+        if i == n || cps[i] == 10u32 {
+            let is_final = i == n
+            text_wrap_paragraph(
+                reg, font_id, cps_view, seg_start, i, font_size, max_width, style,
+                preserve_ws, allow_wrap, is_final, first_global, mut lines,
+            )
+            first_global = false
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    lines
+}
+
+pub fn align_line_x(container_x: f64, max_width: f64, line_width: f64, align: TextAlign) -> f64 {
+    match align {
+        TextAlign.Center => {
+            if max_width > line_width { container_x + (max_width - line_width) * 0.5 } else { container_x }
+        }
+        TextAlign.Right | TextAlign.End => {
+            if max_width > line_width { container_x + (max_width - line_width) } else { container_x }
+        }
+        TextAlign.Left | TextAlign.Start | TextAlign.Justify => container_x
+    }
+}
+
+// ============================================================================
+// List Marker Formatting (disc, circle, square, decimal, alpha, roman)
+// ============================================================================
+
+priv fn text_format_alpha_bare(index: u32, upper: bool) -> str {
+    let n = if index == 0 { 1u32 } else { index }
+    let rev: Vec<u8> = []
+    let base: u8 = if upper { 65 } else { 97 }
+    while n > 0 {
+        n -= 1
+        rev.push(base + (n % 26).to_u8())
+        n = n / 26
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        out.push_byte(rev[k])
+    }
+    out.into_str_lossy()
+}
+
+priv fn text_format_roman_bare(index: u32, upper: bool) -> str {
+    if index == 0 || index >= 4000 {
+        return std.text.show(index)
+    }
+    let vals: [u32; 13] = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    let syms_u: [str; 13] = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+    let syms_l: [str; 13] = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
+    let n = index
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..13u64 {
+        let v = vals[i]
+        while n >= v {
+            out.push_str(if upper { syms_u[i] } else { syms_l[i] })
+            n -= v
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn text_format_lower_greek_bare(n_in: u32) -> str {
+    // CSS Counter Styles L3 §6.1.3 lower-greek (24 letters: α..ω, skipping ς U+03C2)
+    let letters: [u32; 24] = [
+        0x03B1u32, 0x03B2u32, 0x03B3u32, 0x03B4u32, 0x03B5u32, 0x03B6u32,
+        0x03B7u32, 0x03B8u32, 0x03B9u32, 0x03BAu32, 0x03BBu32, 0x03BCu32,
+        0x03BDu32, 0x03BEu32, 0x03BFu32, 0x03C0u32, 0x03C1u32, 0x03C3u32,
+        0x03C4u32, 0x03C5u32, 0x03C6u32, 0x03C7u32, 0x03C8u32, 0x03C9u32,
+    ]
+    let rev: Vec<u32> = []
+    let n = n_in
+    while n > 0u32 {
+        n -= 1u32
+        rev.push(letters[(n % 24u32).to_u64()])
+        n /= 24u32
+    }
+    let out = std.bytes.Bytes.new()
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        let _ = out.push_scalar(rev[i])
+    }
+    out.into_str_lossy()
+}
+
+// Format a signed counter value (for CSS counter()/counters() without trailing ". ")
+pub fn format_counter_value(style_type: ListStyleType, index: i32) -> str {
+    match style_type {
+        ListStyleType.None => ""
+        ListStyleType.Disc => "•"
+        ListStyleType.Circle => "◦"
+        ListStyleType.Square => "▪"
+        ListStyleType.DisclosureOpen => "▾"
+        ListStyleType.DisclosureClosed => "▸"
+        ListStyleType.Custom => ""
+        ListStyleType.Decimal => std.text.show(index)
+        ListStyleType.DecimalLeadingZero => {
+            if index >= 0 && index < 10 {
+                "0${std.text.show(index)}"
+            } else if index < 0 && index > -10 {
+                "-0${std.text.show(-index)}"
+            } else {
+                std.text.show(index)
+            }
+        }
+        ListStyleType.LowerAlpha => {
+            if index <= 0 { std.text.show(index) } else { text_format_alpha_bare(index.to_u32(), false) }
+        }
+        ListStyleType.UpperAlpha => {
+            if index <= 0 { std.text.show(index) } else { text_format_alpha_bare(index.to_u32(), true) }
+        }
+        ListStyleType.LowerRoman => {
+            if index <= 0 { std.text.show(index) } else { text_format_roman_bare(index.to_u32(), false) }
+        }
+        ListStyleType.UpperRoman => {
+            if index <= 0 { std.text.show(index) } else { text_format_roman_bare(index.to_u32(), true) }
+        }
+        ListStyleType.LowerGreek => {
+            if index <= 0 { std.text.show(index) } else { text_format_lower_greek_bare(index.to_u32()) }
+        }
+    }
+}
+
+// Signed list marker formatter supporting ol[reversed], 0, and negative values (CSS Counter Styles L3)
+pub fn format_list_marker_signed(style_type: ListStyleType, index: i32) -> str {
+    match style_type {
+        ListStyleType.None => ""
+        ListStyleType.Disc => "• "
+        ListStyleType.Circle => "◦ "
+        ListStyleType.Square => "▪ "
+        ListStyleType.DisclosureOpen => "▾ "
+        ListStyleType.DisclosureClosed => "▸ "
+        ListStyleType.Custom => ""
+        _ => "${format_counter_value(style_type, index)}. "
+    }
+}
+
+// ============================================================================
+// Automatic Hyphenation (Liang/TeX English Patterns for CSS hyphens: auto)
+// ============================================================================
+
+const HYPH_EN_PATTERNS: str = ";.in3t;.in1;.un1;.re3p;.re1;.pre1;.pro1;.per1;.dis1;.mis1;.non1;.sub1;.super1;.trans1;.inter1;.under1;.over1;.multi1;.anti1;.auto1;.extra1;.hyper1;.micro1;.macro1;.com1;.con1;.ex1;.im1;.de1;.ty1;.rep1;1ti;1tion;2t1ion;a1tion;e1tion;i1tion;o1tion;u1tion;na1tion;ta1tion;sen1ta;al1i;tion1al;ter1na;in1ter;1na;2n1a;1ra;1phy;g1ra;og1r;po1g;1po;ty1po;2g1ra;1gra;1lo;o1lo;1gy;1ment;1ness;1able;1ible;1ing;2ing;1ity;1ive;1ous;1ent;1ant;1ary;1ory;1ical;1ize;1ise;1ate;1ful;1less;1ship;1ward;1wise;1some;1hood;1dom;1er.;1est.;1ed.;2ed.;b1b;c1c;d1d;f1f;g1g;k1k;l1l;m1m;n1n;p1p;r1r;s1s;t1t;z1z;c1t;c1k;n1t;n1d;n1c;n1g;n1s;m1p;m1b;r1t;r1d;r1n;r1m;r1s;r1c;r1k;r1p;r1b;r1g;r1v;r1l;l1t;l1d;l1m;l1n;l1p;l1k;l1b;l1g;l1f;l1v;l1s;s1t;s1p;s1k;s1c;s1m;s1n;p1t;p1r;p1l;t1r;b1r;b1l;d1r;f1r;f1l;g1l;k1r;c1r;c1l;2ch;2sh;2th;2ph;2wh;2qu;2ck;2gh;a1b;a1c;a1d;a1f;a1g;a1l;a1m;a1n;a1p;a1r;a1s;a1t;a1v;e1b;e1c;e1d;e1f;e1g;e1l;e1m;e1n;e1p;e1r;e1s;e1t;e1v;i1b;i1c;i1d;i1f;i1g;i1l;i1m;i1n;i1p;i1r;i1s;i1t;i1v;o1b;o1c;o1d;o1f;o1g;o1l;o1m;o1n;o1p;o1r;o1s;o1t;o1v;u1b;u1c;u1d;u1f;u1g;u1l;u1m;u1n;u1p;u1r;u1s;u1t;u1v;2a2;2e2;2i2;2o2;2u2;2y2;a3i;i3a;i3o;o3a;u3a;u3i;e3a;o3u;4s.;4e.;4d.;4y.;4r.;4n.;4t.;4l.;4al.;2al1i;3na1t;2re1s;2re1p;2re1p3re;3sen1t;3sen3ta;2ta3tion;3al3i4za;3za3tion;2ty3po;3pog3ra;3ra3phy;2in3ter3na;al3i4za;"
+
+pub fn hyphenate_word_en(word: str) -> Vec<u64> {
+    let points: Vec<u64> = []
+    let n = word.len()
+    if n < 5u64 {
+        return points
+    }
+    // Only hyphenate pure ASCII letters (optionally followed by trailing punctuation handled by caller)
+    let letters: Vec<u8> = Vec.with_capacity<u8>(n + 2u64)
+    letters.push(46u8) // '.'
+    for i in 0..n {
+        let b = word.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            letters.push(b + 32u8)
+        } else if b >= 97u8 && b <= 122u8 {
+            letters.push(b)
+        } else {
+            return points
+        }
+    }
+    letters.push(46u8) // '.'
+    let ln = letters.len()
+    let levels: Vec<u8> = Vec.filled<u8>(ln + 1u64, 0u8)
+
+    let plen = HYPH_EN_PATTERNS.len()
+    let ppos: u64 = 1u64
+    let pat_chars: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    let pat_vals: Vec<u8> = Vec.with_capacity<u8>(17u64)
+    while ppos < plen {
+        let pend = ppos
+        while pend < plen && HYPH_EN_PATTERNS.byte(pend) != 59u8 {
+            pend = pend + 1u64
+        }
+        pat_chars.truncate(0u64)
+        pat_vals.truncate(0u64)
+        pat_vals.push(0u8)
+        for k in ppos..pend {
+            let pb = HYPH_EN_PATTERNS.byte(k)
+            if pb >= 48u8 && pb <= 57u8 {
+                let last_vi = pat_vals.len() - 1u64
+                pat_vals[last_vi] = pb - 48u8
+            } else {
+                pat_chars.push(pb)
+                pat_vals.push(0u8)
+            }
+        }
+        let m = pat_chars.len()
+        if m > 0u64 && m <= ln {
+            let max_s = ln - m
+            for s in 0..(max_s + 1u64) {
+                let matched = for j in 0..m {
+                    if letters[s + j] != pat_chars[j] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if matched {
+                    for j in 0..(m + 1u64) {
+                        let v = pat_vals[j]
+                        if v > levels[s + j] {
+                            levels[s + j] = v
+                        }
+                    }
+                }
+            }
+        }
+        ppos = pend + 1u64
+    }
+
+    // Standard en-US left_hyphen_min = 2, right_hyphen_min = 3
+    // letters[0] is '.', letters[1..=n] are word[0..n], break after word[k-1] is at levels[k+1]
+    if n >= 5u64 {
+        let max_k = n - 3u64
+        for k in 2u64..(max_k + 1u64) {
+            if (levels[k + 1u64] & 1u8) == 1u8 {
+                points.push(k)
+            }
+        }
+    }
+    points
+}
+
+pub fn format_list_marker(style_type: ListStyleType, index: u32) -> str {
+    let idx = if index == 0 { 1u32 } else { index }
+    format_list_marker_signed(style_type, idx.to_i32())
+}
+
+// ============================================================================
+// Text Decoration Lines (underline, line-through, overline, color/style/thickness)
+// ============================================================================
+
+priv fn text_push_decoration_cmd(
+    mut cmds: Vec<DrawCommand>,
+    x1: f64,
+    y: f64,
+    x2: f64,
+    color: Color,
+    thickness: f64,
+    dec_style: TextDecorationStyle,
+) {
+    if dec_style == TextDecorationStyle.Solid {
+        cmds.push(DrawCommand.DrawLine {
+            x1, y1: y, x2, y2: y, color, width: thickness, style: BorderStyle.Solid
+        })
+    } else {
+        cmds.push(DrawCommand.DrawTextDecoration {
+            x1, y1: y, x2, y2: y, color, width: thickness, style: dec_style
+        })
+    }
+}
+
+pub fn build_text_decoration_commands_geom(
+    x: f64,
+    y: f64,
+    width: f64,
+    font_size: f64,
+    run_color: Color,
+    style: ComputedStyle,
+    metrics: FontMetrics,
+) -> Vec<DrawCommand> {
+    let cmds: Vec<DrawCommand> = []
+    let dec_color = style.text_decoration_color ?? run_color
+    if width <= 0.0 || dec_color.is_transparent() {
+        return cmds
+    }
+    let upem = if metrics.units_per_em > 0 { metrics.units_per_em.to_f64() } else { 1000.0 }
+    let fs_px = font_size * (96.0 / 72.0)
+    // Exact Blink FontMetrics integer CSS-px ascent & TextDecorationInfo thickness (verified 6/6 vs Chrome 159)
+    let asc_fixed = std.f64.floor((metrics.ascent.to_f64() * 65536.0) / upem) / 65536.0
+    let asc_px = std.f64.floor(fs_px * asc_fixed + 0.5)
+    let h_px = if style.text_decoration_thickness > 0.0 {
+        std.f64.max(1.0, style.text_decoration_thickness * (96.0 / 72.0))
+    } else if style.text_decoration_thickness_pct > 0.0 {
+        std.f64.max(1.0, (style.text_decoration_thickness_pct / 100.0) * fs_px)
+    } else if style.text_decoration_thickness_from_font && metrics.underline_thickness > 0 {
+        std.f64.max(1.0, (metrics.underline_thickness.to_f64() / upem) * fs_px)
+    } else {
+        std.f64.max(1.0, std.f64.floor(fs_px / 12.0 + 0.5))
+    }
+    let thickness = if style.text_decoration_thickness > 0.0 {
+        std.f64.max(0.75, style.text_decoration_thickness)
+    } else if style.text_decoration_thickness_pct > 0.0 {
+        std.f64.max(0.75, (style.text_decoration_thickness_pct / 100.0) * font_size)
+    } else if style.text_decoration_thickness_from_font && metrics.underline_thickness > 0 {
+        std.f64.max(0.75, (metrics.underline_thickness.to_f64() / upem) * font_size)
+    } else {
+        h_px * 0.75
+    }
+    let dec_style = style.text_decoration_style
+    let x1 = x
+    let x2 = x + width
+
+    if style.text_underline {
+        let u_top_px = if !style.text_underline_offset.is_auto() {
+            // Blink TextDecorationOffset::ComputeUnderlineOffsetAuto: gap = 0 when fixed length/percent
+            let off_pt = style.text_underline_offset.resolve(font_size)
+            std.f64.floor(off_pt * (96.0 / 72.0) + 0.5)
+        } else {
+            let up_units = if metrics.underline_position < 0 {
+                -metrics.underline_position.to_f64()
+            } else {
+                upem * 0.095
+            }
+            let base_top = std.f64.max(1.0, std.f64.floor(fs_px * (up_units / upem) - (h_px - 1.0) * 0.5))
+            if h_px > std.f64.max(1.0, std.f64.floor(fs_px / 12.0 + 0.5)) + 0.5 {
+                // Blink ComputeUnderlineOffsetAuto uses gap = max(1, ceil(thickness / 2))
+                std.f64.max(1.0, std.f64.ceil(h_px * 0.5))
+            } else {
+                base_top
+            }
+        }
+        let uy = y + (u_top_px + h_px * 0.5) * 0.75
+        text_push_decoration_cmd(mut cmds, x1, uy, x2, dec_color, thickness, dec_style)
+    }
+    if style.text_line_through {
+        let lt_top_px = -std.f64.floor(asc_px * 0.38 + 0.5)
+        let ly = y + (lt_top_px + h_px * 0.5) * 0.75
+        text_push_decoration_cmd(mut cmds, x1, ly, x2, dec_color, thickness, dec_style)
+    }
+    if style.text_overline {
+        let ol_top_px = -(asc_px + h_px)
+        let oy = y + (ol_top_px + h_px * 0.5) * 0.75
+        text_push_decoration_cmd(mut cmds, x1, oy, x2, dec_color, thickness, dec_style)
+    }
+    cmds
+}
+
+pub fn build_text_decoration_commands(
+    run: TextRun,
+    style: ComputedStyle,
+    metrics: FontMetrics,
+) -> Vec<DrawCommand> {
+    build_text_decoration_commands_geom(run.x, run.y, run.width, run.font_size, run.color, style, metrics)
+}

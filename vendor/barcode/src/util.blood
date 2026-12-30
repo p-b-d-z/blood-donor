@@ -1,0 +1,43 @@
+namespace barcode
+
+// One small sort and comparison for the whole library: the generic ones in `std` are compiled again
+// for every use, which made up a third of the module.
+
+/// Indexes of `keys` in ascending order; equal keys keep their order.
+pub fn ranked(keys: Vec<f64>) -> Vec<u64> {
+    let n = keys.len()
+    let from = Vec.with_capacity<u64>(n)
+    for i in 0..n { from.push(i) }
+    let to = Vec.filled<u64>(n, 0)
+    let run: u64 = 1
+    while run < n {
+        let start: u64 = 0
+        while start < n {
+            let middle = std.num.min(start + run, n)
+            let end = std.num.min(middle + run, n)
+            let i = start
+            let j = middle
+            for k in start..end {
+                if j == end || (i < middle && keys[from[i]] <= keys[from[j]]) {
+                    to[k] = from[i]
+                    i += 1
+                } else {
+                    to[k] = from[j]
+                    j += 1
+                }
+            }
+            start = end
+        }
+        let swap = from
+        from = to
+        to = swap
+        run *= 2
+    }
+    from
+}
+
+pub fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}

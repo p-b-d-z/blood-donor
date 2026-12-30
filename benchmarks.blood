@@ -1,0 +1,241 @@
+/// Micro-benchmarks for chunking, hashing and compression (`blood bench` runs every `bench_*`).
+/// Run `donor bench` for end-to-end numbers on real files, chunk sizes and compression modes.
+namespace donor.bench
+
+/// Compressible structured text data (repeated words, numbers, line breaks).
+@overflow(wrap)
+pub fn text_data(n: u64, seed: u64) -> Vec<u8> {
+    let words: [str; 12] = ["backup ", "sync ", "manifest ", "chunk ", "restore ", "snapshot ", "file ", "block ", "local ", "remote ", "cursor ", "header "]
+    let out = Vec.with_capacity<u8>(n + 64)
+    let x = seed
+    let line: u64 = 0
+    while out.len() < n {
+        x = x * 6364136223846793005 + 1442695040888963407
+        let w = (x >> 33) % 12
+        out.push_bytes(std.bytes.of_str(words[w]))
+        if (x >> 40) % 5 == 0 {
+            let num = "${(x >> 13) % 100000}"
+            num.push(" ")
+            out.push_bytes(std.bytes.of_str(num))
+        }
+        line += 1
+        if line % 9 == 0 {
+            out.push_byte('\n')
+        }
+    }
+    out.truncate(n)
+    out
+}
+
+/// Incompressible pseudo-random bytes.
+@overflow(wrap)
+pub fn binary_data(n: u64, seed: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    let x = seed
+    for _ in 0..n {
+        x = x * 6364136223846793005 + 1442695040888963407
+        out.push((x >> 33).to_u8())
+    }
+    out
+}
+
+/// A home-directory-like mix: alternating 64 KiB text and binary blocks.
+@overflow(wrap)
+pub fn mixed_data(n: u64, seed: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    let block: u64 = 65536
+    let round: u64 = 0
+    while out.len() < n {
+        let left = n - out.len()
+        let want = if left < block { left } else { block }
+        let part = if round % 2 == 0 {
+            text_data(want, seed + round * 7919)
+        } else {
+            binary_data(want, seed + round * 104729)
+        }
+        out.push_bytes(part)
+        round += 1
+    }
+    out.truncate(n)
+    out
+}
+
+const DATA_MB: u64 = 4 * 1024 * 1024
+const CHUNK_1M: u64 = 1024 * 1024
+
+// ── chunking ──────────────────────────────────────────────────────────────────
+
+pub fn bench_chunk_fixed_256k(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(DATA_MB, 11)
+    let spans: Vec<donor.chunker.Span> = []
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        donor.chunker.chunk_fixed(data, 262144, mut spans)
+        sink = sink.wrapping_add(spans.len())
+    }
+    sink
+}
+
+pub fn bench_chunk_fixed_1m(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(DATA_MB, 11)
+    let spans: Vec<donor.chunker.Span> = []
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        donor.chunker.chunk_fixed(data, 1048576, mut spans)
+        sink = sink.wrapping_add(spans.len())
+    }
+    sink
+}
+
+pub fn bench_chunk_fixed_4m(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(DATA_MB, 11)
+    let spans: Vec<donor.chunker.Span> = []
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        donor.chunker.chunk_fixed(data, 4194304, mut spans)
+        sink = sink.wrapping_add(spans.len())
+    }
+    sink
+}
+
+pub fn bench_chunk_fastcdc_64_256_1024(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(DATA_MB, 11)
+    let spans: Vec<donor.chunker.Span> = []
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        donor.chunker.chunk_fastcdc(data, 65536, 262144, 1048576, mut spans)
+        sink = sink.wrapping_add(spans.len())
+    }
+    sink
+}
+
+pub fn bench_chunk_fastcdc_256_1m_4m(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(DATA_MB, 11)
+    let spans: Vec<donor.chunker.Span> = []
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        donor.chunker.chunk_fastcdc(data, 262144, 1048576, 4194304, mut spans)
+        sink = sink.wrapping_add(spans.len())
+    }
+    sink
+}
+
+// ── hashing ───────────────────────────────────────────────────────────────────
+
+pub fn bench_hash_blake3_1m(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(CHUNK_1M, 3)
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        let h = donor.chunker.hash_chunk(data)
+        sink = sink.wrapping_add(h[0].to_u64())
+    }
+    sink
+}
+
+pub fn bench_hash_xxh64_1m(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(CHUNK_1M, 3)
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        sink = sink.wrapping_add(std.hash.xxh64(data, 0))
+    }
+    sink
+}
+
+// ── compression and chunk encoding ───────────────────────────────────────────
+
+pub fn bench_zstd_payload_1m(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(CHUNK_1M, 5)
+    let out: Vec<u8> = []
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        let (codec, n) = donor.chunker.compress_payload(data, .Zstd, mut out)
+        sink = sink.wrapping_add(n + codec.to_u64())
+    }
+    sink
+}
+
+pub fn bench_chunk_encode_zstd_1m(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(CHUNK_1M, 5)
+    let out: Vec<u8> = []
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        let (h, n) = donor.chunker.encode_chunk(data, .Zstd, mut out)
+        sink = sink.wrapping_add(n + h.len())
+    }
+    sink
+}
+
+pub fn bench_chunk_decode_zstd_1m(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(CHUNK_1M, 5)
+    let out: Vec<u8> = []
+    let (h, _) = donor.chunker.encode_chunk(data, .Zstd, mut out)
+    let stored = out.clone()
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        let raw = donor.chunker.decode_chunk(stored, h) catch { _ => return sink }
+        sink = sink.wrapping_add(raw.len())
+    }
+    sink
+}
+
+// ── whole pipelines (chunk + hash + compress + frame) ─────────────────────────
+
+priv fn pipeline(data: [u8], opts: donor.model.BackupOptions, mut spans: Vec<donor.chunker.Span>, mut out: Vec<u8>) -> u64 {
+    donor.chunker.chunk_with_options(data, opts, mut spans)
+    let sink: u64 = 0
+    for sp in spans {
+        let raw: [u8] = data[sp.off..sp.off + sp.len]
+        let (h, n) = donor.chunker.encode_chunk(raw, opts.compression, mut out)
+        sink = sink.wrapping_add(n + h.len())
+    }
+    sink
+}
+
+pub fn bench_pipeline_fixed_1m_zstd(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(DATA_MB, 21)
+    let opts = donor.model.BackupOptions { chunking: .Fixed, fixed_chunk_size: 1048576, compression: .Zstd }
+    let spans: Vec<donor.chunker.Span> = []
+    let out: Vec<u8> = []
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        sink = sink.wrapping_add(pipeline(data, opts, mut spans, mut out))
+    }
+    sink
+}
+
+pub fn bench_pipeline_fastcdc_1m_zstd(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(DATA_MB, 21)
+    let opts = donor.model.BackupOptions { chunking: .FastCdc, cdc_min: 262144, cdc_avg: 1048576, cdc_max: 4194304, compression: .Zstd }
+    let spans: Vec<donor.chunker.Span> = []
+    let out: Vec<u8> = []
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        sink = sink.wrapping_add(pipeline(data, opts, mut spans, mut out))
+    }
+    sink
+}
+
+pub fn bench_pipeline_fastcdc_1m_none(mut b: std.perf.Bencher) -> u64 {
+    let data = mixed_data(DATA_MB, 21)
+    let opts = donor.model.BackupOptions { chunking: .FastCdc, cdc_min: 262144, cdc_avg: 1048576, cdc_max: 4194304, compression: .None }
+    let spans: Vec<donor.chunker.Span> = []
+    let out: Vec<u8> = []
+    b.set_bytes_per_iter(data.len())
+    let sink: u64 = 0
+    while b.step() {
+        sink = sink.wrapping_add(pipeline(data, opts, mut spans, mut out))
+    }
+    sink
+}

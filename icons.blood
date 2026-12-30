@@ -1,0 +1,50 @@
+/// Renders Blood Icons (the dry outline artwork) into RGBA8 images for the native UI.
+namespace donor.icons
+
+/// Ink colors used by the UI (hex strings for SVG).
+pub const INK: str = "#E7E9F0"
+pub const MUTED: str = "#8C93A8"
+pub const RED: str = "#E5484D"
+pub const GREEN: str = "#46A758"
+pub const AMBER: str = "#F5A524"
+pub const BLUE: str = "#6EA8FE"
+pub const DARK: str = "#1B1D24"
+
+/// Wraps a Blood Icons art row in a standalone SVG document: the dry outline in `ink`.
+/// Blood Icons artwork is filled pen contours, not centerline strokes; the vessel layer is
+/// hidden for the dry variant.
+pub fn svg_doc(row: str, ink: str) -> str {
+    let body = blood_icons.line(row).replace("class=\"bi-blood\"", "fill=\"none\" stroke=\"none\"")
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"$ink\" stroke=\"$ink\" stroke-width=\"0.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\">$body</svg>"
+}
+
+/// Rasterizes an icon row to `px` by `px` straight RGBA8 pixels. Empty on render failure.
+pub fn rasterize(row: str, ink: str, px: u64) -> Vec<u8> {
+    let doc = svg_doc(row, ink)
+    let surf = svg.render(doc, px, px) catch { _ => return [] }
+    let pixels = surf.pixels
+    pixels
+}
+
+/// Encodes an icon as PNG (for docs and tests).
+pub fn png(row: str, ink: str, px: u64) -> Vec<u8> {
+    let pixels = rasterize(row, ink, px)
+    if pixels.len() != px * px * 4 {
+        return []
+    }
+    let img = image.Image { w: px.to_u32(), h: px.to_u32(), pixels }
+    image.png_encode(img) ?? []
+}
+
+/// Count of pixels with any opacity, for tests.
+pub fn lit_pixels(pixels: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 3 < pixels.len() {
+        if pixels[i + 3] > 0 {
+            n += 1
+        }
+        i += 4
+    }
+    n
+}

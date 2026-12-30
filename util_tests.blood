@@ -1,0 +1,79 @@
+namespace donor.util_tests
+
+test "basename and extension" {
+    assert donor.util.basename("/a/b/c.txt") == "c.txt"
+    assert donor.util.basename("/a/b/") == "b"
+    assert donor.util.basename("") == ""
+    assert donor.util.ext_of("archive.tar.ZST") == "zst"
+    assert donor.util.ext_of(".bashrc") == ""
+    assert donor.util.ext_of("README") == ""
+    assert donor.util.ext_of("a.b.c") == "c"
+}
+
+test "is_under respects path boundaries" {
+    assert donor.util.is_under("a/b", "a")
+    assert donor.util.is_under("a", "a")
+    assert !donor.util.is_under("ab/c", "a")
+    assert donor.util.is_under("anything", "")
+}
+
+test "clean_rel normalizes relative paths" {
+    assert donor.util.clean_rel("a//b/./c/") == "a/b/c"
+    assert donor.util.clean_rel("./a/b") == "a/b"
+    assert donor.util.clean_rel("") == "."
+    assert donor.util.clean_rel("a/../b") == "b"
+}
+
+test "byte and count formatting" {
+    assert donor.util.format_bytes(512) == "512 B"
+    assert donor.util.format_bytes(1536) == "1.5 KB"
+    assert donor.util.format_bytes(1024 * 1024) == "1.0 MB"
+    assert donor.util.format_count(1234567) == "1,234,567"
+    assert donor.util.format_count(999) == "999"
+}
+
+test "duration formatting" {
+    assert donor.util.format_duration(0) == "0s"
+    assert donor.util.format_duration(1) == "1s"
+    assert donor.util.format_duration(65) == "1m 5s"
+    assert donor.util.format_duration(3600) == "1h"
+    assert donor.util.format_duration(3900) == "1h 5m"
+    assert donor.util.format_duration(86_400 + 5 * 3_600) == "1d 5h"
+    assert donor.util.format_duration(90_061) == "1d 1h"
+    assert donor.util.format_duration(86_399) == "23h 59m"
+}
+
+test "time formatting" {
+    let ts = std.time.Timestamp { ns: 1_700_000_000_000_000_000 }
+    assert donor.util.format_time(ts) == "2023-11-14 22:13:20 UTC"
+    assert donor.util.file_stamp(ts) == "20231114-221320"
+}
+
+test "short, parse_u64, sha256, ct_eq" {
+    assert donor.util.short("abcdef0123456789", 6) == "abcdef"
+    assert donor.util.short("abc", 6) == "abc"
+    assert donor.util.parse_u64(" 42 ").is_some() || donor.util.parse_u64(" 42 ") == .Some(42)
+    assert donor.util.parse_u64("4x") == .None
+    assert donor.util.parse_u64("") == .None
+    assert donor.util.sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert donor.util.ct_eq(b"abc", b"abc")
+    assert !donor.util.ct_eq(b"abc", b"abd")
+    assert !donor.util.ct_eq(b"abc", b"ab")
+}
+
+test "random_hex length and data_dir override" {
+    provide { std.sys.Random.Fixed } {
+        let h = donor.util.random_hex(8)?
+        assert h.len() == 16
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("DONOR_HOME")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert donor.util.data_dir() == "/home/tester/.local/share/blood-donor"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg")
+        assert donor.util.data_dir() == "/xdg/blood-donor"
+        std.sys.Env.Test.set("DONOR_HOME", "/tmp/donor-test/")
+        assert donor.util.data_dir() == "/tmp/donor-test"
+    }
+}

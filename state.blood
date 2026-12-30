@@ -1,0 +1,249 @@
+/// Per-machine local state: the file scan cache, sync baselines and last-run markers
+/// (`<data_dir>/state.json`), plus per-destination chunk caches (`<data_dir>/cache/`).
+namespace donor.state
+
+@derive(Eq, Show, std.Json)
+pub struct CachedFile {
+    pub root: str = ""
+    pub path: str = ""
+    pub size: u64 = 0
+    pub mtime_ns: i64 = 0
+    pub hash: str = ""
+    pub chunks: Vec<donor.model.ChunkRef> = []
+}
+
+/// What this machine and its peers agreed on for one sync key, plus what this machine last
+/// published.
+@derive(Eq, Show, std.Json)
+pub struct SyncBase {
+    /// `"<root>/<path>"`.
+    pub key: str = ""
+    /// Content hash both sides had at the last successful sync; `base_deleted` means absent.
+    pub base_hash: str = ""
+    pub base_deleted: bool = true
+    /// Last state this machine published (local hash or tombstone).
+    pub local_hash: str = ""
+    pub local_deleted: bool = false
+    /// Publish sequence of the last local revision.
+    pub rev: u64 = 0
+    /// Wall-clock nanoseconds when this baseline was established (or last advanced).
+    pub base_at: i64 = 0
+    /// False until this machine and a peer (or a promotion) agreed on a common baseline.
+    /// Without a baseline, a live local file and a live remote file conflict instead of one
+    /// overwriting the other.
+    pub has_base: bool = false
+    /// True once this machine has published any state (live or tombstone) for the key.
+    pub has_published: bool = false
+    /// The `based_on` state of this machine's last published revision. A peer entry that equals
+    /// it is an ancestor we already moved past, not a competing change.
+    pub pub_has_based_on: bool = false
+    pub pub_based_on_hash: str = ""
+    pub pub_based_on_deleted: bool = false
+}
+
+/// A path where this machine and a peer both changed away from their common baseline. The local
+/// version stays in place, the remote version is kept beside it (or, for a remote deletion, the
+/// local file stays), and automatic merging pauses for the path until it converges or is promoted.
+@derive(Eq, Show, std.Json)
+pub struct Conflict {
+    pub key: str = ""
+    pub remote_machine: str = ""
+    pub remote_hash: str = ""
+    pub remote_deleted: bool = false
+    pub local_hash: str = ""
+    pub local_deleted: bool = false
+    pub at: i64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MachineState {
+    pub version: u64 = 1
+    pub machine_id: str = ""
+    /// Monotonic publish counter (incremented for every manifest the machine signs).
+    pub seq: u64 = 0
+    /// Scan cache: files whose size and mtime matched at the last backup.
+    pub files: Vec<CachedFile> = []
+    pub bases: Vec<SyncBase> = []
+    pub conflicts: Vec<Conflict> = []
+    pub last_backup_at: i64 = 0
+    pub last_sync_at: i64 = 0
+    pub last_snapshot_id: str = ""
+}
+
+/// `<data_dir>/state.json`.
+pub fn state_path(dir: str) -> str {
+    std.path.join(dir, "state.json")
+}
+
+/// Loads state; a missing or unreadable file starts fresh, and a changed machine id resets it.
+pub fn load(dir: str, machine_id: str) -> MachineState needs { std.sys.Fs } {
+    let empty = MachineState { machine_id: machine_id.clone() }
+    let present = exists(dir) catch { _ => return empty }
+    if !present {
+        return empty
+    }
+    let text = std.sys.Fs.read_text(state_path(dir)) catch { _ => return empty }
+    let st = std.json.decode<MachineState>(text) ?? return empty
+    if st.version != 1 || st.machine_id != machine_id {
+        return empty
+    }
+    st
+}
+
+pub fn exists(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(state_path(dir))?
+}
+
+/// Saves state atomically; failures are reported as `false` for callers that cannot fail.
+pub fn save(dir: str, st: MachineState) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { _ => return false }
+    let text = std.json.encode(st)
+    std.sys.Fs.write_atomic(state_path(dir), text) catch { _ => return false }
+    true
+}
+
+/// Index of a cached file by `"<root>/<path>"`, if present.
+pub fn find_file_index(st: MachineState, root: str, path: str) -> Option<u64> {
+    let i: u64 = 0
+    for f in st.files {
+        if f.root == root && f.path == path {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Index of a sync baseline by key.
+pub fn find_base_index(st: MachineState, key: str) -> Option<u64> {
+    let i: u64 = 0
+    for b in st.bases {
+        if b.key == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The sync baseline for `key`, or a fresh "never synced" baseline.
+pub fn base_for(st: MachineState, key: str) -> SyncBase {
+    for b in st.bases {
+        if b.key == key {
+            return b.clone()
+        }
+    }
+    SyncBase { key: key.clone(), base_deleted: true, local_deleted: true, has_base: false }
+}
+
+/// Inserts or replaces a sync baseline.
+pub fn set_base(mut st: MachineState, move base: SyncBase) {
+    let i: u64 = 0
+    while i < st.bases.len() {
+        if st.bases[i].key == base.key {
+            st.bases[i] = base
+            return
+        }
+        i += 1
+    }
+    st.bases.push(base)
+}
+
+/// Index of a conflict record by key.
+pub fn find_conflict_index(st: MachineState, key: str) -> Option<u64> {
+    let i: u64 = 0
+    for c in st.conflicts {
+        if c.key == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether the recorded conflict already describes this exact local/remote pair.
+pub fn conflict_matches(st: MachineState, c: Conflict) -> bool {
+    if find_conflict_index(st, c.key) is .Some(i) {
+        let old = st.conflicts[i]
+        return old.remote_machine == c.remote_machine && old.remote_hash == c.remote_hash && old.remote_deleted == c.remote_deleted && old.local_hash == c.local_hash && old.local_deleted == c.local_deleted
+    }
+    false
+}
+
+/// Adds or replaces the conflict record for a key.
+pub fn set_conflict(mut st: MachineState, move c: Conflict) {
+    if find_conflict_index(st, c.key) is .Some(i) {
+        st.conflicts[i] = c
+        return
+    }
+    st.conflicts.push(c)
+}
+
+/// Removes the conflict record for a key, if any.
+pub fn clear_conflict(mut st: MachineState, key: str) {
+    let kept: Vec<Conflict> = []
+    for c in st.conflicts {
+        if c.key != key {
+            kept.push(c.clone())
+        }
+    }
+    st.conflicts = kept
+}
+
+/// Drops scan-cache entries for a removed source label.
+pub fn drop_root_cache(mut st: MachineState, root: str) {
+    let kept = Vec.with_capacity<CachedFile>(st.files.len())
+    for f in st.files {
+        if f.root != root {
+            kept.push(f.clone())
+        }
+    }
+    st.files = kept
+}
+
+// ── Per-destination chunk cache ──────────────────────────────────────────────
+
+@derive(Eq, Show, std.Json)
+pub struct ChunkCache {
+    pub version: u64 = 1
+    pub destination_id: str = ""
+    /// Object keys known to exist in the destination.
+    pub keys: Vec<str> = []
+    /// True once a full run finished against this destination; while false, unseen chunks are
+    /// probed with HEAD before being uploaded.
+    pub complete: bool = false
+    pub updated_at: i64 = 0
+}
+
+/// `<data_dir>/cache/<destination_id>.json`.
+pub fn chunk_cache_path(dir: str, destination_id: str) -> str {
+    std.path.join(std.path.join(dir, "cache"), "$destination_id.json")
+}
+
+/// Loads the set of chunk object keys already known to exist in a destination.
+pub fn load_chunk_cache(dir: str, destination_id: str) -> ChunkCache needs { std.sys.Fs } {
+    let empty = ChunkCache { destination_id: destination_id.clone() }
+    let path = chunk_cache_path(dir, destination_id)
+    let present = std.sys.Fs.exists(path) catch { _ => return empty }
+    if !present {
+        return empty
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => return empty }
+    let c = std.json.decode<ChunkCache>(text) ?? return empty
+    if c.destination_id != destination_id {
+        return empty
+    }
+    c
+}
+
+/// Saves a chunk cache.
+pub fn save_chunk_cache(dir: str, cache: ChunkCache) -> bool needs { std.sys.Fs } {
+    let path = chunk_cache_path(dir, cache.destination_id)
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { _ => return false }
+    }
+    let text = std.json.encode(cache)
+    std.sys.Fs.write_atomic(path, text) catch { _ => return false }
+    true
+}

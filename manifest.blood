@@ -1,0 +1,245 @@
+/// Signed manifests, snapshots and promoted-dataset records: creation, verification, and their
+/// layout in the object store.
+namespace donor.manifest
+
+/// Layout in the store (all under the destination prefix):
+///   machines/<machine_id>/manifest.json
+///   machines/<machine_id>/snapshots/<snapshot_id>.json
+///   chunks/<hh>/<blake3>
+///   sync/active.json
+pub fn machine_dir(prefix: str, machine_id: str) -> str {
+    donor.store.with_prefix(prefix, "machines/$machine_id")
+}
+
+pub fn manifest_key(prefix: str, machine_id: str) -> str {
+    donor.store.with_prefix(prefix, "machines/$machine_id/manifest.json")
+}
+
+pub fn snapshot_key(prefix: str, machine_id: str, snapshot_id: str) -> str {
+    donor.store.with_prefix(prefix, "machines/$machine_id/snapshots/$snapshot_id.json")
+}
+
+pub fn active_key(prefix: str) -> str {
+    donor.store.with_prefix(prefix, "sync/active.json")
+}
+
+// ── signing ──────────────────────────────────────────────────────────────────
+
+/// Signs a manifest body with the machine's Ed25519 key.
+pub fn sign_manifest(ident: donor.model.Identity, move body: donor.model.ManifestBody) -> donor.model.SignedManifest fails { donor.identity.IdentityError } {
+    let sig = donor.identity.sign(ident, std.json.encode(body))?
+    donor.model.SignedManifest { body, signature: sig }
+}
+
+/// Whether a manifest's signature matches its own public key and machine id.
+pub fn manifest_signature_ok(m: donor.model.SignedManifest) -> bool {
+    if m.body.machine_id.is_empty() || m.body.ed25519_pub.len() != 64 {
+        return false
+    }
+    donor.identity.verify(m.body.ed25519_pub, std.json.encode(m.body), m.signature)
+}
+
+/// Whether a manifest is signed correctly by a key this machine trusts (or by itself).
+pub fn manifest_trusted(
+    m: donor.model.SignedManifest,
+    self_id: str,
+    self_pub: str,
+    trusted_keys: [str],
+) -> bool {
+    if !manifest_signature_ok(m) {
+        return false
+    }
+    trust_check(m.body.machine_id, m.body.ed25519_pub, self_id, self_pub, trusted_keys)
+}
+
+/// Whether `pub_hex` is acceptable for `machine_id`: the machine itself, or a pinned peer key.
+pub fn trust_check(machine_id: str, pub_hex: str, self_id: str, self_pub: str, trusted_keys: [str]) -> bool {
+    if machine_id == self_id {
+        return pub_hex == self_pub
+    }
+    donor.identity.is_trusted(trusted_keys, machine_id, pub_hex)
+}
+
+/// Signs a snapshot body.
+pub fn sign_snapshot(ident: donor.model.Identity, move body: donor.model.SnapshotBody) -> donor.model.SignedSnapshot fails { donor.identity.IdentityError } {
+    let sig = donor.identity.sign(ident, std.json.encode(body))?
+    donor.model.SignedSnapshot { body, signature: sig }
+}
+
+/// Whether a snapshot signature matches the embedding manifest's machine key.
+pub fn snapshot_signature_ok(s: donor.model.SignedSnapshot, pub_hex: str) -> bool {
+    if s.body.machine_id.is_empty() {
+        return false
+    }
+    donor.identity.verify(pub_hex, std.json.encode(s.body), s.signature)
+}
+
+/// Serialized bytes of a promoted-dataset record without its signature, as signed.
+pub fn desired_signing_text(d: donor.model.DesiredEntry) -> str {
+    let unsigned = donor.model.DesiredEntry {
+        entry: d.entry.clone()
+        set_by: d.set_by.clone()
+        set_at: d.set_at
+        from_machine: d.from_machine.clone()
+        signature: ""
+    }
+    std.json.encode(unsigned)
+}
+
+/// Creates a signed promoted-dataset record ("make this the active data set everywhere").
+pub fn make_desired(
+    ident: donor.model.Identity,
+    move entry: donor.model.SyncEntry,
+    from_machine: str,
+    set_at: i64,
+) -> donor.model.DesiredEntry fails { donor.identity.IdentityError } {
+    let d = donor.model.DesiredEntry {
+        entry
+        set_by: ident.machine_id.clone()
+        set_at
+        from_machine: from_machine.clone()
+        signature: ""
+    }
+    d.signature = donor.identity.sign(ident, desired_signing_text(d))?
+    d
+}
+
+/// Verifies a promoted-dataset record against a set of known keys (`"id:pub"` lines).
+pub fn desired_trusted(d: donor.model.DesiredEntry, known_keys: [str]) -> bool {
+    if d.set_by.is_empty() {
+        return false
+    }
+    let pub_hex = donor.identity.pinned_key(known_keys, d.set_by) ?? return false
+    donor.identity.verify(pub_hex, std.bytes.of_str(desired_signing_text(d)), d.signature)
+}
+
+// ── store I/O (needs BlobStore) ──────────────────────────────────────────────
+
+pub fn put_manifest(prefix: str, m: donor.model.SignedManifest) needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    let key = manifest_key(prefix, m.body.machine_id)
+    donor.store.BlobStore.put(key, std.json.encode(m))?
+}
+
+/// Fetches and decodes a machine's manifest. Fails `.NotFound` when absent.
+pub fn get_manifest(prefix: str, machine_id: str) -> donor.model.SignedManifest needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    let bytes = donor.store.BlobStore.get(manifest_key(prefix, machine_id))?
+    let text = std.text.from_utf8(bytes) ?? fail .BadResponse
+    std.json.decode<donor.model.SignedManifest>(text) ?? fail .BadResponse
+}
+
+/// Machine ids that have a manifest under `machines/` (sorted).
+pub fn list_machines(prefix: str) -> Vec<str> needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    let objs = donor.store.BlobStore.list("machines/")?
+    let out: Vec<str> = []
+    for o in objs {
+        if o.key.ends_with("/manifest.json") {
+            // machines/<id>/manifest.json
+            let rest: view str = o.key[9..]
+            if (try rest.find("/")).ok() is .Some(cut) {
+                let id: view str = rest[0..cut]
+                let owned = id.to_owned()
+                if !out.contains(owned) {
+                    out.push(owned)
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn put_snapshot(prefix: str, machine_id: str, snap: donor.model.SignedSnapshot) needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    let key = if snap.body.info.object_key.is_empty() {
+        snapshot_key(prefix, machine_id, snap.body.info.id)
+    } else {
+        donor.store.with_prefix(prefix, snap.body.info.object_key)
+    }
+    donor.store.BlobStore.put(key, std.json.encode(snap))?
+}
+
+pub fn get_snapshot(prefix: str, machine_id: str, snapshot_id: str) -> donor.model.SignedSnapshot needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    let bytes = donor.store.BlobStore.get(snapshot_key(prefix, machine_id, snapshot_id))?
+    let text = std.text.from_utf8(bytes) ?? fail .BadResponse
+    std.json.decode<donor.model.SignedSnapshot>(text) ?? fail .BadResponse
+}
+
+pub fn put_active(prefix: str, doc: donor.model.ActiveDoc) needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    donor.store.BlobStore.put(active_key(prefix), std.json.encode(doc))?
+}
+
+/// Loads the promoted-dataset document; an absent document is an empty one.
+pub fn get_active(prefix: str) -> donor.model.ActiveDoc needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    match donor.store.BlobStore.head(active_key(prefix))? {
+        false => donor.model.ActiveDoc {},
+        true => {
+            let bytes = donor.store.BlobStore.get(active_key(prefix))?
+            let text = std.text.from_utf8(bytes) ?? fail .BadResponse
+            std.json.decode<donor.model.ActiveDoc>(text) ?? fail .BadResponse
+        }
+    }
+}
+
+// ── local copies ─────────────────────────────────────────────────────────────
+
+pub fn local_manifest_path(dir: str) -> str {
+    std.path.join(dir, "manifest.json")
+}
+
+/// Saves this machine's manifest under its data directory.
+pub fn save_local_manifest(dir: str, m: donor.model.SignedManifest) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { _ => return }
+    std.sys.Fs.write_atomic(local_manifest_path(dir), std.json.encode(m)) catch { _ => return }
+}
+
+/// Loads the locally cached manifest, if any.
+pub fn load_local_manifest(dir: str) -> Option<donor.model.SignedManifest> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(local_manifest_path(dir)) catch { _ => return .None }
+    if !present {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(local_manifest_path(dir)) catch { _ => return .None }
+    let m = std.json.decode<donor.model.SignedManifest>(text) ?? return .None
+    .Some(m)
+}
+
+/// Adds or replaces a snapshot summary in a manifest body (newest first), keeping the newest 64.
+pub fn record_snapshot(mut body: donor.model.ManifestBody, info: donor.model.SnapshotInfo) {
+    let kept = Vec.with_capacity<donor.model.SnapshotInfo>(65)
+    kept.push(info.clone())
+    for s in body.snapshots {
+        if s.id != info.id && kept.len() < 64 {
+            kept.push(s.clone())
+        }
+    }
+    body.snapshots = kept
+    body.latest_snapshot = info.id.clone()
+    body.updated_at = info.created_at
+}
+
+/// Replaces a path's sync entry in a manifest body, or appends it.
+pub fn set_sync_entry(mut body: donor.model.ManifestBody, entry: donor.model.SyncEntry) {
+    let i: u64 = 0
+    while i < body.sync.len() {
+        if body.sync[i].root == entry.root && body.sync[i].path == entry.path {
+            body.sync[i] = entry.clone()
+            return
+        }
+        i += 1
+    }
+    body.sync.push(entry.clone())
+}
+
+/// Removes a path's sync entry (used when sync is disabled for it).
+pub fn remove_sync_entry(mut body: donor.model.ManifestBody, root: str, path: str) -> bool {
+    let kept = Vec.with_capacity<donor.model.SyncEntry>(body.sync.len())
+    let removed = false
+    for e in body.sync {
+        if e.root == root && e.path == path {
+            removed = true
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    body.sync = kept
+    removed
+}

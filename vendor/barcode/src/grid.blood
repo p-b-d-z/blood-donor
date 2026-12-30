@@ -1,0 +1,76 @@
+namespace barcode
+
+/// A plane-to-plane perspective mapping, row by row.
+pub struct Homography { m: [f64; 9] }
+
+/// Sampled modules, one byte each: 1 is dark.
+pub struct Grid { rows: u64, cols: u64, cells: Vec<u8> }
+
+pub fn Point.dist(a: Point, b: Point) -> f64 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    (x * x + y * y).sqrt()
+}
+
+/// `p + u * a + v * b`
+pub fn Point.along(p: Point, u: Point, a: f64, v: Point, b: f64) -> Point {
+    Point { x: p.x + u.x * a + v.x * b, y: p.y + u.y * a + v.y * b }
+}
+
+/// `(b - a) / by`
+pub fn step_from(a: Point, b: Point, by: f64) -> Point {
+    Point { x: (b.x - a.x) / by, y: (b.y - a.y) / by }
+}
+
+pub fn cross(u: Point, v: Point) -> f64 { u.x * v.y - u.y * v.x }
+
+/// Maps (0,0) (1,0) (1,1) (0,1) to the corners of `q`.
+pub fn unit_to_quad(q: [Point; 4]) -> Homography {
+    let sx = q[0].x - q[1].x + q[2].x - q[3].x
+    let sy = q[0].y - q[1].y + q[2].y - q[3].y
+    let u = step_from(q[2], q[1], 1.0)
+    let v = step_from(q[2], q[3], 1.0)
+    let d = cross(u, v)
+    let g = (sx * v.y - v.x * sy) / d
+    let h = (u.x * sy - sx * u.y) / d
+    Homography { m: [
+        q[1].x - q[0].x + g * q[1].x, q[3].x - q[0].x + h * q[3].x, q[0].x,
+        q[1].y - q[0].y + g * q[1].y, q[3].y - q[0].y + h * q[3].y, q[0].y,
+        g, h, 1.0,
+    ] }
+}
+
+/// Maps the corners of `from` to those of `to`.
+pub fn quad_to_quad(from: [Point; 4], to: [Point; 4]) -> Homography {
+    let a = unit_to_quad(to).m
+    let m = unit_to_quad(from).m
+    // The adjugate is the inverse up to scale, and scale cancels out in `at`.
+    let b: [f64; 9] = [
+        m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
+        m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
+        m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3],
+    ]
+    let out: [f64; 9] = [0.0; 9]
+    for r in 0..3u64 {
+        for c in 0..3u64 {
+            out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[c + 3] + a[r * 3 + 2] * b[c + 6]
+        }
+    }
+    Homography { m: out }
+}
+
+pub fn Homography.at(h: Homography, x: f64, y: f64) -> Point {
+    let w = h.m[6] * x + h.m[7] * y + h.m[8]
+    Point { x: (h.m[0] * x + h.m[1] * y + h.m[2]) / w, y: (h.m[3] * x + h.m[4] * y + h.m[5]) / w }
+}
+
+/// Reads the centre of every module; `h` takes (column, row) in modules to pixels.
+pub fn sample(b: Bitmap, h: Homography, rows: u64, cols: u64) -> Grid {
+    let cells = Vec.with_capacity<u8>(rows * cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            cells.push(if b.dark_at(h.at(c.to_f64() + 0.5, r.to_f64() + 0.5)) { 1 } else { 0 })
+        }
+    }
+    Grid { rows, cols, cells }
+}

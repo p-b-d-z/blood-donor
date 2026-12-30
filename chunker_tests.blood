@@ -1,0 +1,165 @@
+namespace donor.chunker_tests
+
+/// Deterministic pseudo-random bytes.
+@overflow(wrap)
+priv fn pattern(n: u64, seed: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    let x = seed
+    for _ in 0..n {
+        x = x * 6364136223846793005 + 1442695040888963407
+        out.push((x >> 33).to_u8())
+    }
+    out
+}
+
+/// Somewhat compressible data: 4-byte words from a 64-entry dictionary.
+@overflow(wrap)
+priv fn texty(n: u64, seed: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    let x = seed
+    while out.len() < n {
+        x = x * 6364136223846793005 + 1442695040888963407
+        let w = (x >> 33) % 64
+        out.push((97 + (w % 26)).to_u8())
+        out.push((97 + ((w / 26) % 26)).to_u8())
+        if w % 7 == 0 { out.push(' ') }
+        if w % 23 == 0 { out.push('\n') }
+    }
+    out.truncate(n)
+    out
+}
+
+priv fn check_spans(data: [u8], spans: [donor.chunker.Span]) {
+    let at: u64 = 0
+    for s in spans {
+        assert s.off == at
+        assert s.len > 0
+        at += s.len
+    }
+    assert at == data.len()
+}
+
+test "fixed chunking covers data" {
+    let data = pattern(10_000, 1)
+    let spans: Vec<donor.chunker.Span> = []
+    donor.chunker.chunk_fixed(data, 4096, mut spans)
+    check_spans(data, spans)
+    assert spans.len() == 3 && spans[0].len == 4096 && spans[2].len == 10_000 - 8192
+    donor.chunker.chunk_fixed(data, 0, mut spans)
+    assert spans.len() == 10_000
+}
+
+test "fastcdc respects min, max and covers data" {
+    let data = pattern(3_000_000, 7)
+    let spans: Vec<donor.chunker.Span> = []
+    donor.chunker.chunk_fastcdc(data, 65_536, 262_144, 1_048_576, mut spans)
+    check_spans(data, spans)
+    assert spans.len() > 3
+    let cuts = spans.len()
+    for i in 0..spans.len() - 1 {
+        assert spans[i].len >= 65_536 && spans[i].len <= 1_048_576
+    }
+    // Deterministic.
+    let again: Vec<donor.chunker.Span> = []
+    donor.chunker.chunk_fastcdc(data, 65_536, 262_144, 1_048_576, mut again)
+    assert again.len() == cuts
+    for i in 0..cuts {
+        assert again[i].off == spans[i].off && again[i].len == spans[i].len
+    }
+}
+
+test "fastcdc resynchronizes after an insertion" {
+    let base = pattern(2_000_000, 11)
+    let mut_inserted = Vec.with_capacity<u8>(base.len() + 17)
+    mut_inserted.push_bytes(pattern(17, 99))
+    mut_inserted.push_bytes(base)
+    let a: Vec<donor.chunker.Span> = []
+    let b: Vec<donor.chunker.Span> = []
+    donor.chunker.chunk_fastcdc(base, 32_768, 131_072, 524_288, mut a)
+    donor.chunker.chunk_fastcdc(mut_inserted, 32_768, 131_072, 524_288, mut b)
+    // The tail chunks after the insertion point share most boundaries: hash the tails and compare.
+    let ha: Vec<str> = []
+    let hb: Vec<str> = []
+    for s in a { ha.push(donor.chunker.hash_hex(base[s.off..s.off + s.len])) }
+    for s in b { hb.push(donor.chunker.hash_hex(mut_inserted[s.off..s.off + s.len])) }
+    let shared: u64 = 0
+    for x in ha {
+        for y in hb {
+            if x == y { shared += 1 }
+        }
+    }
+    assert shared >= 4
+}
+
+test "empty and tiny inputs" {
+    let empty: Vec<u8> = []
+    let spans: Vec<donor.chunker.Span> = []
+    donor.chunker.chunk_with_options(empty, donor.model.BackupOptions {}, mut spans)
+    assert spans.len() == 0
+    let tiny: Vec<u8> = b"hello"
+    donor.chunker.chunk_with_options(tiny, donor.model.BackupOptions {}, mut spans)
+    assert spans.len() == 1 && spans[0].len == 5
+    let fixed_opts = donor.model.BackupOptions { chunking: .Fixed, fixed_chunk_size: 2 }
+    donor.chunker.chunk_with_options(tiny, fixed_opts, mut spans)
+    assert spans.len() == 3 && spans[2].off == 4 && spans[2].len == 1
+}
+
+test "chunk wire format round-trips raw and zstd" {
+    let raw = texty(200_000, 3)
+    let out: Vec<u8> = []
+    let (h, stored) = donor.chunker.encode_chunk(raw, .None, mut out)
+    assert h == donor.chunker.hash_hex(raw)
+    assert stored == out.len() && stored == 200_000 + donor.chunker.HEADER_LEN
+    let back = donor.chunker.decode_chunk(out, h)?
+    assert back.len() == raw.len() && back[100] == raw[100]
+    let (h2, stored2) = donor.chunker.encode_chunk(raw, .Zstd, mut out)
+    assert h2 == h
+    assert stored2 < 200_000 + donor.chunker.HEADER_LEN
+    let (codec, raw_len) = donor.chunker.parse_header(out)?
+    assert codec == donor.chunker.CODEC_ZSTD && raw_len == 200_000
+    let back2 = donor.chunker.decode_chunk(out, h)?
+    assert back2.len() == raw.len() && back2 == raw
+    // Incompressible bytes fall back to the raw codec.
+    let noise = pattern(70_000, 5)
+    let (hn, _) = donor.chunker.encode_chunk(noise, .Zstd, mut out)
+    let (codec_n, _) = donor.chunker.parse_header(out)?
+    assert codec_n == donor.chunker.CODEC_RAW
+    assert donor.chunker.decode_chunk(out, hn)? == noise
+}
+
+test "corrupt and mismatched chunks are rejected" {
+    let raw = texty(50_000, 9)
+    let out: Vec<u8> = []
+    let (h, _) = donor.chunker.encode_chunk(raw, .Zstd, mut out)
+    let r_bad_hash = try donor.chunker.decode_chunk(out, "deadbeef")
+    assert r_bad_hash.is_err()
+    let bad = out.clone()
+    bad[6] = 0x01
+    bad[6] = 0xff
+    let e1 = try donor.chunker.decode_chunk(bad, h)
+    assert e1.is_err()
+    let bad2 = out.clone()
+    bad2[0] = 'X'
+    assert (try donor.chunker.decode_chunk(bad2, h)).is_err()
+    let short: Vec<u8> = b"DN"
+    assert (try donor.chunker.decode_chunk(short, h)).is_err()
+}
+
+test "file hash depends on ordered chunk ids" {
+    let a: Vec<donor.model.ChunkRef> = [donor.model.ChunkRef { hash: donor.chunker.hash_hex(b"aa"), size: 2 }]
+    let b: Vec<donor.model.ChunkRef> = [donor.model.ChunkRef { hash: donor.util.sha256_hex(b"aa"), size: 2 }]
+    let ha = donor.chunker.file_hash_from_chunks(a)
+    assert ha.len() == 64
+    assert ha != donor.chunker.file_hash_from_chunks(b)
+    let none: Vec<donor.model.ChunkRef> = []
+    assert donor.chunker.file_hash_from_chunks(none) == donor.chunker.hash_hex(b"")
+}
+
+test "chunk keys and masks" {
+    let h = donor.chunker.hash_hex(b"x")
+    assert donor.chunker.chunk_key("", h) == "chunks/${h[0..2]}/$h"
+    assert donor.chunker.chunk_key("backup/", h) == "backup/chunks/${h[0..2]}/$h"
+    assert donor.chunker.bits_for_avg(1_048_576) == 20
+    assert donor.chunker.top_mask(4) == 0xF000000000000000
+    assert donor.chunker.top_mask(0) == 0
+}

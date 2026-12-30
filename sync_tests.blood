@@ -1,0 +1,441 @@
+namespace donor.sync_tests
+
+struct Sim {
+    dir: str = ""
+    home: str = ""
+    ident: donor.model.Identity = donor.model.Identity {}
+    cfg: donor.model.MachineConfig = donor.model.MachineConfig {}
+}
+
+priv fn make_machine(root: str, name: str, bucket: str) -> Sim needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, donor.identity.IdentityError } {
+    let base = std.path.join(root, name)
+    let home = std.path.join(base, "home")
+    let dir = std.path.join(base, "data")
+    std.sys.Fs.make_dir_all(home)?
+    let ident = donor.identity.create(dir, name)?
+    let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: name.clone(), mode: .Backup, onboarded: true }
+    let _ = donor.config.add_source(mut cfg, home)
+    cfg.sync.enabled = ["home/."]
+    cfg.destination = donor.model.Destination { name: "bucket", kind: .LocalFolder, prefix: bucket.clone() }
+    cfg.backup = donor.model.BackupOptions { chunking: .FastCdc, cdc_min: 1024, cdc_avg: 4096, cdc_max: 16384, compression: .Zstd }
+    Sim { dir, home, ident, cfg }
+}
+
+priv fn trust(mut a: Sim, mut b: Sim) {
+    let _ = donor.config.trust_machine(mut a.cfg, b.ident.machine_id, b.ident.ed25519_pub)
+    let _ = donor.config.trust_machine(mut b.cfg, a.ident.machine_id, a.ident.ed25519_pub)
+}
+
+priv fn write(home: str, rel: str, text: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(home, rel)
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn read(home: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(home, rel))?
+}
+
+priv fn exists(home: str, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(std.path.join(home, rel))?
+}
+
+test "two machines sync additions, edits and symlinks both ways" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-basic")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "notes.txt", "from A")?
+            write(a.home, "Documents/plan.txt", "the plan")?
+            std.sys.Fs.symlink("notes.txt", std.path.join(a.home, "latest"))?
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.pushed == 3 && ra.published_manifest
+
+            // B receives everything A published.
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.pushed == 0 && rb.pulled == 3 && rb.conflicts == 0 && rb.active_applied == 0
+            assert read(b.home, "notes.txt")? == "from A"
+            assert read(b.home, "Documents/plan.txt")? == "the plan"
+            assert std.sys.Fs.read_link(std.path.join(b.home, "latest"))? == "notes.txt"
+
+            // B edits one file and adds another (a big one to exercise chunk sharing).
+            write(b.home, "notes.txt", "from B, longer now")?
+            let big = ""
+            for i in 0..1200u64 { big.push("shared knowledge line $i\n") }
+            write(b.home, "Documents/big.txt", big.clone())?
+            std.sys.Fs.symlink("Documents/plan.txt", std.path.join(b.home, "plan-link"))?
+            let rb2 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb2.pushed == 3 && rb2.uploaded_chunks > 0
+
+            let ra2 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra2.pulled == 3 && ra2.pushed == 0 && ra2.conflicts == 0
+            assert read(a.home, "notes.txt")? == "from B, longer now"
+            assert read(a.home, "Documents/big.txt")? == big
+            assert std.sys.Fs.read_link(std.path.join(a.home, "plan-link"))? == "Documents/plan.txt"
+
+            // Everything converged: another round moves nothing.
+            let ra3 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let rb3 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert ra3.pushed == 0 && ra3.pulled == 0 && ra3.conflicts == 0
+            assert rb3.pushed == 0 && rb3.pulled == 0 && rb3.conflicts == 0
+        }
+    }
+}
+
+test "only sync-enabled folders travel; everything else stays local" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-policy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        // Share only Documents/ on both machines.
+        a.cfg.sync.enabled = ["home/Documents"]
+        b.cfg.sync.enabled = ["home/Documents"]
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "Documents/shared.txt", "shared")?
+            write(a.home, "private/secret.txt", "secret")?
+            write(a.home, "loose.txt", "loose")?
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.pushed == 1
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.pulled == 1
+            assert read(b.home, "Documents/shared.txt")? == "shared"
+            assert !exists(b.home, "private/secret.txt")?
+            assert !exists(b.home, "loose.txt")?
+            // The manifest carries only the enabled path.
+            let m = donor.manifest.get_manifest("", a.ident.machine_id)?
+            assert m.body.sync.len() == 1 && m.body.sync[0].path == "Documents/shared.txt"
+        }
+    }
+}
+
+test "concurrent edits never overwrite: local kept, remote saved as conflict copy, then promote resolves" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-conflict")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "doc.txt", "base")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+
+            // Both edit from the same baseline.
+            write(a.home, "doc.txt", "A version")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            write(b.home, "doc.txt", "B version")?
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.conflicts == 1
+            // B keeps its own file and stores A's version next to it.
+            assert read(b.home, "doc.txt")? == "B version"
+            // Find the conflict copy by listing the folder.
+            let entries = std.sys.Fs.list(b.home)?
+            let copies: Vec<str> = []
+            for e in entries {
+                if e.name.starts_with("doc.txt.conflict-") {
+                    copies.push(e.name.clone())
+                }
+            }
+            assert copies.len() == 1
+            assert read(b.home, copies[0])? == "A version"
+            // Re-running sync does not create another copy or conflict.
+            let rb_again = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb_again.conflicts == 0
+            let entries2 = std.sys.Fs.list(b.home)?
+            let copies2: u64 = 0
+            for e in entries2 {
+                if e.name.starts_with("doc.txt.conflict-") { copies2 += 1 }
+            }
+            assert copies2 == 1
+
+            // A pulls: it also detects the conflict and keeps its own version with B's beside it.
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.conflicts == 1
+            assert read(a.home, "doc.txt")? == "A version"
+
+            // Resolve by making A's final version the active data set everywhere.
+            write(a.home, "doc.txt", "final agreed text")?
+            let promoted = donor.sync.promote(a.dir, a.cfg, a.ident, "home/doc.txt")?
+            assert promoted
+            let rb2 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb2.active_applied == 1
+            assert read(b.home, "doc.txt")? == "final agreed text"
+            // B's previous work is preserved as a conflict copy before the overwrite.
+            let entries3 = std.sys.Fs.list(b.home)?
+            let found = false
+            for e in entries3 {
+                if e.name.starts_with("doc.txt.conflict-${donor.util.short(a.ident.machine_id.replace("m_", ""), 6)}-") {
+                    if read(b.home, e.name.clone())? == "B version" {
+                        found = true
+                    }
+                }
+            }
+            assert found
+            // Both machines now agree; later syncs move nothing.
+            let ra2 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let rb3 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert read(a.home, "doc.txt")? == "final agreed text"
+            assert ra2.conflicts == 0 && rb3.conflicts == 0 && rb3.active_applied == 0
+        }
+    }
+}
+
+test "deletion propagates to an unchanged peer and is kept in trash" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-delete")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "old.txt", "to be removed")?
+            write(a.home, "keep.txt", "stays")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert exists(b.home, "old.txt")?
+
+            // A deletes old.txt and syncs; B is unchanged so it follows.
+            std.sys.Fs.remove(std.path.join(a.home, "old.txt"))?
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.pushed == 1
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.deletions == 1
+            assert !exists(b.home, "old.txt")?
+            assert exists(b.home, "keep.txt")?
+            // The deleted file is kept in Donor's trash, not erased.
+            let trashed: Vec<str> = []
+            collect_trash(std.path.join(b.dir, "trash"), "", mut trashed)
+            assert trashed.len() == 1 && trashed[0].ends_with("home/old.txt")
+            // A does not resurrect it.
+            let ra2 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert !exists(a.home, "old.txt")? && ra2.conflicts == 0
+        }
+    }
+}
+
+priv fn collect_trash(dir: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let here = if rel.is_empty() { dir.clone() } else { std.path.join(dir, rel) }
+    let entries = std.sys.Fs.list(here) catch { _ => return }
+    for e in entries {
+        let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        let st = std.sys.Fs.stat(std.path.join(dir, child)) catch { _ => continue }
+        if st.kind == .Dir {
+            collect_trash(dir, child.clone(), mut out)
+        } else {
+            out.push(child)
+        }
+    }
+}
+
+test "remote deletion versus local edit keeps the edited file and flags a conflict" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-delledit")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "del.txt", "original")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            // A deletes; B edits concurrently.
+            std.sys.Fs.remove(std.path.join(a.home, "del.txt"))?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            write(b.home, "del.txt", "important local edit")?
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.conflicts == 1
+            assert exists(b.home, "del.txt")? && read(b.home, "del.txt")? == "important local edit"
+            // B promotes its edited file: A gets it back.
+            let ok = donor.sync.promote(b.dir, b.cfg, b.ident, "home/del.txt")?
+            assert ok
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.active_applied == 1
+            assert exists(a.home, "del.txt")? && read(a.home, "del.txt")? == "important local edit"
+        }
+    }
+}
+
+test "local deletion versus remote edit resurrects the edited file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-resurrect")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "live.txt", "original")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            // B edits and publishes; A deletes locally before seeing it.
+            write(b.home, "live.txt", "B edit")?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            std.sys.Fs.remove(std.path.join(a.home, "live.txt"))?
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.conflicts == 1
+            assert exists(a.home, "live.txt")? && read(a.home, "live.txt")? == "B edit"
+            // The agreed state is B's edit: B sees no conflict and keeps the file.
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.conflicts == 0
+            assert read(b.home, "live.txt")? == "B edit"
+        }
+    }
+}
+
+test "receive-only machine pulls but never publishes, and protects its own edits" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-ro")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let c = make_machine(t.path(), "c", bucket.clone())?
+        trust(mut a, mut c)
+        donor.model.set_mode(mut c.cfg, .Restore)
+        assert !donor.model.can_publish(c.cfg) && !donor.model.does_backups(c.cfg)
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "one.txt", "v1")?
+            write(a.home, "two.txt", "stable")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            // C (restore mode) pulls both files.
+            let rc = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            assert rc.pulled == 2 && rc.pushed == 0
+            assert read(c.home, "one.txt")? == "v1" && read(c.home, "two.txt")? == "stable"
+            // C has no manifest or chunk uploads in the bucket.
+            let machines = donor.manifest.list_machines("")?
+            assert machines.len() == 1 && machines[0] == a.ident.machine_id
+            // C edits one.txt and adds local.txt; syncing publishes nothing.
+            write(c.home, "one.txt", "C local edit")?
+            write(c.home, "local.txt", "only on C")?
+            let rc2 = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            assert rc2.pushed == 0 && !rc2.published_manifest && rc2.uploaded_chunks == 0
+            assert donor.manifest.list_machines("")?.len() == 1
+            // A changes one.txt and two.txt.
+            write(a.home, "one.txt", "v2")?
+            write(a.home, "two.txt", "stable v2")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            // C pulls: the untouched file fast-forwards, the locally edited one conflicts safely.
+            let rc3 = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            assert rc3.pulled == 1 && rc3.conflicts == 1 && rc3.pushed == 0
+            assert read(c.home, "two.txt")? == "stable v2"
+            assert read(c.home, "one.txt")? == "C local edit"
+            let entries = std.sys.Fs.list(c.home)?
+            let saw_v2 = false
+            for e in entries {
+                if e.name.starts_with("one.txt.conflict-") && read(c.home, e.name.clone())? == "v2" {
+                    saw_v2 = true
+                }
+            }
+            assert saw_v2
+            assert read(c.home, "local.txt")? == "only on C"
+        }
+    }
+}
+
+test "untrusted peer manifests are ignored until pinned" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-trust")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        // Deliberately no trust exchange.
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(b.home, "from-b.txt", "hello")?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.pulled == 0
+            assert ra.untrusted.len() == 1 && ra.untrusted[0] == b.ident.machine_id
+            assert !exists(a.home, "from-b.txt")?
+            // Pin B's key: the next sync accepts it.
+            let _ = donor.config.trust_machine(mut a.cfg, b.ident.machine_id, b.ident.ed25519_pub)
+            let ra2 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra2.pulled == 1 && ra2.untrusted.len() == 0
+            assert read(a.home, "from-b.txt")? == "hello"
+        }
+    }
+}
+
+test "sync preserves backup snapshots recorded in the manifest" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-backup")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "doc.txt", "v1")?
+            let rep = donor.backup.run_backup(a.dir, a.cfg, a.ident, "manual")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            write(a.home, "doc.txt", "v2")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let m = donor.manifest.get_manifest("", a.ident.machine_id)?
+            assert m.body.snapshots.len() == 1 && m.body.latest_snapshot == rep.snapshot_id
+            assert donor.manifest.manifest_signature_ok(m)
+            // B receives v2 through sync.
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.pulled == 1 && read(b.home, "doc.txt")? == "v2"
+        }
+    }
+}
+
+test "promoting a folder covers every synced file inside it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-promote-folder")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        a.cfg.sync.enabled = ["home/Documents"]
+        b.cfg.sync.enabled = ["home/Documents"]
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "Documents/a.txt", "a base")?
+            write(a.home, "Documents/sub/b.txt", "b base")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            // Both machines diverge on both files.
+            write(a.home, "Documents/a.txt", "A edit a")?
+            write(a.home, "Documents/sub/b.txt", "A edit b")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            write(b.home, "Documents/a.txt", "B edit a")?
+            write(b.home, "Documents/sub/b.txt", "B edit b")?
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.conflicts == 2
+            // One folder promotion makes B's whole Documents folder active everywhere.
+            let ok = donor.sync.promote(b.dir, b.cfg, b.ident, "home/Documents")?
+            assert ok
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.active_applied >= 2
+            assert read(a.home, "Documents/a.txt")? == "B edit a"
+            assert read(a.home, "Documents/sub/b.txt")? == "B edit b"
+            // A's own edits are preserved as conflict copies.
+            let docs = std.sys.Fs.list(std.path.join(a.home, "Documents"))?
+            let saw_copy = false
+            for e in docs {
+                if e.name.starts_with("a.txt.conflict-") && read(a.home, "Documents/${e.name}")? == "A edit a" {
+                    saw_copy = true
+                }
+            }
+            assert saw_copy
+            // Later syncs converge without new conflict copies or re-applications.
+            let rb2 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            let ra2 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra2.active_applied == 0 && ra2.conflicts == 0 && rb2.conflicts == 0
+            assert read(b.home, "Documents/a.txt")? == "B edit a"
+        }
+    }
+}

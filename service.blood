@@ -1,0 +1,181 @@
+/// systemd user-service management for the daemon: unit rendering, install/uninstall and
+/// start/stop/restart/status helpers. The app owns the unit file; systemd owns supervision,
+/// logging (journald) and restart-on-failure.
+namespace donor.service
+
+pub const UNIT_NAME: str = "donor.service"
+
+fn sd_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+/// Directory for the user's systemd unit files. `DONOR_SYSTEMD_USER_DIR` overrides it for tests
+/// and portable installs.
+pub fn unit_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("DONOR_SYSTEMD_USER_DIR") is .Some(v) {
+        if !v.trim().is_empty() {
+            return std.path.normalize(v.trim())
+        }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) {
+        if !x.trim().is_empty() {
+            return std.path.join(std.path.normalize(x.trim()), "systemd/user")
+        }
+    }
+    std.path.join(std.path.join(donor.util.home_dir(), ".config"), "systemd/user")
+}
+
+pub fn unit_path() -> str needs { std.sys.Env } {
+    std.path.join(unit_dir(), UNIT_NAME)
+}
+
+/// Renders the systemd --user unit. `cli_exe` is the path to `donor-cli` (or another binary that
+/// accepts the `daemon` subcommand); `data_dir` is pinned through `DONOR_HOME` so the service
+/// always uses the same configuration and vault as the app that installed it.
+pub fn unit_text(cli_exe: str, data_dir: str) -> str {
+    let exe = sd_escape(std.path.normalize(cli_exe))
+    let data = sd_escape(std.path.normalize(data_dir))
+    let out = "[Unit]\n"
+    out.push("Description=Blood Donor backup and sync daemon\n")
+    out.push("After=network-online.target\n")
+    out.push("Wants=network-online.target\n")
+    out.push("\n[Service]\n")
+    out.push("Type=simple\n")
+    out.push("ExecStart=\"$exe\" daemon\n")
+    out.push("Environment=\"DONOR_HOME=$data\"\n")
+    out.push("Restart=on-failure\n")
+    out.push("RestartSec=5\n")
+    out.push("\n[Install]\n")
+    out.push("WantedBy=default.target\n")
+    out
+}
+
+fn run_tool(program: str, args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return (false, "cannot run $program (not installed?)")
+    }
+    let ok = out.status is std.sys.Exit.Code { code: 0u8 }
+    let text = if !out.stderr.trim().is_empty() {
+        out.stderr.trim().clone()
+    } else if !out.stdout.trim().is_empty() {
+        out.stdout.trim().clone()
+    } else if ok {
+        "ok".clone()
+    } else {
+        "$program exited with ${out.status}"
+    }
+    (ok, text)
+}
+
+pub fn run_systemctl(args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let all: Vec<str> = ["--user"]
+    for a in args {
+        all.push(a.clone())
+    }
+    run_tool("systemctl", all)
+}
+
+/// Path to the CLI binary that should back the service. When the desktop app calls this, use the
+/// sibling `donor-cli` if present, otherwise one on `PATH`.
+pub fn resolve_cli_exe() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let self_path = std.sys.Process.self_path() catch { _ => "" }
+    if std.sys.Env.var("DONOR_CLI") is .Some(forced) {
+        if !forced.trim().is_empty() {
+            return std.path.normalize(forced.trim())
+        }
+    }
+    let base = donor.util.basename(self_path)
+    if base == "donor-cli" || base == "donor-cli-bin" {
+        return self_path
+    }
+    if !self_path.is_empty() {
+        let parent = std.path.parent(self_path) ?? ""
+        if !parent.is_empty() {
+            let sibling = std.path.join(parent, "donor-cli")
+            if std.sys.Fs.exists(sibling) catch { _ => false } {
+                return sibling
+            }
+        }
+    }
+    if std.sys.which("donor-cli", .BinaryOnly) is .Some(found) {
+        return found
+    }
+    self_path
+}
+
+/// Writes/updates the unit file and asks systemd to reload, enable and start it. The file is
+/// written even if systemd is unavailable; the result then reports the exact systemctl error.
+pub fn install(cli_exe: str, data_dir: str, linger: bool) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = unit_dir()
+    std.sys.Fs.make_dir_all(dir.clone()) catch {
+        _ => return (false, "cannot create the systemd user directory $dir")
+    }
+    let path = unit_path()
+    std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(unit_text(cli_exe, data_dir))) catch {
+        _ => return (false, "cannot write the unit file $path")
+    }
+    let (reload_ok, reload_msg) = run_systemctl(["daemon-reload"])
+    if !reload_ok {
+        return (false, "unit written to $path but systemctl --user daemon-reload failed: $reload_msg")
+    }
+    let (enable_ok, enable_msg) = run_systemctl(["enable", "--now", UNIT_NAME])
+    if !enable_ok {
+        return (false, "unit written to $path but enabling $UNIT_NAME failed: $enable_msg")
+    }
+    let note = "service installed and started ($path)".clone()
+    if linger {
+        let user = std.sys.Env.var("USER") ?? (std.sys.Env.var("LOGNAME") ?? "")
+        if !user.trim().is_empty() {
+            let (lok, lmsg) = run_tool("loginctl", ["enable-linger", user.trim().clone()])
+            if lok {
+                note.push(" · linger enabled")
+            } else {
+                note.push(" · linger failed: $lmsg")
+            }
+        }
+    }
+    (true, move note)
+}
+
+/// Stops, disables and removes the unit file, then reloads systemd.
+pub fn uninstall() -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = unit_path()
+    let (_, _) = run_systemctl(["disable", "--now", UNIT_NAME])
+    std.sys.Fs.remove(path.clone()) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound {
+                return (false, "cannot remove the unit file $path")
+            }
+        }
+    }
+    let (_, msg) = run_systemctl(["daemon-reload"])
+    let suffix = if msg.is_empty() { "" } else { " · $msg" }
+    (true, "service removed ($path)$suffix")
+}
+
+pub fn start() -> (bool, str) needs { std.sys.Process } {
+    run_systemctl(["start", UNIT_NAME])
+}
+
+pub fn stop() -> (bool, str) needs { std.sys.Process } {
+    run_systemctl(["stop", UNIT_NAME])
+}
+
+pub fn restart() -> (bool, str) needs { std.sys.Process } {
+    run_systemctl(["restart", UNIT_NAME])
+}
+
+/// `active`, `inactive`, `failed`, ... or `unknown` when systemd cannot be queried.
+pub fn active_state() -> str needs { std.sys.Process } {
+    let (ok, msg) = run_systemctl(["is-active", UNIT_NAME])
+    let t = msg.trim().clone()
+    if t.is_empty() {
+        if ok { "active".clone() } else { "inactive".clone() }
+    } else {
+        t
+    }
+}
