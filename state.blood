@@ -98,7 +98,9 @@ pub fn exists(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
 pub fn save(dir: str, st: MachineState) -> bool needs { std.sys.Fs } {
     std.sys.Fs.make_dir_all(dir) catch { _ => return false }
     let text = std.json.encode(st)
-    std.sys.Fs.write_atomic(state_path(dir), text) catch { _ => return false }
+    std.sys.Fs.write_atomic(state_path(dir.clone()), text) catch { _ => return false }
+    // Backup/sync/daemon state changes make cached dashboard totals stale.
+    std.sys.Fs.remove(std.path.join(dir, "dashboard-cache.json")) catch { std.sys.IoError { .. } => {} }
     true
 }
 
@@ -112,6 +114,19 @@ pub fn find_file_index(st: MachineState, root: str, path: str) -> Option<u64> {
         i += 1
     }
     .None
+}
+
+/// One-shot index of cached file entries by `"<root>/<path>"`.
+/// Callers that walk a whole scan tree should build this once instead of calling
+/// `find_file_index` per file (which turns the match into O(files × cache)).
+pub fn file_index_map(st: MachineState) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    for f in st.files {
+        m.insert("${f.root}/${f.path}", i)
+        i += 1
+    }
+    m
 }
 
 /// Index of a sync baseline by key.

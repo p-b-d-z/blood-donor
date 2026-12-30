@@ -10,6 +10,10 @@ pub const AMBER: str = "#F5A524"
 pub const BLUE: str = "#6EA8FE"
 pub const DARK: str = "#1B1D24"
 
+/// Native hover-wiggle frames, in degrees around the 12,12 icon centre. Index 6 is upright.
+pub const WIGGLE_FRAMES: u64 = 13u64
+pub const WIGGLE_DEGREES: [i64; 13] = [-12, -10, -8, -6, -4, -2, 0, 2, 4, 6, 8, 10, 12]
+
 /// Wraps a Blood Icons art row in a standalone SVG document: the dry outline in `ink`.
 /// Blood Icons artwork is filled pen contours, not centerline strokes; the vessel layer is
 /// hidden for the dry variant.
@@ -18,12 +22,41 @@ pub fn svg_doc(row: str, ink: str) -> str {
     "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"$ink\" stroke=\"$ink\" stroke-width=\"0.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\">$body</svg>"
 }
 
+/// The same document turned `deg` degrees about the icon centre, for native motion frames.
+pub fn svg_doc_turned(row: str, ink: str, deg: i64) -> str {
+    let body = blood_icons.line(row).replace("class=\"bi-blood\"", "fill=\"none\" stroke=\"none\"")
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"$ink\" stroke=\"$ink\" stroke-width=\"0.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><g transform=\"rotate($deg 12 12)\">$body</g></svg>"
+}
+
 /// Rasterizes an icon row to `px` by `px` straight RGBA8 pixels. Empty on render failure.
 pub fn rasterize(row: str, ink: str, px: u64) -> Vec<u8> {
     let doc = svg_doc(row, ink)
     let surf = svg.render(doc, px, px) catch { _ => return [] }
     let pixels = surf.pixels
     pixels
+}
+
+/// Rasterizes the icon turned by `deg` degrees (one native wiggle frame).
+pub fn rasterize_turned(row: str, ink: str, px: u64, deg: i64) -> Vec<u8> {
+    let doc = svg_doc_turned(row, ink, deg)
+    let surf = svg.render(doc, px, px) catch { _ => return [] }
+    let pixels = surf.pixels
+    pixels
+}
+
+/// Nearest pre-rendered wiggle frame for an angle in degrees.
+pub fn frame_index(angle: f32) -> u64 {
+    let best: u64 = 6u64
+    let best_d: f32 = if std.f32.is_finite(angle) { std.f32.abs(angle - 0.0) } else { 0.0 }
+    if !std.f32.is_finite(angle) { return 6u64 }
+    for i in 0..WIGGLE_FRAMES {
+        let d = std.f32.abs(angle - WIGGLE_DEGREES[i].to_f32())
+        if d < best_d {
+            best = i
+            best_d = d
+        }
+    }
+    best
 }
 
 /// Encodes an icon as PNG (for docs and tests).

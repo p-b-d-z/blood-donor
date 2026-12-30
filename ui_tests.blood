@@ -2,6 +2,7 @@ namespace donor.ui_tests
 
 struct TestApp {
     pub inner: donor.ui_app.App = donor.ui_app.App {}
+    pub last_tray: u64 = 0
 }
 
 impl ui.App<donor.ui_app.Msg> for TestApp {
@@ -10,8 +11,14 @@ impl ui.App<donor.ui_app.Msg> for TestApp {
     }
 
     fn on(mut s: TestApp, msg: donor.ui_app.Msg, mut cmds: ui.Cmds<donor.ui_app.Msg>) {
-        let _ = s
-        let _ = msg
+        match msg {
+            .Nav(3) => s.last_tray = 1u64,
+            .Nav(0) => s.last_tray = 2u64,
+            .Nav(1) => s.last_tray = 3u64,
+            .Nav(2) => s.last_tray = 4u64,
+            .ShowFromTray => s.last_tray = 5u64,
+            _ => ()
+        }
         let _ = cmds
     }
 }
@@ -96,6 +103,46 @@ fn sample_app(data_dir: str) -> donor.ui_app.App {
     app
 }
 
+test "tray hotkeys dispatch Settings, Backup, Sync, Restore and Show actions" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-tray")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let app = sample_app(t.path())
+        for id: u64 in 1u64..6u64 {
+            let run = TestApp { inner: app.clone() }
+            let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+            w.input(mut run, ui.Input.Key { key: ui.KeyIn.Hotkey { id: id.to_u32() }, mods: ui.Mods {} })
+            assert run.last_tray == id
+        }
+    }
+}
+
+test "hide and show to tray toggle app visibility state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-tray-state")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let app = sample_app(t.path())
+        assert !app.hidden_to_tray
+        donor.ui_app.handle(mut app, .HideToTray)
+        assert app.hidden_to_tray
+        donor.ui_app.handle(mut app, .ShowFromTray)
+        assert !app.hidden_to_tray
+    }
+}
+
+test "tray status reflects live backup progress" {
+    let app = donor.ui_app.App {}
+    assert donor.ui_app.tray_status(app) == "Ready"
+    app.backup_live = donor.ui_app.BackupLive { running: true, phase: donor.backup.PROGRESS_SCAN }
+    assert donor.ui_app.tray_status(app) == "Backup in progress... scanning"
+    app.backup_live = donor.ui_app.BackupLive { running: true, phase: donor.backup.PROGRESS_BACKUP, processed_bytes: 50u64, total_bytes: 100u64 }
+    assert donor.ui_app.tray_status(app) == "Backup in progress... 50%"
+    app.backup_live.paused = true
+    assert donor.ui_app.tray_status(app) == "Backup paused"
+}
+
 test "draw_app renders every page and wizard step without trapping" {
     provide { std.sys.Host, std.os.Libc } {
         let t = std.r#test.TempDir.with_prefix("donor-ui")?
@@ -109,20 +156,93 @@ test "draw_app renders every page and wizard step without trapping" {
             let sh = ui.FakeShell {}
             let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
         }
-        let pages: [u64; 4] = [0, 1, 2, 3]
+        let pages: [u64; 3] = [0, 1, 2]
         for ix in pages {
             match ix {
                 0 => app.page = .Backup,
                 1 => app.page = .Sync,
-                2 => app.page = .Restore,
-                _ => app.page = .Settings,
+                _ => app.page = .Restore,
             }
             app.page_ix = ix
             let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
             let sh = ui.FakeShell {}
             let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
         }
+        let sections: [donor.ui_app.SettingsSection; 7] = [.Machine, .Automation, .Sources, .Exclusions, .Destination, .Vault, .Recovery]
+        for section in sections {
+            app.page = .Settings
+            app.page_ix = 3
+            app.settings_section = section
+            let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        }
         assert true
+    }
+}
+
+test "backup page reports pending and cloud data sizes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-sizes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Documents"))?
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.Fs.make_dir_all(bucket.clone())?
+        std.sys.Fs.write(std.path.join(home, "Documents/a.txt"), std.bytes.of_str("hello backup"))?
+        let ident = donor.identity.create(data, "ui")?
+        let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: "ui", onboarded: true }
+        let _ = donor.config.add_source(mut cfg, home.clone())
+        cfg.destination = donor.model.Destination { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
+        let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), cfg, page: .Backup }
+        donor.ui_app.handle(mut app, .RefreshSnapshots)
+        assert app.pending_bytes == 12u64 && app.cloud_bytes == 0u64
+        donor.ui_app.handle(mut app, .BackupNow)
+        assert app.notice_kind == 1
+        assert app.pending_bytes == 0u64 && app.cloud_bytes > 0u64
+        let (ok, used, _) = donor.dispatch.destination_used_bytes(data, app.cfg)
+        assert ok && used == app.cloud_bytes
+    }
+}
+
+test "backup and sync share one scan and policy toggles rebuild from cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-page-cache")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Documents"))?
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.Fs.make_dir_all(bucket.clone())?
+        std.sys.Fs.write(std.path.join(home, "Documents/a.txt"), std.bytes.of_str("hello"))?
+        let ident = donor.identity.create(data, "ui")?
+        let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: "ui", onboarded: true }
+        let _ = donor.config.add_source(mut cfg, home.clone())
+        cfg.destination = donor.model.Destination { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
+        let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), cfg, page: .Backup }
+        // The Backup page computes sizes and caches its tree walk for the Sync page.
+        donor.ui_app.handle(mut app, .RefreshSnapshots)
+        assert app.pending_bytes == 5u64
+        assert app.backup_sizes_fresh && app.sync_scan_fresh && !app.sync_rows_fresh
+        // Opening Sync builds rows from that cached scan.
+        donor.ui_app.handle(mut app, .Nav(1))
+        assert app.sync_rows_fresh && app.sync_rows.len() >= 2u64
+        let first_key = app.sync_rows[0].key.clone()
+        donor.ui_app.handle(mut app, .SyncToggle(0))
+        assert app.cfg.sync.enabled.contains(first_key)
+        // A new file appears only after an explicit refresh list.
+        std.sys.Fs.write(std.path.join(home.clone(), "new.txt"), std.bytes.of_str("x"))?
+        donor.ui_app.handle(mut app, .RefreshSyncRows)
+        let has_new = false
+        for row in app.sync_rows {
+            if row.key.ends_with("new.txt") {
+                has_new = true
+            }
+        }
+        assert has_new
     }
 }
 
@@ -140,14 +260,22 @@ test "draw_app handles empty states (no reports, no snapshots, no preview)" {
             let sh = ui.FakeShell {}
             let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
         }
-        let pages: [u64; 4] = [0, 1, 2, 3]
+        let pages: [u64; 3] = [0, 1, 2]
         for ix in pages {
             match ix {
                 0 => app.page = .Backup,
                 1 => app.page = .Sync,
-                2 => app.page = .Restore,
-                _ => app.page = .Settings,
+                _ => app.page = .Restore,
             }
+            let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        }
+        let sections: [donor.ui_app.SettingsSection; 7] = [.Machine, .Automation, .Sources, .Exclusions, .Destination, .Vault, .Recovery]
+        for section in sections {
+            app.page = .Settings
+            app.page_ix = 3
+            app.settings_section = section
             let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
             let sh = ui.FakeShell {}
             let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
@@ -233,9 +361,17 @@ test "wizard handlers add sources and exclusions, scan a preview and pick modes"
         assert app.cfg.mode == .Backup && app.cfg.backup_source
         // Navigation between pages.
         donor.ui_app.handle(mut app, .Nav(3))
-        assert app.page == .Settings
+        assert app.page == .Settings && app.page_ix == 3 && app.settings_section == .Machine
+        // Sidebar submenu links land on distinct settings sections.
+        donor.ui_app.handle(mut app, .NavSettings(.Destination))
+        assert app.page == .Settings && app.page_ix == 3 && app.settings_section == .Destination
+        donor.ui_app.handle(mut app, .NavSettings(.Recovery))
+        assert app.settings_section == .Recovery
         donor.ui_app.handle(mut app, .Nav(1))
         assert app.page == .Sync
+        // Returning to Settings keeps the last selected section.
+        donor.ui_app.handle(mut app, .Nav(3))
+        assert app.page == .Settings && app.settings_section == .Recovery
     }
 }
 
@@ -275,6 +411,76 @@ test "sync browser navigates sources and enables folders or files" {
         donor.ui_app.handle(mut app, .BrowseSource(0))
         donor.ui_app.handle(mut app, .BrowseUp)
         assert app.browser_source.is_empty()
+    }
+}
+
+test "sync search finds every path case-insensitively and narrows live" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-search")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let data = t.join("data")?
+        let reports = std.path.join(std.path.join(home.clone(), "Documents"), "Reports")
+        std.sys.Fs.make_dir_all(reports.clone())?
+        std.sys.Fs.make_dir_all(data.clone())?
+        // More files than the old suggestion cap, so search must cover the full scan.
+        for i in 0..90u64 {
+            let name = "file_${i}.txt"
+            std.sys.Fs.write(std.path.join(home.clone(), name), std.bytes.of_str("x"))?
+        }
+        std.sys.Fs.write(std.path.join(reports.clone(), "Needle_Q4.PDF"), std.bytes.of_str("pdf"))?
+        let app = donor.ui_app.App { data_dir: data.clone(), page: .Sync }
+        app.cfg = donor.model.MachineConfig { machine_id: "m_search", name: "search", onboarded: true }
+        let _ = donor.config.add_source(mut app.cfg, home.clone())
+        donor.ui_app.handle(mut app, .RefreshSyncRows)
+        assert app.sync_rows.len() > 80u64
+        // Multi-term, case-insensitive full-path match beyond the first 80 rows.
+        donor.ui_app.handle(mut app, .SyncFilter("NEEDLE q4"))
+        assert app.sync_matches.len() == 1u64
+        let hit = app.sync_matches[0]
+        assert app.sync_rows[hit].key.contains("Needle_Q4.PDF")
+        // Typing more narrows; changing to a broader term rescans correctly.
+        donor.ui_app.handle(mut app, .SyncFilter("documents reports"))
+        assert app.sync_matches.len() >= 2u64
+        donor.ui_app.handle(mut app, .SyncFilter("FILE_89"))
+        assert app.sync_matches.len() == 1u64
+        assert app.sync_rows[app.sync_matches[0]].key.ends_with("file_89.txt")
+        // Clearing the filter drops matches; a refresh keeps the active query in sync.
+        donor.ui_app.handle(mut app, .SyncFilter("needle"))
+        assert app.sync_matches.len() == 1u64
+        donor.ui_app.handle(mut app, .RefreshSyncRows)
+        assert app.sync_matches.len() == 1u64
+        assert app.sync_rows[app.sync_matches[0]].key.contains("Needle_Q4.PDF")
+        // Row actions still target the right matched row.
+        let idx = app.sync_matches[0]
+        let hit_key = app.sync_rows[idx].key.clone()
+        donor.ui_app.handle(mut app, .SyncToggle(idx))
+        assert app.cfg.sync.enabled.contains(hit_key)
+        donor.ui_app.handle(mut app, .SyncFilter(""))
+        assert app.sync_matches.len() == 0u64
+        // A whitespace-only query has no terms and must not poison the next narrow pass.
+        donor.ui_app.handle(mut app, .SyncFilter(" "))
+        assert app.sync_matches.len() == 0u64
+        donor.ui_app.handle(mut app, .SyncFilter(" needle"))
+        assert app.sync_matches.len() == 1u64
+    }
+}
+
+test "draw_app renders active sync search and empty match states" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-search-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let app = sample_app(t.path())
+        app.page = .Sync
+        app.page_ix = 1
+        app.sync_filter = "PHOTO"
+        let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        app.sync_filter = "no-such-path"
+        let w2 = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+        let _ = w2.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        assert true
     }
 }
 
@@ -469,10 +675,14 @@ test "export recovery kit writes a PDF recovery kit" {
         donor.vault.initialize(data, ident.machine_id.clone(), donor.model.VaultSecrets {})?
         let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), page: .Settings }
         app.cfg = donor.config.default_config(ident.machine_id.clone(), "ui")
+        // Without a saved passphrase, export asks for one first.
+        donor.ui_app.handle(mut app, .ExportKit)
+        assert app.notice_kind == 2 && app.pending_open.is_empty()
         app.f_pass = "recovery pass 123"
         donor.ui_app.handle(mut app, .ExportKit)
         assert app.notice_kind == 1 && app.f_pass.is_empty()
         let path = std.path.join(data.clone(), "recovery-kit.pdf")
+        assert app.pending_open == path
         assert std.sys.Fs.exists(path.clone())?
         let bytes = std.sys.Fs.read(path)?
         let kit = donor.kitpdf.parse_kit(bytes) ?? {
@@ -480,10 +690,47 @@ test "export recovery kit writes a PDF recovery kit" {
             return
         }
         assert kit.machine_id == ident.machine_id
-        // Rejects short passphrases without writing a kit.
+        // Rejects short passphrases without writing a kit or queuing a viewer launch.
+        app.pending_open = ""
         app.f_pass = "short"
         donor.ui_app.handle(mut app, .ExportKit)
-        assert app.notice_kind == 2
+        assert app.notice_kind == 2 && app.pending_open.is_empty()
+    }
+}
+
+test "export recovery kit reuses the saved passphrase when the field is empty" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-kit-saved")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        let ident = donor.identity.create(data, "ui")?
+        donor.vault.initialize(data, ident.machine_id.clone(), donor.model.VaultSecrets {})?
+        donor.vault.set_passphrase(data, "saved passphrase")?
+        let app = donor.ui_app.init_app_at(data.clone())
+        assert app.has_passphrase && app.f_pass.is_empty()
+        donor.ui_app.handle(mut app, .ExportKit)
+        assert app.notice_kind == 1 && app.pending_open.len() > 0
+        let path = std.path.join(data.clone(), "recovery-kit.pdf")
+        assert app.pending_open == path && std.sys.Fs.exists(path.clone())?
+        let bytes = std.sys.Fs.read(path)?
+        let kit = donor.kitpdf.parse_kit(bytes) ?? {
+            assert false
+            return
+        }
+        assert kit.machine_id == ident.machine_id
+        let dir_b = t.join("machine-b")?
+        donor.vault.import_recovery(dir_b, kit, "m_b", "saved passphrase")?
+    }
+}
+
+test "flushing a pending kit open clears the path even when no viewer can launch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-open")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let app = donor.ui_app.App { data_dir: t.path() }
+        app.pending_open = t.join("missing.pdf")?
+        donor.ui_app.flush_pending_open(mut app)
+        assert app.pending_open.is_empty() && app.notice_kind == 1 && app.notice.contains("missing.pdf")
     }
 }
 
@@ -594,10 +841,6 @@ test "credential masking maps edits and preserves caret" {
     assert donor.ui_app.mask_secret("abc") == "•••"
     assert donor.ui_app.secret_display("abc", false) == "•••"
     assert donor.ui_app.secret_display("abc", true) == "abc"
-    assert donor.ui_app.apply_secret_edit("ABCD", "••X••") == "ABXCD"
-    assert donor.ui_app.apply_secret_edit("ABCD", "•••") == "ABC"
-    assert donor.ui_app.apply_secret_edit("ABCD", "•SECRET•••") == "ASECRETBCD"
-    assert donor.ui_app.apply_secret_edit("päss", "••x•") == "päxs"
     let st = donor.ui_app.SecretField {}
     st.field.set("")
     let ch1 = secret_change_at(.Type, 0u64, "AB", 1u64)
@@ -609,10 +852,16 @@ test "credential masking maps edits and preserves caret" {
     let ch3 = secret_change_at(.Backspace, 6u64, "", 3u64)
     let actual3 = donor.ui_app.secret_apply_change(actual2, mut st, move ch3)
     assert actual3 == "AB" && st.field.value == "••" && st.field.selection.caret == 3u64
-    donor.ui_app.toggle_secret_field(actual3.clone(), mut st)
+    let cundo = secret_change_at(.Undo, 0u64, "", 4u64)
+    let undone = donor.ui_app.secret_apply_change(actual3.clone(), mut st, move cundo)
+    assert undone == "AXB" && st.field.value == "•••" && !st.shown
+    let credo = secret_change_at(.Redo, 0u64, "", 5u64)
+    let redone = donor.ui_app.secret_apply_change(undone, mut st, move credo)
+    assert redone == "AB" && st.field.value == "••" && !st.shown
+    donor.ui_app.toggle_secret_field(redone.clone(), mut st)
     assert st.shown && st.field.value == "AB"
-    donor.ui_app.toggle_secret_field(actual3, mut st)
-    assert !st.shown && st.field.value == "••"
+    donor.ui_app.toggle_secret_field(redone, mut st)
+    assert !st.shown && st.field.value == "••" && st.undo.is_empty()
 }
 
 test "credential handlers keep secrets masked until revealed" {
@@ -656,6 +905,7 @@ test "draw_app renders recovery import code and manual forms" {
         let app = sample_app(t.path())
         app.page = .Settings
         app.page_ix = 3
+        app.settings_section = .Recovery
         app.recovery_open = true
         app.recovery_code = "BDK1:abc"
         let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
@@ -665,5 +915,183 @@ test "draw_app renders recovery import code and manual forms" {
         let w2 = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
         let _ = w2.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
         assert true
+    }
+}
+
+test "backup progress bar renders while a backup is running" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-progress-draw")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let app = sample_app(t.path())
+        app.page = .Backup
+        app.page_ix = 0
+        app.backup_live = donor.ui_app.BackupLive {
+            running: true
+            phase: donor.backup.PROGRESS_BACKUP
+            processed_bytes: 8_000_000u64
+            total_bytes: 16_000_000u64
+            files_done: 3u64
+            files_total: 7u64
+            elapsed_ms: 2000u64
+            rate_bytes_s: 4_000_000u64
+            eta_secs: 2u64
+        }
+        assert donor.ui_app.backup_progress_fraction(app.backup_live) == 0.5
+        app.backup_live.phase = donor.backup.PROGRESS_SCAN
+        app.backup_live.processed_bytes = 0u64
+        app.backup_live.total_bytes = 0u64
+        assert donor.ui_app.backup_progress_fraction(app.backup_live) == 0.0
+        app.backup_live.phase = donor.backup.PROGRESS_FINALIZE
+        assert donor.ui_app.backup_progress_fraction(app.backup_live) == 1.0
+        app.backup_live.phase = donor.backup.PROGRESS_BACKUP
+        app.backup_live.processed_bytes = 8_000_000u64
+        app.backup_live.total_bytes = 16_000_000u64
+        let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        assert true
+    }
+}
+
+test "runtime reattaches to an existing backup worker instead of spawning a duplicate" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-adopt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let app = donor.ui_app.App {
+            data_dir: data.clone()
+            cfg: donor.model.MachineConfig { machine_id: "m_adopt", name: "adopt", onboarded: true, mode: .Backup, backup_source: true }
+            ident: donor.model.Identity { machine_id: "m_adopt", name: "adopt" }
+        }
+        let pid = std.os.current_pid()
+        let now = std.sys.Clock.now()
+        let started = if now > 2_000_000_000u64 { now - 2_000_000_000u64 } else { 0u64 }
+        donor.jobfile.write_progress(donor.jobfile.progress_path(data.clone()), donor.jobfile.ProgressFile {
+            pid
+            phase: donor.backup.PROGRESS_BACKUP
+            processed_bytes: 750u64
+            total_bytes: 1500u64
+            files_done: 2u64
+            files_total: 4u64
+            started_ns: started
+        })
+        let rt = donor.ui_app.Runtime { app }
+        let cmds = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt, .BackupNow, mut cmds)
+        assert rt.backup_pid == pid
+        assert rt.app.backup_live.running
+        assert rt.app.backup_live.phase == donor.backup.PROGRESS_BACKUP
+        assert rt.app.backup_live.processed_bytes == 750u64
+        assert rt.app.backup_live.total_bytes == 1500u64
+        assert cmds.len() == 1u64
+        // The progress file still belongs to the adopted worker.
+        let p = donor.jobfile.read_progress(rt.backup_progress_path.clone()) ?? donor.jobfile.ProgressFile { phase: 99u64 }
+        assert p.pid == pid && p.processed_bytes == 750u64
+    }
+}
+
+test "runtime polls progress files and finishes from a result file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-runtime")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let app = donor.ui_app.App {
+            data_dir: data.clone()
+            cfg: donor.model.MachineConfig { machine_id: "m_rt", name: "rt", onboarded: true, mode: .Backup, backup_source: true }
+            ident: donor.model.Identity { machine_id: "m_rt", name: "rt" }
+        }
+        let rt = donor.ui_app.Runtime {
+            app
+            backup_pid: std.os.current_pid()
+            backup_progress_path: donor.jobfile.progress_path(data.clone())
+            backup_result_path: donor.jobfile.result_path(data.clone())
+        }
+        let now = std.sys.Clock.now()
+        let started = if now > 2_000_000_000u64 { now - 2_000_000_000u64 } else { 0u64 }
+        donor.jobfile.write_progress(rt.backup_progress_path.clone(), donor.jobfile.ProgressFile {
+            phase: donor.backup.PROGRESS_BACKUP
+            processed_bytes: 500u64
+            total_bytes: 1000u64
+            files_done: 1u64
+            files_total: 2u64
+            started_ns: started
+        })
+        let cmds = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt, .BackupTick, mut cmds)
+        assert rt.app.backup_live.running
+        assert rt.app.backup_live.processed_bytes == 500u64
+        assert rt.app.backup_live.total_bytes == 1000u64
+        assert rt.app.backup_live.rate_bytes_s > 0u64
+        assert rt.app.backup_live.eta_secs > 0u64
+        assert cmds.len() == 1u64
+        // Clicking the running backup toggle pauses and resumes via the control file.
+        donor.ui_app.runtime_handle(mut rt, .BackupNow, mut cmds)
+        assert rt.app.backup_live.paused
+        assert donor.jobfile.read_paused(donor.jobfile.control_path(data.clone()))
+        let cmds_resume = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt, .BackupNow, mut cmds_resume)
+        assert !rt.app.backup_live.paused
+        assert !donor.jobfile.read_paused(donor.jobfile.control_path(data.clone()))
+        // A failure result ends the run and surfaces the worker error.
+        donor.jobfile.write_result(rt.backup_result_path.clone(), donor.jobfile.JobResult { ok: false, message: "boom" })
+        let cmds2 = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt, .BackupTick, mut cmds2)
+        assert !rt.app.backup_live.running
+        assert rt.backup_pid == 0u32
+        assert rt.app.notice_kind == 2u8 && rt.app.notice == "boom"
+        assert cmds2.is_empty()
+    }
+}
+
+fn is_text_btn_call(line: str) -> bool {
+    line.contains("primary_btn(") || line.contains("secondary_btn(") || line.contains("ghost_btn(") || line.contains("danger_btn(") || line.contains("ui.kit.button(")
+}
+
+test "icon hover wiggle swings and comes to rest" {
+    assert donor.ui_draw.icon_hover_angle(0.0) == 0.0
+    assert donor.ui_draw.icon_hover_angle(1.0) == 0.0
+    assert donor.ui_draw.icon_hover_angle(0.17) < -5.0
+    assert donor.ui_draw.icon_hover_angle(0.45) > 5.0
+    assert donor.ui_draw.icon_hover_angle(0.75) < 0.0
+    assert donor.icons.frame_index(0.0) == 6u64
+    assert donor.icons.frame_index(-12.0) == 0u64
+    assert donor.icons.frame_index(12.0) == 12u64
+    assert donor.icons.frame_index(100.0) == 12u64
+    assert donor.icons.frame_index(-100.0) == 0u64
+}
+
+test "hovering an icon button starts its wiggle spring" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-wiggle")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let app = sample_app(t.path())
+        app.page = donor.ui_app.Page.Backup
+        app.page_ix = 0
+        let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        let id = ui.key("root").child("shell").child("content").child("page-scroll-backup").child("snap-card").child("sh").child("refresh")
+        let r = w.rect_of(id) ?? return
+        let hover_app = TestApp { inner: app.clone() }
+        w.input_with(mut hover_app, ui.Input.Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, { s, mut v => TestApp.draw(s, mut v) }, |mut s: TestApp, move msg: donor.ui_app.Msg, move cmds: ui.Cmds<donor.ui_app.Msg>| -> ui.Cmds<donor.ui_app.Msg> { let _ = s; let _ = msg; cmds })
+        let _ = w.step_with(hover_app, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+        assert w.hovered() == id
+        assert w.wants_frame_now()
+    }
+}
+
+test "anti-slop: Refresh controls use icon buttons, never text buttons" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("ui_draw.blood")?
+        let bad: u64 = 0
+        for line in src.lines() {
+            let text = line.trim()
+            if is_text_btn_call(text) && (text.contains("\"Refresh") || text.contains("\"refresh")) {
+                bad += 1
+            }
+        }
+        assert bad == 0u64
     }
 }

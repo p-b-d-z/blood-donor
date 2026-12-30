@@ -406,6 +406,51 @@ pub fn decode_qr_pixels(gray: [u8], width: u64, height: u64) -> Option<str> {
     .None
 }
 
+fn spawn_detached(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { _ => return false }
+    match child.detach() {
+        .Ok(_pid) => true,
+        .Err(err) => {
+            let std.sys.IoDetachError { child: c, error: _e } = err
+            c.abort()
+            false
+        }
+    }
+}
+
+/// Opens a file in the desktop's default viewer through xdg-open (or gio open as a fallback).
+/// Returns true when an opener process was launched; failure leaves the file in place.
+pub fn open_in_viewer(path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(path) catch { _ => false }) {
+        return false
+    }
+    if std.sys.which("xdg-open", .BinaryOnly) is .Some(prog) {
+        let args: Vec<str> = [path.clone()]
+        if spawn_detached(prog, args) {
+            return true
+        }
+    }
+    if std.sys.which("gio", .BinaryOnly) is .Some(prog) {
+        let args: Vec<str> = ["open".clone(), path.clone()]
+        if spawn_detached(prog, args) {
+            return true
+        }
+    }
+    false
+}
+
 /// Captures a few frames from the system camera with ffmpeg and looks for a recovery QR.
 /// Camera input defaults to Linux V4L2 `/dev/video0`; override with `DONOR_CAMERA_FORMAT`
 /// (e.g. `avfoundation`) and `DONOR_CAMERA_DEVICE` (e.g. `0`).

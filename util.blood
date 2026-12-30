@@ -10,6 +10,27 @@ pub fn home_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("HOME") ?? "/"
 }
 
+/// The machine's hostname, falling back to `HOSTNAME` and then `"machine"`.
+pub fn host_name() -> str needs { std.sys.Env, std.sys.Fs } {
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        let have = std.sys.Fs.exists(path) catch { _ => false }
+        if have {
+            let raw = std.sys.Fs.read_text(path) catch { _ => "" }
+            let name = raw.trim()
+            if !name.is_empty() {
+                return name.clone()
+            }
+        }
+    }
+    if std.sys.Env.var("HOSTNAME") is .Some(v) {
+        let name = v.trim()
+        if !name.is_empty() {
+            return name.clone()
+        }
+    }
+    "machine"
+}
+
 /// Directory holding Donor's state, vault and cache. `DONOR_HOME` overrides it so tests and
 /// portable installs stay out of the real profile.
 pub fn data_dir() -> str needs { std.sys.Env } {

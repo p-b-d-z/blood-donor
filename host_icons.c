@@ -24,7 +24,23 @@ extern uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible);
 #define DON_MENU_PATH "/MenuBar"
 #define DON_MENU_IFACE "com.canonical.dbusmenu"
 #define DON_EV_QUIT 10u
+#define DON_EV_HOTKEY 11u
 #define DON_QUIT_APP 1u
+#define DON_TRAY_ACTION_SETTINGS 1u
+#define DON_TRAY_ACTION_BACKUP 2u
+#define DON_TRAY_ACTION_SYNC 3u
+#define DON_TRAY_ACTION_RESTORE 4u
+#define DON_TRAY_ACTION_SHOW 5u
+
+#define DON_MENU_ID_STATUS 1
+#define DON_MENU_ID_SEP1 2
+#define DON_MENU_ID_SHOW 3
+#define DON_MENU_ID_BACKUP 4
+#define DON_MENU_ID_SYNC 5
+#define DON_MENU_ID_RESTORE 6
+#define DON_MENU_ID_SETTINGS 7
+#define DON_MENU_ID_SEP2 8
+#define DON_MENU_ID_QUIT 9
 
 typedef struct {
     uint64_t host;
@@ -40,6 +56,39 @@ typedef struct {
 static HostIcons g_icons;
 static uint8_t g_icon32[32u * 32u * 4u];
 static uint8_t g_icon64[64u * 64u * 4u];
+static pthread_mutex_t g_status_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_status[160] = "Ready";
+static uint32_t g_menu_revision = 1u;
+static bool g_status_dirty = false;
+
+static void read_status_copy(char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    pthread_mutex_lock(&g_status_mu);
+    snprintf(out, cap, "%s", g_status);
+    pthread_mutex_unlock(&g_status_mu);
+}
+
+static uint32_t current_menu_revision(void) {
+    pthread_mutex_lock(&g_status_mu);
+    uint32_t rev = g_menu_revision;
+    pthread_mutex_unlock(&g_status_mu);
+    return rev;
+}
+
+void donor_host_icons_set_status(const uint8_t *text, uint64_t len) {
+    char next[sizeof(g_status)];
+    size_t n = text ? (size_t)len : 0u;
+    if (n >= sizeof(next)) n = sizeof(next) - 1u;
+    if (n > 0u) memcpy(next, text, n);
+    next[n] = '\0';
+    pthread_mutex_lock(&g_status_mu);
+    if (strcmp(g_status, next) != 0) {
+        memcpy(g_status, next, n + 1u);
+        g_menu_revision++;
+        g_status_dirty = true;
+    }
+    pthread_mutex_unlock(&g_status_mu);
+}
 
 static void icon_to_network_bytes(const uint32_t *src, uint8_t *dst, int side) {
     size_t n = (size_t)side * (size_t)side;
@@ -161,9 +210,16 @@ static void set_x11_icon(HostIcons *st) {
     }
 }
 
+static void post_tray_action(HostIcons *st, uint32_t action) {
+    if (st->host != 0u) {
+        blood_ui_post_event(st->host, DON_EV_HOTKEY, 0u, (int64_t)action, 0);
+    }
+}
+
 static void show_window_from_tray(HostIcons *st) {
     atomic_store(&st->want_show, true);
     if (st->host != 0u) blood_ui_set_visible(st->host, 1u);
+    post_tray_action(st, DON_TRAY_ACTION_SHOW);
     if (st->xwin == XCB_WINDOW_NONE || st->display[0] == '\0') return;
     xcb_connection_t *c = xcb_connect(st->display, NULL);
     if (!c || xcb_connection_has_error(c)) {
@@ -318,11 +374,19 @@ static bool append_sni_property(DBusMessageIter *iter, const char *name) {
         dbus_message_iter_open_container(&v, DBUS_TYPE_STRUCT, NULL, &st);
         const char *empty = "";
         const char *title = "Blood Donor";
-        const char *desc = "Encrypted incremental backups";
+        char status[sizeof(g_status)];
+        char desc[224];
+        read_status_copy(status, sizeof(status));
+        if (status[0]) {
+            snprintf(desc, sizeof(desc), "Encrypted incremental backups · %s", status);
+        } else {
+            snprintf(desc, sizeof(desc), "Encrypted incremental backups");
+        }
+        const char *desc_ptr = desc;
         dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &empty);
         append_icon_pixmaps(&st);
         dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &title);
-        dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &desc);
+        dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &desc_ptr);
         dbus_message_iter_close_container(&v, &st);
         dbus_message_iter_close_container(iter, &v);
         return true;
@@ -478,45 +542,58 @@ static void handle_properties_get_all(DBusConnection *conn, DBusMessage *msg) {
     send_reply(conn, reply);
 }
 
-static void append_menu_item_props(DBusMessageIter *props, int32_t id) {
-    bool has_label = id == 1 || id == 2;
-    const char *label = id == 1 ? "Show Blood Donor" : (id == 2 ? "Quit" : "");
-    if (has_label) {
-        DBusMessageIter entry, v;
-        const char *key = "label";
-        dbus_message_iter_open_container(props, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
-        dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
-        dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "s", &v);
-        dbus_message_iter_append_basic(&v, DBUS_TYPE_STRING, &label);
-        dbus_message_iter_close_container(&entry, &v);
-        dbus_message_iter_close_container(props, &entry);
+static const char *menu_item_label(int32_t id) {
+    switch (id) {
+        case DON_MENU_ID_SHOW: return "Show Blood Donor";
+        case DON_MENU_ID_BACKUP: return "Backup";
+        case DON_MENU_ID_SYNC: return "Sync";
+        case DON_MENU_ID_RESTORE: return "Restore";
+        case DON_MENU_ID_SETTINGS: return "Settings";
+        case DON_MENU_ID_QUIT: return "Quit";
+        default: return NULL;
     }
-    const char *enabled = "enabled";
-    const char *visible = "visible";
-    dbus_bool_t yes = TRUE;
+}
+
+static bool menu_item_valid(int32_t id) {
+    return id >= 0 && id <= DON_MENU_ID_QUIT;
+}
+
+static void append_menu_string_prop(DBusMessageIter *props, const char *key, const char *value) {
     DBusMessageIter entry, v;
     dbus_message_iter_open_container(props, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
-    dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &enabled);
-    dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "b", &v);
-    dbus_message_iter_append_basic(&v, DBUS_TYPE_BOOLEAN, &yes);
+    dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
+    dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "s", &v);
+    dbus_message_iter_append_basic(&v, DBUS_TYPE_STRING, &value);
     dbus_message_iter_close_container(&entry, &v);
     dbus_message_iter_close_container(props, &entry);
+}
+
+static void append_menu_bool_prop(DBusMessageIter *props, const char *key, dbus_bool_t value) {
+    DBusMessageIter entry, v;
     dbus_message_iter_open_container(props, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
-    dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &visible);
+    dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &key);
     dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "b", &v);
-    dbus_message_iter_append_basic(&v, DBUS_TYPE_BOOLEAN, &yes);
+    dbus_message_iter_append_basic(&v, DBUS_TYPE_BOOLEAN, &value);
     dbus_message_iter_close_container(&entry, &v);
     dbus_message_iter_close_container(props, &entry);
-    if (id == 0) {
-        const char *display = "children-display";
-        const char *submenu = "submenu";
-        dbus_message_iter_open_container(props, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
-        dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &display);
-        dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "s", &v);
-        dbus_message_iter_append_basic(&v, DBUS_TYPE_STRING, &submenu);
-        dbus_message_iter_close_container(&entry, &v);
-        dbus_message_iter_close_container(props, &entry);
+}
+
+static void append_menu_item_props(DBusMessageIter *props, int32_t id) {
+    if (id == DON_MENU_ID_STATUS) {
+        char status[sizeof(g_status)];
+        read_status_copy(status, sizeof(status));
+        append_menu_string_prop(props, "label", status);
+        append_menu_bool_prop(props, "enabled", FALSE);
+    } else {
+        const char *label = menu_item_label(id);
+        if (label) append_menu_string_prop(props, "label", label);
+        if (id == DON_MENU_ID_SEP1 || id == DON_MENU_ID_SEP2) {
+            append_menu_string_prop(props, "type", "separator");
+        }
+        append_menu_bool_prop(props, "enabled", TRUE);
     }
+    append_menu_bool_prop(props, "visible", TRUE);
+    if (id == 0) append_menu_string_prop(props, "children-display", "submenu");
 }
 
 static void append_menu_item(DBusMessageIter *iter, int32_t id, bool with_children) {
@@ -528,7 +605,7 @@ static void append_menu_item(DBusMessageIter *iter, int32_t id, bool with_childr
     dbus_message_iter_close_container(&st, &props);
     dbus_message_iter_open_container(&st, DBUS_TYPE_ARRAY, "v", &children);
     if (with_children && id == 0) {
-        for (int32_t child = 1; child <= 2; child++) {
+        for (int32_t child = DON_MENU_ID_STATUS; child <= DON_MENU_ID_QUIT; child++) {
             DBusMessageIter v;
             dbus_message_iter_open_container(&children, DBUS_TYPE_VARIANT, "(ia{sv}av)", &v);
             append_menu_item(&v, child, false);
@@ -549,14 +626,14 @@ static void handle_menu_layout(DBusConnection *conn, DBusMessage *msg) {
             dbus_message_iter_get_basic(&it, &depth);
         }
     }
-    if (parent != 0 && parent != 1 && parent != 2) {
+    if (!menu_item_valid(parent)) {
         send_empty_reply(conn, msg);
         return;
     }
     DBusMessage *reply = dbus_message_new_method_return(msg);
     DBusMessageIter out;
     dbus_message_iter_init_append(reply, &out);
-    dbus_uint32_t revision = 1u;
+    dbus_uint32_t revision = current_menu_revision();
     dbus_message_iter_append_basic(&out, DBUS_TYPE_UINT32, &revision);
     DBusMessageIter arr;
     dbus_message_iter_open_container(&out, DBUS_TYPE_ARRAY, "(ia{sv}av)", &arr);
@@ -605,21 +682,34 @@ static void handle_menu_get_property(DBusConnection *conn, DBusMessage *msg) {
     DBusMessage *reply = dbus_message_new_method_return(msg);
     DBusMessageIter out, v;
     dbus_message_iter_init_append(reply, &out);
-    bool is_label = strcmp(prop, "label") == 0 && (id == 1 || id == 2);
-    const char *text = id == 1 ? "Show Blood Donor" : (id == 2 ? "Quit" : "");
-    if (is_label) {
+    char status[sizeof(g_status)];
+    read_status_copy(status, sizeof(status));
+    const char *text = id == DON_MENU_ID_STATUS ? status : menu_item_label(id);
+    if (strcmp(prop, "label") == 0 && text) {
         dbus_message_iter_open_container(&out, DBUS_TYPE_VARIANT, "s", &v);
         dbus_message_iter_append_basic(&v, DBUS_TYPE_STRING, &text);
+        dbus_message_iter_close_container(&out, &v);
+    } else if (strcmp(prop, "type") == 0) {
+        const char *kind = (id == DON_MENU_ID_SEP1 || id == DON_MENU_ID_SEP2) ? "separator" : "";
+        dbus_message_iter_open_container(&out, DBUS_TYPE_VARIANT, "s", &v);
+        dbus_message_iter_append_basic(&v, DBUS_TYPE_STRING, &kind);
+        dbus_message_iter_close_container(&out, &v);
+    } else if (strcmp(prop, "children-display") == 0 && id == 0) {
+        const char *display = "submenu";
+        dbus_message_iter_open_container(&out, DBUS_TYPE_VARIANT, "s", &v);
+        dbus_message_iter_append_basic(&v, DBUS_TYPE_STRING, &display);
+        dbus_message_iter_close_container(&out, &v);
     } else if (strcmp(prop, "enabled") == 0 || strcmp(prop, "visible") == 0) {
         dbus_message_iter_open_container(&out, DBUS_TYPE_VARIANT, "b", &v);
-        dbus_bool_t yes = TRUE;
+        dbus_bool_t yes = !(strcmp(prop, "enabled") == 0 && id == DON_MENU_ID_STATUS);
         dbus_message_iter_append_basic(&v, DBUS_TYPE_BOOLEAN, &yes);
+        dbus_message_iter_close_container(&out, &v);
     } else {
         dbus_message_iter_open_container(&out, DBUS_TYPE_VARIANT, "s", &v);
         const char *empty = "";
         dbus_message_iter_append_basic(&v, DBUS_TYPE_STRING, &empty);
+        dbus_message_iter_close_container(&out, &v);
     }
-    dbus_message_iter_close_container(&out, &v);
     send_reply(conn, reply);
 }
 
@@ -634,8 +724,36 @@ static void handle_menu_event(DBusConnection *conn, DBusMessage *msg, HostIcons 
         }
     }
     if (strcmp(event, "clicked") == 0) {
-        if (id == 1) show_window_from_tray(st);
-        else if (id == 2 && st->host != 0u) blood_ui_post_event(st->host, DON_EV_QUIT, DON_QUIT_APP, 0, 0);
+        switch (id) {
+            case DON_MENU_ID_STATUS:
+            case DON_MENU_ID_SEP1:
+            case DON_MENU_ID_SEP2:
+                break;
+            case DON_MENU_ID_SHOW:
+                show_window_from_tray(st);
+                break;
+            case DON_MENU_ID_BACKUP:
+                show_window_from_tray(st);
+                post_tray_action(st, DON_TRAY_ACTION_BACKUP);
+                break;
+            case DON_MENU_ID_SYNC:
+                show_window_from_tray(st);
+                post_tray_action(st, DON_TRAY_ACTION_SYNC);
+                break;
+            case DON_MENU_ID_RESTORE:
+                show_window_from_tray(st);
+                post_tray_action(st, DON_TRAY_ACTION_RESTORE);
+                break;
+            case DON_MENU_ID_SETTINGS:
+                show_window_from_tray(st);
+                post_tray_action(st, DON_TRAY_ACTION_SETTINGS);
+                break;
+            case DON_MENU_ID_QUIT:
+                if (st->host != 0u) blood_ui_post_event(st->host, DON_EV_QUIT, DON_QUIT_APP, 0, 0);
+                break;
+            default:
+                break;
+        }
     }
     send_empty_reply(conn, msg);
 }
@@ -826,8 +944,32 @@ static bool register_with_watcher(DBusConnection *conn, const char *service) {
     return ok;
 }
 
+static void emit_menu_update_if_dirty(DBusConnection *conn) {
+    uint32_t rev = 0u;
+    pthread_mutex_lock(&g_status_mu);
+    if (!g_status_dirty) {
+        pthread_mutex_unlock(&g_status_mu);
+        return;
+    }
+    g_status_dirty = false;
+    rev = g_menu_revision;
+    pthread_mutex_unlock(&g_status_mu);
+    DBusMessage *sig = dbus_message_new_signal(DON_MENU_PATH, DON_MENU_IFACE, "LayoutUpdated");
+    if (!sig) return;
+    dbus_uint32_t rev32 = rev;
+    dbus_int32_t parent = 0;
+    if (dbus_message_append_args(sig, DBUS_TYPE_UINT32, &rev32, DBUS_TYPE_INT32, &parent, DBUS_TYPE_INVALID)) {
+        dbus_connection_send(conn, sig, NULL);
+        dbus_connection_flush(conn);
+    }
+    dbus_message_unref(sig);
+}
+
 static void *tray_thread_main(void *arg) {
     HostIcons *st = (HostIcons *)arg;
+    // The renderer creates its X11 window just after init; retry from this background thread so
+    // the UI thread never waits on the window lookup or its 10 ms retry loop.
+    set_x11_icon(st);
     DBusError err;
     dbus_error_init(&err);
     DBusConnection *conn = dbus_bus_get_private(DBUS_BUS_SESSION, &err);
@@ -853,6 +995,7 @@ static void *tray_thread_main(void *arg) {
             handle_message(conn, msg, st);
             dbus_message_unref(msg);
         }
+        emit_menu_update_if_dirty(conn);
         if (!registered) {
             time_t now = time(NULL);
             if (now != last_try) {
@@ -879,11 +1022,10 @@ uint64_t donor_host_icons_init(uint64_t host) {
     atomic_store(&st->shutdown, false);
     icon_to_network_bytes(DON_ICON_32_ARGB, g_icon32, 32);
     icon_to_network_bytes(DON_ICON_64_ARGB, g_icon64, 64);
-    set_x11_icon(st);
     if (pthread_create(&st->thread, NULL, tray_thread_main, st) == 0) {
         st->thread_started = true;
     }
-    return st->xwin != XCB_WINDOW_NONE ? 1u : 0u;
+    return st->thread_started ? 1u : 0u;
 }
 
 uint64_t donor_host_icons_poll(void) {

@@ -26,7 +26,7 @@ fn c_amber_border() -> ui.Color { ui.Color.srgb(98u8, 74u8, 32u8, 1.0) }
 fn c_blue() -> ui.Color { ui.Color.srgb(147u8, 186u8, 237u8, 1.0) }
 
 fn font_pt(scale: f32) -> ui.Font { ui.Font { scale, face: ui.FACE_USER } }
-fn font_bold(scale: f32) -> ui.Font { ui.Font { scale, face: ui.FACE_USER } }
+fn font_bold(scale: f32) -> ui.Font { ui.Font { scale, face: ui.FACE_USER + 1u8 } }
 
 fn chk_state(on: bool) -> ui.kit.CheckState {
     if on { .Checked } else { .Unchecked }
@@ -61,18 +61,58 @@ pub fn destination_title(dest: donor.model.Destination) -> str {
 }
 
 /// Pretty key: `home/.` becomes `home (whole source)`.
+/// Normal path keys already match their key text, so this allocates one string instead of three.
 pub fn key_label(key: str) -> str {
-    let (root, path) = donor.model.split_key(key)
+    let slash: i64 = -1
+    for i in 0..key.len {
+        if key.byte(i) == '/' {
+            slash = i.to_i64()
+            break
+        }
+    }
+    if slash < 0 {
+        let out = "/"
+        out.push(key)
+        return out
+    }
+    let s = slash.to_u64()
+    let path = key[s + 1u64..]
     if path.is_empty() || path == "." {
-        "$root (whole source)".clone()
+        let out = ""
+        out.push(key[0..s])
+        out.push(" (whole source)")
+        out
     } else {
-        "$root/$path"
+        key.clone()
     }
 }
 
 // ── building blocks ──────────────────────────────────────────────────────────
 
-fn ico(mut v: ui.View<donor.ui_app.Msg>, key: str, id: ui.ImageId, pt: f32) {
+/// One damped swing out and back, matching Blood Icons' CSS `bi-wiggle` timing.
+priv const ICON_WIGGLE: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.8, bounce: 0.0 }
+    exit: motion.Spring { duration: 0.8, bounce: 0.0 }
+}
+
+/// Rotation in degrees for hover progress `t` in `[0, 1]`: three decaying swings that end at rest.
+pub fn icon_hover_angle(t: f32) -> f32 {
+    if !(t > 0.0) || t >= 1.0 { return 0.0 }
+    -14.0 * std.f32.sin(motion.TAU * 1.5 * t) * std.f32.sqrt(1.0 - t)
+}
+
+/// Drives one icon's hover wiggle and picks the pre-rendered frame for the current angle.
+/// Style.rotation is not rendered by the desktop shell, so frames are swapped on the image leaf.
+fn icon_frame(mut v: ui.View<donor.ui_app.Msg>, name: str, icon: donor.ui_app.Icon, hot: bool) -> ui.ImageId {
+    let t = v.spring(name, if hot { 1.0 } else { 0.0 }, ICON_WIGGLE)
+    let angle = icon_hover_angle(t)
+    let ix = donor.icons.frame_index(angle)
+    icon.frame(ix)
+}
+
+fn ico(mut v: ui.View<donor.ui_app.Msg>, key: str, icon: donor.ui_app.Icon, pt: f32) {
+    let hot = v.is_hovered(v.scope_id())
+    let id = icon_frame(mut v, "ico-$key", icon, hot)
     v.image(key, ui.Size { w: pt, h: pt }, id)
 }
 
@@ -168,6 +208,23 @@ fn stat_tile(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, value: str,
     }
 }
 
+fn run_stat(mut v: ui.View<donor.ui_app.Msg>, key: str, icon: donor.ui_app.Icon, label: str, value: str, tint: ui.Color, loading: bool) {
+    v.row(key, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        ico(mut v, "i", icon, 22.0)
+        v.col("c", ui.Box { gap: 0.0 }) { mut v =>
+            v.text("l", label, v.style(ui.Style { color: .Some(c_faint()), font: font_pt(0.78) }))
+            if loading {
+                v.row("loading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    ui.kit.spinner(mut v, "spin", 20.0, tint)
+                    v.text("v", "Loading…", v.style(ui.Style { color: .Some(c_muted()), font: font_bold(2.0) }))
+                }
+            } else {
+                v.text("v", value, v.style(ui.Style { color: .Some(tint), font: font_bold(2.4) }))
+            }
+        }
+    }
+}
+
 fn notice_view(mut v: ui.View<donor.ui_app.Msg>, app: donor.ui_app.App) {
     if app.notice.is_empty() {
         return
@@ -190,6 +247,20 @@ fn notice_view(mut v: ui.View<donor.ui_app.Msg>, app: donor.ui_app.App) {
     }
 }
 
+fn notice_toast(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
+    if app.notice.is_empty() {
+        return
+    }
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("toast-layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.col("toast-pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(22.0) }) { mut v =>
+            v.col("toast-card", ui.Box { max_w: 560.0 }) { mut v =>
+                notice_view(mut v, app)
+            }
+        }
+    }
+}
+
 fn badge(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, tone: ui.kit.BadgeTone) {
     ui.kit.badge(mut v, key, label, tone, .Dark)
 }
@@ -198,7 +269,7 @@ fn primary_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, disabled:
     ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Primary, disabled, radius: 9.0 }, .Dark, msg)
 }
 
-fn browse_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, icon: ui.ImageId, move msg: donor.ui_app.Msg) {
+fn browse_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, icon: donor.ui_app.Icon, move msg: donor.ui_app.Msg) {
     let st = v.style(ui.Style {
         bg: .Some(c_surface2())
         hover_bg: .Some(c_surface3())
@@ -214,7 +285,7 @@ fn browse_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, icon: ui.ImageId, move
     }
 }
 
-fn eye_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, shown: bool, icon_on: ui.ImageId, icon_off: ui.ImageId, move msg: donor.ui_app.Msg) {
+fn eye_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, shown: bool, icon_on: donor.ui_app.Icon, icon_off: donor.ui_app.Icon, move msg: donor.ui_app.Msg) {
     let st = v.style(ui.Style {
         bg: .Some(c_surface2())
         hover_bg: .Some(c_surface3())
@@ -230,7 +301,22 @@ fn eye_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, shown: bool, 
     }
 }
 
-fn primary_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: ui.ImageId, disabled: bool, move msg: donor.ui_app.Msg) {
+fn bare_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, disabled: bool, move msg: donor.ui_app.Msg) {
+    let id = v.scope_id().child(key)
+    let hot = !disabled && v.is_hovered(id)
+    let img = icon_frame(mut v, "ico-$key", icon, hot)
+    let st = v.style(ui.Style { opacity: if disabled { 0.45 } else { 1.0 } })
+    v.image_styled(key, ui.Size { w: 30.0, h: 30.0 }, img, st)
+    if disabled {
+        let _ = move msg
+        v.describe(ui.DISABLED, label)
+    } else {
+        v.on_click(move msg)
+        v.describe_label(label)
+    }
+}
+
+fn primary_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, disabled: bool, move msg: donor.ui_app.Msg) {
     let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
     let st = v.style(ui.Style {
         bg: .Some(c_accent())
@@ -251,6 +337,28 @@ fn primary_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon
     }
 }
 
+fn secondary_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, disabled: bool, move msg: donor.ui_app.Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_surface2())
+        hover_bg: .Some(c_surface3())
+        pressed_bg: .Some(c_accent_bg())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 9.0
+        opacity: if disabled { 0.45 } else { 1.0 }
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        if disabled {
+            let _ = move msg
+            v.describe(ui.DISABLED, label)
+        } else {
+            v.on_click(move msg)
+            v.describe_label(label)
+        }
+        ico(mut v, "i", icon, 17.0)
+    }
+}
+
 fn secondary_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, disabled: bool, move msg: donor.ui_app.Msg) {
     ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Secondary, disabled, radius: 9.0 }, .Dark, msg)
 }
@@ -259,7 +367,7 @@ fn ghost_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, disabled: b
     ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Ghost, disabled, radius: 9.0 }, .Dark, msg)
 }
 
-fn ghost_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: ui.ImageId, move msg: donor.ui_app.Msg) {
+fn ghost_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, pt: f32, move msg: donor.ui_app.Msg) {
     let st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(c_surface3())
@@ -269,7 +377,7 @@ fn ghost_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: 
     v.row(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
-        ico(mut v, "i", icon, 16.0)
+        ico(mut v, "i", icon, pt)
     }
 }
 
@@ -279,9 +387,25 @@ fn danger_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, disabled: 
 
 // ── app shell ────────────────────────────────────────────────────────────────
 
+// Tray menu actions delivered as synthetic hotkeys from host_icons.c.
+const TRAY_ACTION_SETTINGS: u32 = 1u32
+const TRAY_ACTION_BACKUP: u32 = 2u32
+const TRAY_ACTION_SYNC: u32 = 3u32
+const TRAY_ACTION_RESTORE: u32 = 4u32
+const TRAY_ACTION_SHOW: u32 = 5u32
+
+fn tray_key_bindings(mut v: ui.View<donor.ui_app.Msg>) {
+    v.key(ui.KeyIn.Hotkey { id: TRAY_ACTION_SETTINGS }, ui.Mods {}, .Nav(3))
+    v.key(ui.KeyIn.Hotkey { id: TRAY_ACTION_BACKUP }, ui.Mods {}, .Nav(0))
+    v.key(ui.KeyIn.Hotkey { id: TRAY_ACTION_SYNC }, ui.Mods {}, .Nav(1))
+    v.key(ui.KeyIn.Hotkey { id: TRAY_ACTION_RESTORE }, ui.Mods {}, .Nav(2))
+    v.key(ui.KeyIn.Hotkey { id: TRAY_ACTION_SHOW }, ui.Mods {}, .ShowFromTray)
+}
+
 pub fn draw_app(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     let root = v.style(ui.Style { bg: .Some(c_bg()) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        tray_key_bindings(mut v)
         v.row("shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
             if app.page == .Wizard {
                 draw_wizard(app, mut v)
@@ -290,11 +414,14 @@ pub fn draw_app(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                 draw_page(app, mut v)
             }
         }
+        if app.page != .Wizard {
+            notice_toast(app, mut v)
+        }
         browser_modal(app, mut v)
     }
 }
 
-fn browser_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: ui.ImageId, enabled: bool, move msg: donor.ui_app.Msg) {
+fn browser_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, enabled: bool, move msg: donor.ui_app.Msg) {
     let st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: if enabled { .Some(c_surface3()) } else { .Some(ui.Color.clear()) }
@@ -467,7 +594,7 @@ fn browser_modal(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                         if absolute_folder {
                             for i in 0..app.browser_entries.len() {
                                 let e = app.browser_entries[i]
-                                if !donor.ui_app.browser_name_matches(e.name, query) { continue }
+                                if !donor.ui_app.browser_entry_matches(e, query) { continue }
                                 let row_key = "dir-$i"
                                 v.row(row_key, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0, style: row_st }) { mut v =>
                                     v.on_click(.BrowseDir(e.path.clone()))
@@ -518,7 +645,7 @@ fn browser_modal(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                         } else {
                             for i in 0..app.browser_entries.len() {
                                 let e = app.browser_entries[i]
-                                if !donor.ui_app.browser_name_matches(e.name, query) { continue }
+                                if !donor.ui_app.browser_entry_matches(e, query) { continue }
                                 let is_sel = !e.is_dir && e.rel == app.browser_selected
                                 let row_key = "ent-$i"
                                 v.row(row_key, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, gap: 10.0, style: if is_sel { row_sel_st } else { row_st } }) { mut v =>
@@ -584,7 +711,7 @@ fn browser_modal(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     }
 }
 
-fn nav_item(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, key: str, ix: u64, label: str, icon: ui.ImageId, icon_on: ui.ImageId) {
+fn nav_item(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, key: str, ix: u64, label: str, icon: donor.ui_app.Icon, icon_on: donor.ui_app.Icon) {
     let on = app.page_ix == ix
     let st = v.style(ui.Style {
         bg: .Some(if on { c_accent_bg() } else { c_side() })
@@ -598,6 +725,40 @@ fn nav_item(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, key: str, i
         v.on_click(.Nav(ix))
         ico(mut v, "i", if on { icon_on } else { icon }, 21.0)
         v.text("l", label, v.style(ui.Style { color: .Some(if on { c_accent() } else { c_text() }), font: font_bold(0.98) }))
+    }
+}
+
+fn settings_nav_item(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, key: str, section: donor.ui_app.SettingsSection, label: str) {
+    let on = app.settings_section == section
+    let st = v.style(ui.Style {
+        bg: .Some(if on { c_accent_bg() } else { ui.Color.clear() })
+        hover_bg: .Some(if on { c_accent_bg() } else { c_surface() })
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(if on { c_accent_border() } else { ui.Color.clear() })
+        pad: ui.Insets.xy(9.0, 6.0)
+    })
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 7.0, style: st }) { mut v =>
+        v.on_click(.NavSettings(section))
+        v.spacer("indent", .Fixed { pt: 16.0 }, .Hug)
+        v.text("l", label, v.style(ui.Style { color: .Some(if on { c_accent() } else { c_muted() }), font: if on { font_bold(0.86) } else { font_pt(0.86) } }))
+    }
+}
+
+fn sidebar_action_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, move msg: donor.ui_app.Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        hover_bg: .Some(c_surface3())
+        pressed_bg: .Some(c_accent_bg())
+        border_w: 1.0
+        border: .Some(c_border())
+        radius: 8.0
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, gap: 7.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        ico(mut v, "i", icon, 15.0)
+        v.text("l", label, v.style(ui.Style { color: .Some(c_muted()), font: font_pt(0.82) }))
     }
 }
 
@@ -621,6 +782,17 @@ fn draw_sidebar(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
         nav_item(app, mut v, "nav-sync", 1, "Sync", app.icons.nav_sync, app.icons.nav_sync_on)
         nav_item(app, mut v, "nav-restore", 2, "Restore", app.icons.nav_restore, app.icons.nav_restore_on)
         nav_item(app, mut v, "nav-settings", 3, "Settings", app.icons.nav_settings, app.icons.nav_settings_on)
+        if app.page == .Settings {
+            v.col("settings-submenu", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                settings_nav_item(app, mut v, "nav-set-machine", .Machine, "This machine")
+                settings_nav_item(app, mut v, "nav-set-automation", .Automation, "Automation")
+                settings_nav_item(app, mut v, "nav-set-sources", .Sources, "Sources")
+                settings_nav_item(app, mut v, "nav-set-exclusions", .Exclusions, "Exclusions")
+                settings_nav_item(app, mut v, "nav-set-destination", .Destination, "Destination")
+                settings_nav_item(app, mut v, "nav-set-vault", .Vault, "Vault")
+                settings_nav_item(app, mut v, "nav-set-recovery", .Recovery, "Recovery")
+            }
+        }
         v.space()
         let mst = v.style(ui.Style { bg: .Some(c_surface()), radius: 11.0, border_w: 1.0, border: .Some(c_border()), pad: ui.Insets.xy(11.0, 10.0) })
         v.col("machine", ui.Box { w: .Fill, gap: 4.0, style: mst }) { mut v =>
@@ -634,13 +806,36 @@ fn draw_sidebar(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                 badge(mut v, "dest", destination_title(app.cfg.destination), .Ok)
             }
         }
+        v.col("sys-actions", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            sidebar_action_btn(mut v, "hide-tray", "Hide to tray", app.icons.window_minus, .HideToTray)
+            sidebar_action_btn(mut v, "quit", "Quit", app.icons.power, .QuitApp)
+        }
+    }
+}
+
+fn page_scroll_key(app: donor.ui_app.App) -> str {
+    match app.page {
+        .Backup => "page-scroll-backup".clone(),
+        .Sync => "page-scroll-sync".clone(),
+        .Restore => "page-scroll-restore".clone(),
+        .Settings => match app.settings_section {
+            .Machine => "page-scroll-settings-machine".clone(),
+            .Automation => "page-scroll-settings-automation".clone(),
+            .Sources => "page-scroll-settings-sources".clone(),
+            .Exclusions => "page-scroll-settings-exclusions".clone(),
+            .Destination => "page-scroll-settings-destination".clone(),
+            .Vault => "page-scroll-settings-vault".clone(),
+            .Recovery => "page-scroll-settings-recovery".clone(),
+        },
+        .Wizard => "page-scroll-wizard".clone(),
     }
 }
 
 fn draw_page(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     let st = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.xy(26.0, 20.0) })
+    let scroll_key = page_scroll_key(app)
     v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st }) { mut v =>
-        v.scroll("page-scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        v.scroll(scroll_key, ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
             match app.page {
                 .Backup => draw_backup(app, mut v),
                 .Sync => draw_sync(app, mut v),
@@ -655,6 +850,17 @@ fn draw_page(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
 fn page_title(mut v: ui.View<donor.ui_app.Msg>, title: str, subtitle: str) {
     v.col("phead", ui.Box { gap: 2.0 }) { mut v =>
         v.text("title", title, v.style(ui.Style { color: .Some(c_text()), font: font_bold(1.72) }))
+        v.text("sub", subtitle, v.style(ui.Style { color: .Some(c_muted()), font: font_pt(0.92) }))
+    }
+}
+
+fn page_crumb_title(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, parent: str, title: str, subtitle: str) {
+    v.col("phead", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("crumbs", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+            v.text("parent", parent, v.style(ui.Style { color: .Some(c_text()), font: font_bold(1.72) }))
+            ico(mut v, "sep", app.icons.chevrons_right, 22.0)
+            v.text("title", title, v.style(ui.Style { color: .Some(c_text()), font: font_bold(1.72) }))
+        }
         v.text("sub", subtitle, v.style(ui.Style { color: .Some(c_muted()), font: font_pt(0.92) }))
     }
 }
@@ -776,7 +982,7 @@ fn wizard_stepper(step: u64, mut v: ui.View<donor.ui_app.Msg>) {
     }
 }
 
-fn wizard_round_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: ui.ImageId, icon_pt: f32, dir: f32, move msg: donor.ui_app.Msg) {
+fn wizard_round_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, icon_pt: f32, dir: f32, move msg: donor.ui_app.Msg) {
     let id = v.scope_id().child(key)
     let hot = v.is_hovered(id)
     let t = v.spring("wiz-$key", if hot { 1.0 } else { 0.0 }, motion.SETTLE)
@@ -803,11 +1009,11 @@ fn wizard_round_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon
     }
 }
 
-fn wizard_arrow_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: ui.ImageId, dir: f32, move msg: donor.ui_app.Msg) {
+fn wizard_arrow_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, dir: f32, move msg: donor.ui_app.Msg) {
     wizard_round_btn(mut v, key, label, icon, 40.0, dir, msg)
 }
 
-fn wizard_finish_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: ui.ImageId, move msg: donor.ui_app.Msg) {
+fn wizard_finish_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, move msg: donor.ui_app.Msg) {
     let id = v.scope_id().child(key)
     let hot = v.is_hovered(id)
     let t = v.spring("wiz-$key", if hot { 1.0 } else { 0.0 }, motion.SETTLE)
@@ -1597,18 +1803,80 @@ fn wizard_destination(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
 
 // ── backup page ──────────────────────────────────────────────────────────────
 
+fn backup_progress_view(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
+    let live = app.backup_live
+    if !live.running {
+        return
+    }
+    let frac = donor.ui_app.backup_progress_fraction(live)
+    let pct = (frac.to_f64() * 100.0 + 0.5).to_u64()
+    let head = if live.paused {
+        if live.total_bytes > 0 {
+            "Paused · ${donor.util.format_bytes(live.processed_bytes)} / ${donor.util.format_bytes(live.total_bytes)}"
+        } else {
+            "Paused"
+        }
+    } else {
+        match live.phase {
+            donor.backup.PROGRESS_SCAN => "Scanning sources…",
+            donor.backup.PROGRESS_FINALIZE => "Signing snapshot…",
+            donor.backup.PROGRESS_DONE => "Finishing…",
+            _ => if live.total_bytes > 0 {
+                "Backing up · ${donor.util.format_bytes(live.processed_bytes)} / ${donor.util.format_bytes(live.total_bytes)}"
+            } else {
+                "Backing up"
+            },
+        }
+    }
+    let throughput = if live.paused || live.phase == donor.backup.PROGRESS_SCAN || live.rate_bytes_s == 0 {
+        "Throughput —"
+    } else {
+        "Throughput ${donor.util.format_bytes(live.rate_bytes_s)}/s"
+    }
+    let eta = if live.paused || live.phase == donor.backup.PROGRESS_SCAN || live.rate_bytes_s == 0 {
+        "ETA —"
+    } else if live.phase >= donor.backup.PROGRESS_FINALIZE {
+        "ETA 0s"
+    } else {
+        "ETA ${donor.util.format_duration(live.eta_secs)}"
+    }
+    v.col("backup-progress", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.row("bp-head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("bp-status", head, v.style(ui.Style { color: .Some(c_text()), font: font_bold(0.92) }))
+            v.space()
+            v.text("bp-pct", "${pct}%", v.style(ui.Style { color: .Some(c_text()), font: font_bold(0.92) }))
+        }
+        ui.kit.progress_bar(mut v, "bp-bar", frac, 0.0, .Dark)
+        v.row("bp-meta", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("bp-rate", throughput, v.style(ui.Style { color: .Some(c_muted()), font: font_pt(0.86) }))
+            v.space()
+            v.text("bp-eta", eta, v.style(ui.Style { color: .Some(c_muted()), font: font_pt(0.86) }))
+        }
+    }
+}
+
 fn draw_backup(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     page_title(mut v, "Backup", "Signed, deduplicated snapshots of your sources.")
-    notice_view(mut v, app)
     // Run card
     card(mut v, "run-card", 10.0) { mut v =>
-        v.row("run-row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-            ico(mut v, "i", app.icons.shield, 22.0)
-            v.col("c", ui.Box { gap: 1.0, w: .Fill }) { mut v =>
-                h2(mut v, "t", "Ready when you are")
-                muted(mut v, "d", "${donor.config.destination_summary(app.cfg.destination)} · ${app.cfg.sources.len()} source(s) · ${app.cfg.exclusions.len()} exclusion rule(s)")
+        v.row("run-row", ui.Box { w: .Fill, align: .Center, gap: 14.0 }) { mut v =>
+            let loading = app.startup_refreshing && !app.backup_sizes_fresh
+            v.row("run-stats", ui.Box { w: .Fill, align: .Center, gap: 36.0 }) { mut v =>
+                run_stat(mut v, "cloud", app.icons.shield, "PROTECTED DATA", donor.util.format_bytes(app.cloud_bytes), c_blue(), loading)
+                run_stat(mut v, "pending", app.icons.timer, "PENDING DATA", donor.util.format_bytes(app.pending_bytes), if loading { c_amber() } else if app.pending_bytes > 0u64 { c_amber() } else { c_green() }, loading)
             }
-            primary_icon_btn(mut v, "backup-now", "Run backup now", app.icons.circle_play, !donor.model.does_backups(app.cfg), .BackupNow)
+            let running = app.backup_live.running
+            let paused = app.backup_live.paused
+            let icon = if running && !paused { app.icons.pause } else { app.icons.circle_play }
+            let label = if running {
+                if paused { "Resume backup" } else { "Pause backup" }
+            } else {
+                "Run backup now"
+            }
+            bare_icon_btn(mut v, "backup-now", label, icon, !donor.model.does_backups(app.cfg), .BackupNow)
+        }
+        if app.backup_live.running {
+            backup_progress_view(app, mut v)
         }
         if !donor.model.does_backups(app.cfg) {
             small(mut v, "nb", "Backups are off in ${mode_title(app.cfg)} mode. Switch mode below to enable.")
@@ -1652,10 +1920,17 @@ fn draw_backup(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
         v.row("sh", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
             h2(mut v, "t", "Snapshots in the destination")
             v.space()
-            ghost_icon_btn(mut v, "refresh", "Refresh snapshots", app.icons.refresh, .RefreshSnapshots)
+            ghost_icon_btn(mut v, "refresh", "Refresh snapshots", app.icons.refresh, 32.0, .RefreshSnapshots)
         }
         if app.snapshots.len() == 0 {
-            muted(mut v, "none", "No manifests yet. Run a backup to create one.")
+            if app.startup_refreshing {
+                v.row("snap-loading", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    ui.kit.spinner(mut v, "spin", 16.0, c_muted())
+                    muted(mut v, "none", "Checking the destination for snapshots…")
+                }
+            } else {
+                muted(mut v, "none", "No manifests yet. Run a backup to create one.")
+            }
         }
         for i in 0..app.snapshots.len() {
             let m = app.snapshots[i]
@@ -1687,9 +1962,68 @@ fn draw_backup(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
 
 // ── sync page ────────────────────────────────────────────────────────────────
 
+fn sync_path_row(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, i: u64, row: donor.ui_app.SyncRow) {
+    let st = v.style(ui.Style {
+        bg: .Some(if row.enabled { c_surface2() } else { c_surface() })
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(if row.enabled { c_border() } else { c_surface() })
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    v.row("sp-${i}", ui.Box { w: .Fill, align: .Center, gap: 9.0, style: st }) { mut v =>
+        ico(mut v, "i", if row.is_dir { app.icons.folder } else { app.icons.file }, 15.0)
+        v.col("c", ui.Box { gap: 0.0, w: .Fill }) { mut v =>
+            v.text("k", key_label(row.key), v.style(ui.Style { color: .Some(if row.enabled { c_text() } else { c_muted() }), font: font_pt(0.92) }))
+            if row.suggestion && !row.is_dir {
+                small(mut v, "s", donor.util.format_bytes(row.size))
+            }
+        }
+        if row.conflicted {
+            badge(mut v, "b1", "conflict", .Danger)
+        }
+        if row.active {
+            badge(mut v, "b2", "active everywhere", .Accent)
+        }
+        if row.enabled {
+            badge(mut v, "b3", "syncing", .Ok)
+            if row.active {
+                secondary_btn(mut v, "unp", "Clear active", false, .SyncUnpromote(i))
+            } else {
+                primary_btn(mut v, "prom", "Make active", false, .SyncPromote(i))
+            }
+            ghost_btn(mut v, "off", "Disable", false, .SyncToggle(i))
+        } else {
+            secondary_btn(mut v, "on", "Enable sync", false, .SyncToggle(i))
+        }
+    }
+}
+
+const SYNC_SUGGESTION_LIMIT: u64 = 14u64
+const SYNC_SEARCH_SHOW_LIMIT: u64 = 200u64
+
+fn sync_search_results(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, matches: [u64]) {
+    if matches.len() == 0u64 {
+        v.col("snores", ui.Box { w: .Fill, h: .Fixed { pt: 110.0 }, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+            ico(mut v, "si", app.icons.search, 24.0)
+            muted(mut v, "nt", "No matching folders or files")
+            small(mut v, "ns", "Try a different search.")
+        }
+        return
+    }
+    let n = if matches.len() > SYNC_SEARCH_SHOW_LIMIT { SYNC_SEARCH_SHOW_LIMIT } else { matches.len() }
+    for mi in 0..n {
+        let i = matches[mi]
+        if i < app.sync_rows.len() {
+            sync_path_row(app, mut v, i, app.sync_rows[i])
+        }
+    }
+    if matches.len() > n {
+        small(mut v, "smore", "Showing first ${n} of ${matches.len()} matches. Keep typing to narrow.")
+    }
+}
+
 fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     page_title(mut v, "Sync", "Path-scoped two-way replication. Concurrent edits become conflict copies.")
-    notice_view(mut v, app)
     card(mut v, "sync-run", 10.0) { mut v =>
         v.row("sr", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
             ico(mut v, "i", app.icons.merge, 22.0)
@@ -1697,8 +2031,8 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                 h2(mut v, "t", "Sync enabled paths now")
                 muted(mut v, "d", if donor.model.can_publish(app.cfg) { "Uploads changes, publishes this manifest and pulls peers. ${app.conflict_count} conflict(s)." } else { "Receive-only: pulls changes, never uploads. ${app.conflict_count} conflict(s)." })
             }
-            ghost_btn(mut v, "ref", "Refresh list", false, .RefreshSyncRows)
-            primary_btn(mut v, "sync-now", "Sync now", false, .SyncNow)
+            ghost_icon_btn(mut v, "ref", "Refresh list", app.icons.refresh, 32.0, .RefreshSyncRows)
+            bare_icon_btn(mut v, "sync-now", "Sync now", app.icons.circle_play, false, .SyncNow)
         }
         if !donor.model.can_publish(app.cfg) {
             soft_card(mut v, "ro", 3.0) { mut v =>
@@ -1719,55 +2053,55 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
         }
     }
     card(mut v, "sync-paths", 8.0) { mut v =>
-        h2(mut v, "t", "Folders and files")
-        muted(mut v, "d", "Sync is off by default. Enable per folder or file. 'Make active' publishes local content as the dataset peers adopt.")
-        if app.sync_rows.len() == 0 {
-            muted(mut v, "none", "No paths yet. Use the folder button below to pick a folder or file.")
+        let filtering = !app.sync_filter.trim().is_empty()
+        let matches_ready = app.sync_matches_query == app.sync_filter
+        let live: Vec<u64> = Vec.new()
+        if filtering && !matches_ready {
+            live = donor.ui_app.sync_filter_indices(app.sync_rows, app.sync_filter)
         }
-        let shown: u64 = 0
-        for i in 0..app.sync_rows.len() {
-            let row = app.sync_rows[i]
-            if row.enabled || shown < 14 {
-                if !row.enabled {
-                    shown += 1
-                }
-                let st = v.style(ui.Style {
-                    bg: .Some(if row.enabled { c_surface2() } else { c_surface() })
-                    radius: 10.0
-                    border_w: 1.0
-                    border: .Some(if row.enabled { c_border() } else { c_surface() })
-                    pad: ui.Insets.xy(12.0, 8.0)
-                })
-                v.row("sp-${i}", ui.Box { w: .Fill, align: .Center, gap: 9.0, style: st }) { mut v =>
-                    ico(mut v, "i", if row.is_dir { app.icons.folder } else { app.icons.file }, 15.0)
-                    v.col("c", ui.Box { gap: 0.0, w: .Fill }) { mut v =>
-                        v.text("k", key_label(row.key), v.style(ui.Style { color: .Some(if row.enabled { c_text() } else { c_muted() }), font: font_pt(0.92) }))
-                        if row.suggestion && !row.is_dir {
-                            small(mut v, "s", donor.util.format_bytes(row.size))
-                        }
-                    }
-                    if row.conflicted {
-                        badge(mut v, "b1", "conflict", .Danger)
-                    }
-                    if row.active {
-                        badge(mut v, "b2", "active everywhere", .Accent)
-                    }
-                    if row.enabled {
-                        badge(mut v, "b3", "syncing", .Ok)
-                        if row.active {
-                            secondary_btn(mut v, "unp", "Clear active", false, .SyncUnpromote(i))
-                        } else {
-                            primary_btn(mut v, "prom", "Make active", false, .SyncPromote(i))
-                        }
-                        ghost_btn(mut v, "off", "Disable", false, .SyncToggle(i))
-                    } else {
-                        secondary_btn(mut v, "on", "Enable sync", false, .SyncToggle(i))
-                    }
+        v.row("ph", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            h2(mut v, "t", "Folders and files")
+            if filtering {
+                let n = if matches_ready { app.sync_matches.len() } else { live.len() }
+                let unit = if n == 1u64 { "match" } else { "matches" }
+                small(mut v, "cnt", "${n} $unit")
+            }
+            v.space()
+            v.row("swrap", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                ico(mut v, "mag", app.icons.search, 14.0)
+                v.field("sync-search", "Search folders and files", app.sync_filter, field_style(mut v), { move s => donor.ui_app.Msg.SyncFilter(s) })
+                if filtering {
+                    ghost_icon_btn(mut v, "clear", "Clear search", app.icons.x, 16.0, .SyncFilter(""))
                 }
             }
         }
-        if app.sync_rows.len() > 0 && !app.sync_rows[app.sync_rows.len() - 1].enabled && shown >= 14 {
-            small(mut v, "more", "Showing first suggestions. Use the folder button below to add another.")
+        muted(mut v, "d", "Sync is off by default. Enable per folder or file. 'Make active' publishes local content as the dataset peers adopt.")
+        if app.sync_rows.len() == 0 {
+            muted(mut v, "none", "No paths yet. Use the folder button below to pick a folder or file.")
+        } else if filtering {
+            if matches_ready {
+                sync_search_results(app, mut v, app.sync_matches.view_of())
+            } else {
+                sync_search_results(app, mut v, live.view_of())
+            }
+        } else {
+            let shown: u64 = 0u64
+            let more = false
+            for i in 0..app.sync_rows.len() {
+                let row = app.sync_rows[i]
+                if row.enabled {
+                    sync_path_row(app, mut v, i, row)
+                } else if shown < SYNC_SUGGESTION_LIMIT {
+                    shown += 1u64
+                    sync_path_row(app, mut v, i, row)
+                } else {
+                    more = true
+                    break
+                }
+            }
+            if more {
+                small(mut v, "more", "Showing first suggestions. Search or use the folder button below to find another.")
+            }
         }
         ui.kit.divider_h(mut v, "dv2", .Dark)
         let add_st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
@@ -1783,15 +2117,21 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
 
 fn draw_restore(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     page_title(mut v, "Restore", "Restore a signed snapshot from any pinned machine.")
-    notice_view(mut v, app)
     card(mut v, "machines", 8.0) { mut v =>
         v.row("mh", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
             h2(mut v, "t", "Machines and snapshots")
             v.space()
-            ghost_btn(mut v, "ref", "Refresh", false, .RefreshSnapshots)
+            ghost_icon_btn(mut v, "ref", "Refresh", app.icons.refresh, 32.0, .RefreshSnapshots)
         }
         if app.snapshots.len() == 0 {
-            muted(mut v, "none", "No manifests found in the destination yet.")
+            if app.startup_refreshing {
+                v.row("snap-loading", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    ui.kit.spinner(mut v, "spin", 16.0, c_muted())
+                    muted(mut v, "none", "Checking the destination for snapshots…")
+                }
+            } else {
+                muted(mut v, "none", "No manifests found in the destination yet.")
+            }
         }
         for i in 0..app.snapshots.len() {
             let m = app.snapshots[i]
@@ -1874,7 +2214,6 @@ fn draw_restore(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
         }
         v.row("go-row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
             primary_btn(mut v, "restore-go", "Restore snapshot", false, .RestoreNow)
-            muted(mut v, "note", "Chunks verified before atomic write; overwrite only when checked.")
         }
         if app.restore_report is .Some(rep) {
             let r = rep
@@ -1899,147 +2238,226 @@ fn ts_label(ns: i64) -> str {
     donor.util.format_time(std.time.Timestamp { ns })
 }
 
+fn field_label(mut v: ui.View<donor.ui_app.Msg>, key: str, text: str) {
+    v.text(key, text, v.style(ui.Style { color: .Some(c_muted()), font: font_pt(0.82) }))
+}
+
+fn status_tile(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, value: str, detail: str, tint: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_surface2())
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(c_border())
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    v.col(key, ui.Box { w: .Fill, gap: 2.0, style: st }) { mut v =>
+        v.text("l", label, v.style(ui.Style { color: .Some(c_faint()), font: font_pt(0.76) }))
+        v.text("v", value, v.style(ui.Style { color: .Some(tint), font: font_bold(1.04) }))
+        if !detail.is_empty() {
+            small(mut v, "d", detail)
+        }
+    }
+}
+
 fn draw_automation(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     let st = app.daemon_status
-    card(mut v, "set-automation", 10.0) { mut v =>
-        v.row("ah", ui.Box { w: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+    card(mut v, "set-automation", 12.0) { mut v =>
+        v.row("ah", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
             ico(mut v, "i", app.icons.refresh, 20.0)
             h2(mut v, "t", "Automatic backups and sync")
             v.space()
-            if app.daemon_live {
-                badge(mut v, "dstate", "daemon running", .Ok)
-            } else {
-                badge(mut v, "dstate", "daemon stopped", .Warn)
+            v.row("astatus", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if app.daemon_live {
+                    badge(mut v, "dstate", "daemon running", .Ok)
+                } else {
+                    badge(mut v, "dstate", "daemon stopped", .Warn)
+                }
+                badge(mut v, "svc", "service ${app.service_active}", if app.service_active == "active" { .Ok } else { .Neutral })
+            }
+            v.row("aactions", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                ghost_icon_btn(mut v, "d-refresh", "Refresh daemon status", app.icons.refresh, 32.0, .RefreshDaemon)
+                primary_icon_btn(mut v, "d-install", "Install & start service", app.icons.download, false, .InstallService)
+                secondary_icon_btn(mut v, "d-start", "Start service", app.icons.play, false, .StartService)
+                secondary_icon_btn(mut v, "d-stop", "Stop service", app.icons.stop, false, .StopService)
             }
         }
-        muted(mut v, "ad", "The background daemon runs backups on the schedule below and keeps sync paths current. Install the systemd user service to make it hands-off.")
-        v.row("asvc", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-            badge(mut v, "svc", "service: ${app.service_active}", if app.service_active == "active" { .Ok } else { .Neutral })
-            v.space()
-            secondary_btn(mut v, "d-refresh", "Refresh", false, .RefreshDaemon)
-            primary_btn(mut v, "d-install", "Install & start service", false, .InstallService)
-            secondary_btn(mut v, "d-start", "Start", false, .StartService)
-            secondary_btn(mut v, "d-stop", "Stop", false, .StopService)
-        }
+        ui.kit.divider_h(mut v, "adv0", .Dark)
         // Backup cadence
-        h3(mut v, "bh", "Backup schedule")
-        ui.kit.segments(mut v, "bsched", ["Off", "Continuous", "Every", "Hourly", "Nightly"], donor.ui_app.backup_mode_ix(app.cfg.schedule.backup.mode), 620.0, .Dark, { ix => donor.ui_app.Msg.BackupSchedPick(ix) })
-        muted(mut v, "bsum", "Current: ${donor.schedule.backup_summary(app.cfg.schedule.backup)}")
-        v.row("brow", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-            v.field("sched-interval", "Every/continuous interval (minutes)", app.f_sched_interval, field_style(mut v), { move s => donor.ui_app.Msg.SchedIntervalInput(s) })
-            secondary_btn(mut v, "sched-interval-apply", "Apply interval", false, .SchedIntervalApply)
-            v.field("nightly-time", "Nightly time (HH:MM)", app.f_nightly_time, field_style(mut v), { move s => donor.ui_app.Msg.NightlyTimeInput(s) })
-            secondary_btn(mut v, "nightly-apply", "Apply time", false, .NightlyTimeApply)
+        v.row("bh", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            h3(mut v, "t", "Backup schedule")
+            v.space()
+            ui.kit.segments(mut v, "bsched", ["Off", "Continuous", "Every", "Hourly", "Nightly"], donor.ui_app.backup_mode_ix(app.cfg.schedule.backup.mode), 560.0, .Dark, { ix => donor.ui_app.Msg.BackupSchedPick(ix) })
+        }
+        v.row("brow", ui.Box { w: .Fill, align: .End, gap: 12.0 }) { mut v =>
+            v.col("interval-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                field_label(mut v, "bl", "Interval (minutes)")
+                v.row("ir", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    v.field("sched-interval", "Minutes", app.f_sched_interval, field_style(mut v), { move s => donor.ui_app.Msg.SchedIntervalInput(s) })
+                    secondary_icon_btn(mut v, "sched-interval-apply", "Apply backup interval", app.icons.check, false, .SchedIntervalApply)
+                }
+            }
+            v.col("nightly-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                field_label(mut v, "nl", "Nightly time (HH:MM)")
+                v.row("nr", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    v.field("nightly-time", "HH:MM", app.f_nightly_time, field_style(mut v), { move s => donor.ui_app.Msg.NightlyTimeInput(s) })
+                    secondary_icon_btn(mut v, "nightly-apply", "Apply nightly time", app.icons.check, false, .NightlyTimeApply)
+                }
+            }
         }
         ui.kit.divider_h(mut v, "adv1", .Dark)
         // Sync cadence
-        h3(mut v, "sh", "Sync frequency")
-        ui.kit.segments(mut v, "sfreq", ["Manual", "Immediate", "Delayed"], donor.ui_app.sync_freq_ix(app.cfg.schedule.sync.frequency), 420.0, .Dark, { ix => donor.ui_app.Msg.SyncFreqPick(ix) })
-        muted(mut v, "ssum", "Current: ${donor.schedule.sync_summary(app.cfg.schedule.sync)}")
-        v.row("srow", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-            v.field("sync-delay", "Delayed settle window (seconds)", app.f_sync_delay, field_style(mut v), { move s => donor.ui_app.Msg.SyncDelayInput(s) })
-            v.field("sync-poll", "Check/pull interval (seconds)", app.f_sync_poll, field_style(mut v), { move s => donor.ui_app.Msg.SyncPollInput(s) })
-            v.field("sync-reconcile", "Watcher rescan fallback (seconds)", app.f_sync_reconcile, field_style(mut v), { move s => donor.ui_app.Msg.SyncReconcileInput(s) })
-            secondary_btn(mut v, "sync-timing-apply", "Apply timing", false, .SyncTimingApply)
+        v.row("sh", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            h3(mut v, "t", "Sync frequency")
+            v.space()
+            ui.kit.segments(mut v, "sfreq", ["Manual", "Immediate", "Delayed"], donor.ui_app.sync_freq_ix(app.cfg.schedule.sync.frequency), 360.0, .Dark, { ix => donor.ui_app.Msg.SyncFreqPick(ix) })
         }
-        small(mut v, "s-hint", "Immediate syncs once a change is stable for one check interval; Delayed waits the settle window before syncing and polls peers less often. Linux uses inotify when available and rescans on the fallback interval.")
-        small(mut v, "detect", if st.watcher_active { "Change detection: inotify (${st.watch_dirs} watched dir(s))" } else { "Change detection: metadata polling (inotify unavailable or idle)" })
+        v.row("srow", ui.Box { w: .Fill, align: .End, gap: 10.0 }) { mut v =>
+            v.col("delay-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                field_label(mut v, "dl", "Delay (s)")
+                v.field("sync-delay", "Seconds", app.f_sync_delay, field_style(mut v), { move s => donor.ui_app.Msg.SyncDelayInput(s) })
+            }
+            v.col("poll-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                field_label(mut v, "pl", "Poll (s)")
+                v.field("sync-poll", "Seconds", app.f_sync_poll, field_style(mut v), { move s => donor.ui_app.Msg.SyncPollInput(s) })
+            }
+            v.col("reconcile-col", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                field_label(mut v, "rl", "Rescan (s)")
+                v.field("sync-reconcile", "Seconds", app.f_sync_reconcile, field_style(mut v), { move s => donor.ui_app.Msg.SyncReconcileInput(s) })
+            }
+            secondary_icon_btn(mut v, "sync-timing-apply", "Apply sync timing", app.icons.check, false, .SyncTimingApply)
+        }
         ui.kit.divider_h(mut v, "adv2", .Dark)
         // Runtime status
-        h3(mut v, "rh", "Daemon status")
-        kv(mut v, "d1", "Last backup", ts_label(st.last_backup_at))
-        kv(mut v, "d2", "Next backup", ts_label(st.next_backup_at))
-        if st.backup_failures > 0 {
-            small(mut v, "d2e", "Backup failures: ${st.backup_failures} · retry ${ts_label(st.next_backup_retry_at)} · ${st.last_backup_error}")
+        v.row("rh", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            h3(mut v, "t", "Daemon status")
+            v.space()
+            if st.watcher_active {
+                badge(mut v, "detect", "watch: inotify · ${st.watch_dirs} dirs", .Ok)
+            } else {
+                badge(mut v, "detect", "watch: polling", .Neutral)
+            }
         }
-        kv(mut v, "d3", "Last sync", "${ts_label(st.last_sync_at)} · pushed ${st.last_sync_pushed}, pulled ${st.last_sync_pulled}")
-        kv(mut v, "d4", "Next sync", ts_label(st.next_sync_at))
+        v.col("status-grid", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+            v.row("st-row1", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                status_tile(mut v, "t1", "LAST BACKUP", ts_label(st.last_backup_at), "", if st.last_backup_at > 0 { c_text() } else { c_muted() })
+                status_tile(mut v, "t2", "NEXT BACKUP", ts_label(st.next_backup_at), "", if st.next_backup_at > 0 { c_text() } else { c_muted() })
+            }
+            v.row("st-row2", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                status_tile(mut v, "t3", "LAST SYNC", ts_label(st.last_sync_at), "pushed ${st.last_sync_pushed} · pulled ${st.last_sync_pulled}", if st.last_sync_at > 0 { c_text() } else { c_muted() })
+                status_tile(mut v, "t4", "NEXT SYNC", ts_label(st.next_sync_at), "", if st.next_sync_at > 0 { c_text() } else { c_muted() })
+            }
+        }
+        if st.backup_failures > 0 {
+            v.text("d2e", "Backup failures: ${st.backup_failures} · retry ${ts_label(st.next_backup_retry_at)} · ${st.last_backup_error}", v.style(ui.Style { color: .Some(c_accent()), font: font_pt(0.82) }))
+        }
         if st.sync_failures > 0 {
-            small(mut v, "d4e", "Sync failures: ${st.sync_failures} · retry ${ts_label(st.next_sync_retry_at)} · ${st.last_sync_error}")
+            v.text("d4e", "Sync failures: ${st.sync_failures} · retry ${ts_label(st.next_sync_retry_at)} · ${st.last_sync_error}", v.style(ui.Style { color: .Some(c_accent()), font: font_pt(0.82) }))
         }
         if st.conflict_count > 0 {
-            small(mut v, "d5e", "${st.conflict_count} sync conflict(s) need attention on the Sync page.")
+            v.text("d5e", "${st.conflict_count} sync conflict(s) need attention on the Sync page.", v.style(ui.Style { color: .Some(c_amber()), font: font_pt(0.82) }))
         }
     }
 }
 
 fn draw_settings(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
-    page_title(mut v, "Settings", "Sources, exclusions, destination, credentials and vault.")
-    notice_view(mut v, app)
-    card(mut v, "set-machine", 8.0) { mut v =>
-        h2(mut v, "t", "This machine")
-        v.row("name-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-            v.field("name-input", "Display name", app.f_name, field_style(mut v), { move s => donor.ui_app.Msg.NameInput(s) })
-            secondary_btn(mut v, "name-save", "Save name", false, .SaveName)
+    match app.settings_section {
+        .Machine => {
+            page_crumb_title(app, mut v, "Settings", "This machine", "Identity, display name and local data folder.")
+            card(mut v, "set-machine", 8.0) { mut v =>
+                h2(mut v, "t", "This machine")
+                v.row("name-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.field("name-input", "Display name", app.f_name, field_style(mut v), { move s => donor.ui_app.Msg.NameInput(s) })
+                    secondary_btn(mut v, "name-save", "Save name", false, .SaveName)
+                }
+                kv(mut v, "k1", "Machine id", app.cfg.machine_id)
+                kv(mut v, "k2", "Signing key", "${donor.model.key_fingerprint(app.ident.ed25519_pub)} · Ed25519")
+                kv(mut v, "k3", "Mode", mode_title(app.cfg))
+                kv(mut v, "k4", "Data folder", app.data_dir)
+            }
         }
-        kv(mut v, "k1", "Machine id", app.cfg.machine_id)
-        kv(mut v, "k2", "Signing key", "${donor.model.key_fingerprint(app.ident.ed25519_pub)} · Ed25519")
-        kv(mut v, "k3", "Mode", mode_title(app.cfg))
-        kv(mut v, "k4", "Data folder", app.data_dir)
-    }
-    draw_automation(app, mut v)
-    card(mut v, "set-src", 10.0) { mut v =>
-        h2(mut v, "t", "Sources")
-        for i in 0..app.cfg.sources.len() {
-            let s = app.cfg.sources[i]
-            soft_card(mut v, "ss-${i}", 3.0) { mut v =>
-                v.row("r", ui.Box { w: .Fill, align: .Center, gap: 9.0 }) { mut v =>
-                    ico(mut v, "i", app.icons.folder, 17.0)
-                    v.col("c", ui.Box { gap: 0.0, w: .Fill }) { mut v =>
-                        v.text("p", s.path, v.style(ui.Style { color: .Some(c_text()), font: font_pt(0.93) }))
-                        small(mut v, "l", "label: ${s.label}")
+        .Automation => {
+            page_crumb_title(app, mut v, "Settings", "Automation", "Backup and sync schedules, service control and daemon status.")
+            draw_automation(app, mut v)
+        }
+        .Sources => {
+            page_crumb_title(app, mut v, "Settings", "Sources", "Folders included in every backup.")
+            card(mut v, "set-src", 10.0) { mut v =>
+                h2(mut v, "t", "Sources")
+                for i in 0..app.cfg.sources.len() {
+                    let s = app.cfg.sources[i]
+                    soft_card(mut v, "ss-${i}", 3.0) { mut v =>
+                        v.row("r", ui.Box { w: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+                            ico(mut v, "i", app.icons.folder, 17.0)
+                            v.col("c", ui.Box { gap: 0.0, w: .Fill }) { mut v =>
+                                v.text("p", s.path, v.style(ui.Style { color: .Some(c_text()), font: font_pt(0.93) }))
+                                small(mut v, "l", "label: ${s.label}")
+                            }
+                            ghost_btn(mut v, "rm", "Remove", false, .SourceRemove(i))
+                        }
                     }
-                    ghost_btn(mut v, "rm", "Remove", false, .SourceRemove(i))
+                }
+                v.row("add", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.field("src-input", "Add another folder path", app.src_input, field_style(mut v), { move s => donor.ui_app.Msg.SourceInput(s) })
+                    browse_btn(mut v, "src-browse", app.icons.folder_open, .BrowseOpenFolder(.Source))
+                    primary_btn(mut v, "src-add", "Add source", false, .SourceAdd)
                 }
             }
         }
-        v.row("add", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-            v.field("src-input", "Add another folder path", app.src_input, field_style(mut v), { move s => donor.ui_app.Msg.SourceInput(s) })
-            browse_btn(mut v, "src-browse", app.icons.folder_open, .BrowseOpenFolder(.Source))
-            primary_btn(mut v, "src-add", "Add source", false, .SourceAdd)
+        .Exclusions => {
+            page_crumb_title(app, mut v, "Settings", "Exclusions", "Rules for files, folders and extensions left out of backups.")
+            card(mut v, "set-excl", 10.0) { mut v =>
+                h2(mut v, "t", "Exclusions")
+                draw_exclusion_editor(app, mut v)
+                draw_rules(mut v, app)
+            }
         }
-    }
-    card(mut v, "set-excl", 10.0) { mut v =>
-        h2(mut v, "t", "Exclusions")
-        draw_exclusion_editor(app, mut v)
-        draw_rules(mut v, app)
-    }
-    card(mut v, "set-dest", 12.0) { mut v =>
-        h2(mut v, "t", "Destination")
-        dest_fields(app, mut v, true)
-        v.row("dest-btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-            primary_btn(mut v, "dest-save", "Save destination", false, .SaveDestination)
-            secondary_btn(mut v, "dest-test", "Test connection", false, .TestDestination)
-        }
-    }
-    card(mut v, "set-vault", 10.0) { mut v =>
-        v.row("vh", ui.Box { w: .Fill, align: .Center, gap: 9.0 }) { mut v =>
-            ico(mut v, "i", app.icons.shield, 21.0)
-            h2(mut v, "t", "Post-quantum vault")
-            v.space()
-        }
-        v.row("pass-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-            v.text_field("pass-input", "Recovery passphrase (8+ chars)", app.sec_pass.field, field_style(mut v), { move c => donor.ui_app.Msg.PassInput(c) })
-            eye_btn(mut v, "pass-eye", if app.sec_pass.shown { "Hide recovery passphrase" } else { "Reveal recovery passphrase" }, app.sec_pass.shown, app.icons.eye_off, app.icons.eye, donor.ui_app.Msg.ToggleSecret(donor.ui_app.SECRET_PASS))
-            primary_btn(mut v, "pass-set", "Set passphrase", false, .SetPassphrase)
-            secondary_btn(mut v, "pass-clear", "Clear", !app.has_passphrase, .ClearPassphrase)
-            secondary_btn(mut v, "kit", "Export recovery kit", false, .ExportKit)
-        }
-        ui.kit.divider_h(mut v, "dv", .Dark)
-        h3(mut v, "tk", "Pinned machines (${app.cfg.trusted_keys.len()})")
-        if app.cfg.trusted_keys.len() == 0 {
-            muted(mut v, "tn", "No pinned peers. Pin one from the Restore page once its manifest appears.")
-        }
-        for i in 0..app.cfg.trusted_keys.len() {
-            if donor.identity.split_trust_line(app.cfg.trusted_keys[i]) is .Some(pair) {
-                v.row("tk-${i}", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                    ico(mut v, "i", app.icons.key, 13.0)
-                    mono(mut v, "l", "${pair.0} · ${donor.model.key_fingerprint(pair.1)}", c_muted())
+        .Destination => {
+            page_crumb_title(app, mut v, "Settings", "Destination", "Remote storage and sealed credentials.")
+            card(mut v, "set-dest", 12.0) { mut v =>
+                h2(mut v, "t", "Destination")
+                dest_fields(app, mut v, true)
+                v.row("dest-btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    primary_btn(mut v, "dest-save", "Save destination", false, .SaveDestination)
+                    secondary_btn(mut v, "dest-test", "Test connection", false, .TestDestination)
                 }
             }
         }
+        .Vault => {
+            page_crumb_title(app, mut v, "Settings", "Vault", "Post-quantum vault and pinned peer keys.")
+            card(mut v, "set-vault", 10.0) { mut v =>
+                v.row("vh", ui.Box { w: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+                    ico(mut v, "i", app.icons.shield, 21.0)
+                    h2(mut v, "t", "Post-quantum vault")
+                    v.space()
+                }
+                v.row("pass-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    let pass_hint = if app.has_passphrase { "Recovery passphrase set (type to replace, or export with saved)" } else { "Recovery passphrase (8+ chars)" }
+                    v.text_field("pass-input", pass_hint, app.sec_pass.field, field_style(mut v), { move c => donor.ui_app.Msg.PassInput(c) })
+                    eye_btn(mut v, "pass-eye", if app.sec_pass.shown { "Hide recovery passphrase" } else { "Reveal recovery passphrase" }, app.sec_pass.shown, app.icons.eye_off, app.icons.eye, donor.ui_app.Msg.ToggleSecret(donor.ui_app.SECRET_PASS))
+                    primary_btn(mut v, "pass-set", "Set passphrase", false, .SetPassphrase)
+                    secondary_btn(mut v, "pass-clear", "Clear", !app.has_passphrase, .ClearPassphrase)
+                    secondary_btn(mut v, "kit", "Export recovery kit", false, .ExportKit)
+                }
+                ui.kit.divider_h(mut v, "dv", .Dark)
+                h3(mut v, "tk", "Pinned machines (${app.cfg.trusted_keys.len()})")
+                if app.cfg.trusted_keys.len() == 0 {
+                    muted(mut v, "tn", "No pinned peers. Pin one from the Restore page once its manifest appears.")
+                }
+                for i in 0..app.cfg.trusted_keys.len() {
+                    if donor.identity.split_trust_line(app.cfg.trusted_keys[i]) is .Some(pair) {
+                        v.row("tk-${i}", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            ico(mut v, "i", app.icons.key, 13.0)
+                            mono(mut v, "l", "${pair.0} · ${donor.model.key_fingerprint(pair.1)}", c_muted())
+                        }
+                    }
+                }
+            }
+        }
+        .Recovery => {
+            page_crumb_title(app, mut v, "Settings", "Recovery", "Restore this device from a recovery kit.")
+            draw_recovery_import(app, mut v)
+        }
     }
-    draw_recovery_import(app, mut v)
 }
 
 fn recovery_field(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, value: str, ix: u64) {

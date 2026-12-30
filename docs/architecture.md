@@ -19,7 +19,7 @@ secure.blood        Owner-only (0600) permissions via fchmod for secret files an
 exclude.blood       Folder / file-glob / extension exclusion rules
 scan.blood          Source walker + preview statistics (included/excluded by rule)
 chunker.blood       FastCDC + fixed chunking, BLAKE3 ids, zstd framing, chunk wire format
-upload.blood        Chunk uploader: destination cache, HEAD probe, compression, batched flush
+upload.blood        Chunk uploader: destination cache, chunk listing, compression, batched flush
 store.blood         BlobStore service + layered Dir (local folder) backend
 s3.blood            S3-compatible / R2 / AWS IAM / AWS AssumeRole BlobStore layer
 manifest.blood      Signed manifests, snapshots and promoted datasets; store layout helpers
@@ -43,6 +43,8 @@ icons.blood         Renders Blood Icons SVG rows to RGBA8 with pkg/svg
 | `device.key` | ML-KEM-768 decapsulation key for this machine, hex (0600) |
 | `vault.json` | master-key envelopes + encrypted credentials blob (0600) |
 | `state.json` | scan cache (size+mtime -> hash/chunks), sync baselines, conflict records, last-run times |
+| `dashboard-cache.json` | last dashboard refresh keyed by the config JSON: protected/cloud bytes, pending bytes, conflicts and snapshots (invalidated by state changes) |
+| `backup-progress.txt` / `backup-result.txt` / `backup-control.txt` | live backup worker pid/phase/bytes, final result, and pause/resume flag; a non-DONE progress file without a result is auto-resumed on the next launch |
 | `daemon-status.json` | daemon pid/running, last/next backup and sync, watcher mode/dir count, errors/retries, sync fingerprints/pending settle, conflict count |
 | `.daemon.lock`, `.op.lock` | `flock` sentinels: singleton daemon and serialized mutating operations |
 | `manifest.json` | local copy of the signed manifest this machine publishes |
@@ -213,11 +215,14 @@ destination endpoint is loopback/cleartext, which is allowed only for local emul
    sub-millisecond CPU time.
 3. **Chunk + hash + compress**: changed files are read once, split with FastCDC (or fixed size),
    each chunk gets a BLAKE3 id; only chunks not already known in the destination cache (or queued
-   in this run) are compressed and framed. On a fresh chunk cache the uploader probes with HEAD
-   first, so an existing bucket is reused instead of re-uploaded.
+   in this run) are compressed and framed. On a fresh chunk cache the uploader lists the
+   destination's `chunks/` keys once, so an existing bucket is reused instead of re-uploaded.
 4. **Upload**: chunks are PUT batch-by-batch (flush at 32 MiB or 512 objects) via the `BlobStore`
-   service. The destination chunk cache is saved with `complete = true` at the end, so later
-   runs skip the HEAD probes.
+   service; the S3 layer sends PUTs in waves of up to 16 concurrently with
+   `http.Client.execute_all` and retries transient network/server failures. Sending small waves
+   keeps each request's connect deadline from starting while it is still queued. The
+   destination chunk cache is saved with `complete = true` at the end, so later runs skip the
+   chunk listing.
 5. **Snapshot**: a `SnapshotBody` is signed and written; the manifest body (reusing the local
    manifest so sync entries and older snapshot summaries are kept) gets the new `SnapshotInfo`,
    `seq += 1`, is signed, written, and cached locally.
@@ -310,4 +315,12 @@ draws it at 13–34 pt.
 
 All operations triggered from the UI run synchronously inside `handle`; the frame after the
 action shows the result. Scanning and backups of very large trees therefore pause the window
-while they run (see Limitations).
+while they run (see Limitations). The startup dashboard refresh is the exception: `main` posts
+`Msg.StartupRefresh` before the loop, the UI loads `dashboard-cache.json` (matched by config) so
+the first frame paints cached protected/pending sizes immediately, and reuses it without spawning
+a refresh while it is fresh (5 minutes). Otherwise it spawns a detached `donor-cli startup-refresh`
+worker, and a 75 ms UI timer polls its JSON result (`startup-refresh.json`, matched by token and
+by the current config). Backup/sync state changes invalidate the dashboard cache. `donor.refreshjob`
+owns the result schema, cache and computation shared by the worker and UI. A backup worker runs
+detached with progress files; closing the app leaves it running (and unpauses it), while the next
+launch auto-adopts a live worker or restarts an interrupted backup from its saved progress marker.

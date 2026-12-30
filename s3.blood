@@ -26,6 +26,25 @@ pub struct StsCredentials {
     pub expiration: str = ""
 }
 
+/// Environment inputs read on the caller's thread before a backup runs on a worker thread.
+@derive(Eq, Show)
+pub struct EnvInputs {
+    pub access_key_id: str = ""
+    pub secret_access_key: str = ""
+    pub session_token: str = ""
+    pub sts_endpoint: str = ""
+}
+
+/// Captures the AWS/STS environment variables needed to resolve a destination.
+pub fn capture_env() -> EnvInputs needs { std.sys.Env } {
+    EnvInputs {
+        access_key_id: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? ""
+        secret_access_key: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? ""
+        session_token: std.sys.Env.var("AWS_SESSION_TOKEN") ?? ""
+        sts_endpoint: std.sys.Env.var("DONOR_STS_ENDPOINT") ?? ""
+    }
+}
+
 // ── endpoint and credential resolution ───────────────────────────────────────
 
 /// Splits an endpoint into `(host, scheme)`; a bare host defaults to https.
@@ -79,12 +98,12 @@ pub fn destination_endpoint(dest: donor.model.Destination) -> (str, str) {
     }
 }
 
-fn env_creds() -> donor.model.DestinationCreds needs { std.sys.Env } {
+fn env_creds(env: EnvInputs) -> donor.model.DestinationCreds {
     donor.model.DestinationCreds {
         name: "env"
-        access_key_id: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? ""
-        secret_access_key: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? ""
-        session_token: std.sys.Env.var("AWS_SESSION_TOKEN") ?? ""
+        access_key_id: env.access_key_id.clone()
+        secret_access_key: env.secret_access_key.clone()
+        session_token: env.session_token.clone()
     }
 }
 
@@ -143,16 +162,28 @@ fn send_signed(
     let attempt: u64 = 0
     loop {
         let attempt_req = build_http(req.clone(), headers, extra)?
-        let resp = http.Client.execute(attempt_req) catch { _ => fail donor.store.StoreError.Network }
-        let status = resp.status
-        let resp_body = resp.body
-        let retryable = status == 429 || status >= 500
-        if retryable && attempt < 2 {
-            std.sys.Clock.sleep(std.time.millis((200 * (attempt + 1)).to_i64()))
-            attempt += 1
-            continue
+        let outcome: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(attempt_req)
+        match move outcome {
+            .Ok(resp) => {
+                let status = resp.status
+                let resp_body = resp.body
+                let retryable = status == 408 || status == 429 || status >= 500
+                if retryable && attempt < 2 {
+                    std.sys.Clock.sleep(std.time.millis((200 * (attempt + 1)).to_i64()))
+                    attempt += 1
+                    continue
+                }
+                break (status, resp_body)
+            },
+            .Err(_) => {
+                if attempt < 2 {
+                    std.sys.Clock.sleep(std.time.millis((200 * (attempt + 1)).to_i64()))
+                    attempt += 1
+                    continue
+                }
+                fail donor.store.StoreError.Network
+            },
         }
-        break (status, resp_body)
     }
 }
 
@@ -228,7 +259,8 @@ pub fn assume_role(
     external_id: str,
     session_name: str,
     allow_insecure: bool,
-) -> StsCredentials needs { http.Client, std.sys.Clock, std.sys.Env } fails { donor.store.StoreError } {
+    sts_endpoint: str,
+) -> StsCredentials needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
     if role_arn.trim().is_empty() {
         fail .Config
     }
@@ -236,7 +268,7 @@ pub fn assume_role(
         fail .Config
     }
     let reg = if aws_region.trim().is_empty() { "us-east-1" } else { aws_region.trim().clone() }
-    let override = std.sys.Env.var("DONOR_STS_ENDPOINT") ?? ""
+    let override = sts_endpoint.clone()
     let (host, scheme) = if override.trim().is_empty() {
         ("sts.$reg.amazonaws.com", "https")
     } else {
@@ -279,6 +311,16 @@ pub fn resolve_config(
     stored: Option<donor.model.DestinationCreds>,
     allow_insecure: bool,
 ) -> S3Config needs { http.Client, std.sys.Clock, std.sys.Env } fails { donor.store.StoreError } {
+    resolve_config_with_env(dest, stored, allow_insecure, capture_env())?
+}
+
+/// Like `resolve_config`, but uses environment values captured before a worker thread starts.
+pub fn resolve_config_with_env(
+    dest: donor.model.Destination,
+    stored: Option<donor.model.DestinationCreds>,
+    allow_insecure: bool,
+    env: donor.s3.EnvInputs,
+) -> S3Config needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
     let (endpoint, reg) = destination_endpoint(dest)
     if dest.kind != .LocalFolder && (endpoint.is_empty() || dest.bucket.trim().is_empty()) {
         fail .Config
@@ -287,7 +329,7 @@ pub fn resolve_config(
         .Some(c) => c,
         .None => donor.model.DestinationCreds {},
     }
-    let base = if creds_present(from_vault) { from_vault } else { env_creds() }
+    let base = if creds_present(from_vault) { from_vault } else { env_creds(env.clone()) }
     let cfg = S3Config {
         endpoint
         aws_region: reg.clone()
@@ -315,7 +357,7 @@ pub fn resolve_config(
             cfg.session_token = base.session_token.trim().clone()
         }
         .AwsAssumeRole => {
-            let tmp = assume_role(reg, base, dest.role_arn, dest.external_id, dest.session_name, allow_insecure)?
+            let tmp = assume_role(reg, base, dest.role_arn, dest.external_id, dest.session_name, allow_insecure, env.sts_endpoint.clone())?
             cfg.access_key = tmp.access_key_id
             cfg.secret_key = tmp.secret_access_key
             cfg.session_token = tmp.session_token
@@ -360,6 +402,28 @@ fn map_status(status: u16) -> donor.store.StoreError {
     .BadResponse
 }
 
+fn s3_put_request(cfg: S3Config, key: str, bytes: [u8], extra: Vec<(str, str)>) -> http.ClientRequest needs { std.sys.Clock } fails { donor.store.StoreError } {
+    let payload = Vec.with_capacity<u8>(bytes.len())
+    payload.push_bytes(bytes)
+    let signed = aws.s3_put_object_request(
+        cfg.bucket,
+        full_key(cfg, key),
+        aws.PayloadHash.Hashed(move payload),
+        url_config(cfg),
+        now_amz_date(),
+        creds_of(cfg),
+        aws.S3PutObjectOptions { extra_headers: clone_pairs(extra.view_of()) },
+    )
+    let body = Vec.with_capacity<u8>(bytes.len())
+    body.push_bytes(bytes)
+    let timeout = http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 300_000, idle_ms: 60_000 }
+    let req = http.ClientRequest.new(http.Method.Put, signed.url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(64 * 1024 * 1024)
+        .with_bytes_body(move body)
+    build_http(req, signed.headers, signed.extra_headers.view_of())?
+}
+
 fn s3_put_raw(cfg: S3Config, key: str, bytes: [u8], extra: Vec<(str, str)>) -> (u16, Vec<u8>) needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
     let payload = Vec.with_capacity<u8>(bytes.len())
     payload.push_bytes(bytes)
@@ -373,6 +437,83 @@ fn s3_put_raw(cfg: S3Config, key: str, bytes: [u8], extra: Vec<(str, str)>) -> (
         aws.S3PutObjectOptions { extra_headers: clone_pairs(extra.view_of()) },
     )
     send_signed(signed.method, signed.url, signed.headers, signed.extra_headers.view_of(), bytes)?
+}
+
+const PUT_BATCH_CONCURRENCY: u64 = 16u64
+const PUT_MAX_RETRIES: u64 = 3u64
+
+fn put_retryable_status(status: u16) -> bool {
+    status == 408u16 || status == 429u16 || status >= 500u16
+}
+
+fn s3_put_many(cfg: S3Config, items: [donor.store.BlobWrite]) needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
+    if items.len() == 0u64 {
+        return
+    }
+    // Send one wave of PUTs at a time so every request starts immediately: execute_all counts
+    // connect/total timeouts from the start of a batch, so a large queued batch would time out
+    // requests that had not even begun uploading yet.
+    let offset: u64 = 0u64
+    while offset < items.len() {
+        let end = std.num.min(offset + PUT_BATCH_CONCURRENCY, items.len())
+        let active: Vec<http.ClientRequest> = Vec.with_capacity(end - offset)
+        for i in offset..end {
+            active.push(s3_put_request(cfg, items[i].key, items[i].bytes, [])?)
+        }
+        let attempt: u64 = 0u64
+        while active.len() > 0u64 {
+            let results: Vec<Result<http.ClientResponse, http.ClientError>> =
+                http.Client.execute_all(active.view_of(), PUT_BATCH_CONCURRENCY)
+            let retry: Vec<http.ClientRequest> = []
+            let failed = false
+            let failed_status: u16 = 0u16
+            let failed_network = false
+            let index: u64 = 0u64
+            for res in move results {
+                let i = index
+                index += 1u64
+                match move res {
+                    .Err(_) => {
+                        if attempt < PUT_MAX_RETRIES {
+                            if i < active.len() {
+                                retry.push(active[i].clone())
+                            }
+                        } else if !failed {
+                            failed = true
+                            failed_network = true
+                        }
+                    },
+                    .Ok(resp) => {
+                        let status = resp.status
+                        if status >= 200u16 && status < 300u16 {
+                            continue
+                        }
+                        if put_retryable_status(status) && attempt < PUT_MAX_RETRIES {
+                            if i < active.len() {
+                                retry.push(active[i].clone())
+                            }
+                        } else if !failed {
+                            failed = true
+                            failed_status = status
+                        }
+                    },
+                }
+            }
+            if failed {
+                if failed_network {
+                    fail .Network
+                }
+                fail map_status(failed_status)
+            }
+            if retry.is_empty() {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis((200u64 * (attempt + 1u64)).to_i64()))
+            attempt += 1u64
+            active = move retry
+        }
+        offset = end
+    }
 }
 
 fn s3_get_raw(cfg: S3Config, key: str) -> (u16, Vec<u8>) needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
@@ -465,6 +606,10 @@ pub layer S3(move cfg: S3Config): donor.store.BlobStore needs { http.Client, std
         fail map_status(status)
     }
 
+    fn put_many(items: [donor.store.BlobWrite]) fails { donor.store.StoreError } {
+        s3_put_many(cfg, items)?
+    }
+
     fn get(key: str) -> Vec<u8> fails { donor.store.StoreError } {
         let (status, body) = s3_get_raw(cfg, key)?
         if status == 200 {
@@ -520,9 +665,12 @@ pub fn insecure_for(dest: donor.model.Destination) -> bool {
 /// Reactor configuration for a destination.
 pub fn reactor_config(insecure: bool) -> http.ClientReactorConfig {
     let base = http.ClientReactorConfig.default()
+    // Keep enough idle connections to cover one full PUT batch; the default of 8 would churn
+    // fresh TLS connections on every batch of 16 concurrent uploads.
+    let tuned = http.ClientReactorConfig { max_idle_per_host: 32u64, max_idle_total: 64u64, ..base }
     if insecure {
-        http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..base }
+        http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..tuned }
     } else {
-        base
+        tuned
     }
 }

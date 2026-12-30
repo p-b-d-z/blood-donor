@@ -76,5 +76,5 @@ re-benchmarked with `donor-cli bench [CORPUS_DIR]`.
 
 - Parallel chunk compression (zstd is single-threaded per call here; the machine has 20 threads,
   so a worker pool should be able to push the pipeline above 1 GB/s).
-- Parallel S3 PUTs (uploads are sequential; `http.Client.execute_all` can batch signed requests).
-- Network throughput on real buckets (the mock server measures request correctness, not speed).
+- Network throughput on real buckets (the mock server measures request correctness, not speed);
+  S3 flushes now send up to 16 signed PUTs concurrently via `http.Client.execute_all`.

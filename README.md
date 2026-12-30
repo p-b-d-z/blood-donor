@@ -85,8 +85,9 @@ Desktop icon and tray integration: `scripts/install-desktop.sh [path-to-donor]` 
 generated hicolor PNG/SVG icon set and a `blood-donor.desktop` launcher under `~/.local/share`
 (or `$XDG_DATA_HOME`), and sets a GVfs `metadata::custom-icon` on the executable (and its sibling
 `donor-cli`) when `gio` is available. The running window sets X11 `_NET_WM_ICON` from the same
-embedded icon, and a StatusNotifierItem tray icon (Show Blood Donor / Quit) is registered on the
-session bus. A bare ELF binary has no portable embedded file-manager icon, so the launcher and
+embedded icon, and a StatusNotifierItem tray icon (live status line, Show Blood Donor, Backup,
+Sync, Restore, Settings and Quit) is registered on the session bus. Closing the window hides it
+to the tray; the sidebar has Hide to tray and Quit actions. A bare ELF binary has no portable embedded file-manager icon, so the launcher and
 icon-theme files are what desktop panels and file managers use.
 
 Run checks and tests:
@@ -112,8 +113,9 @@ and reopening resumes at the same step; credentials and passphrases are never wr
 `config.json`. Finishing creates the machine identity, seals credentials in the vault and opens the
 main window with four pages:
 
-- **Backup** — run a backup now, see the most recent report, snapshot history, and switch the
-  machine mode between Backup / Sync / Restore.
+- **Backup** — run a backup now (closing the app leaves it running and reopens back into it, or
+  auto-resumes an interrupted run), see the most recent report, cached protected/pending data
+  sizes, snapshot history, and switch the machine mode between Backup / Sync / Restore.
 - **Sync** — browse your source folders to enable sync per folder or file, run a sync, see the
   report, and use **Make active** / **Clear active** per path.
 - **Restore** — pick a machine (pin an untrusted key after comparing its fingerprint), pick a
@@ -177,7 +179,7 @@ key pair may also come from those environment variables.
 
 ### Recovery kit and adding a machine
 
-On machine A: **Settings -> Export recovery kit** (writes `<data_dir>/recovery-kit.pdf`) or
+On machine A: **Settings -> Export recovery kit** (writes `<data_dir>/recovery-kit.pdf` and opens it in the default PDF viewer) or
 `donor-cli kit export FILE.pdf --passphrase P`. The kit is a printable PDF cover sheet with a
 passphrase envelope of the workspace master key, the encrypted credentials blob, A's machine id
 and its trusted keys. It includes a scannable QR code and the same data as a copyable `BDK1:`
@@ -307,8 +309,9 @@ Default: FastCDC 256 KiB / 1 MiB / 4 MiB, BLAKE3 ids, zstd.
   files are written atomically with default permissions.
 - Sync conflict resolution is manual (edit, or promote one side); conflict copies are ordinary
   files and are synced like any other file.
-- Uploads are sequential, one PUT per chunk; there is no multipart upload and no parallel
-  compression yet. FastCDC+zstd is single-threaded (~420–520 MB/s here).
+- Uploads are batched in flushes of up to 32 MiB, sent in waves of up to 16 concurrent PUTs,
+  with retries on transient network and server errors; there is no multipart upload and no
+  parallel compression yet. FastCDC+zstd is single-threaded (~420–520 MB/s here).
 - Large files are read fully into memory before chunking.
 - AWS: IAM via key pair or environment only (no instance metadata, SSO or config files);
   AssumeRole credentials are fetched per operation, not cached across runs.

@@ -4,5 +4,6 @@ namespace donor
 pub extern service HostIcons {
     fn init(host: u64) -> u64 = "donor_host_icons_init"
     fn poll() -> u64 = "donor_host_icons_poll"
+    fn set_status(text: [u8]) -> () = "donor_host_icons_set_status"
     fn shutdown() -> () = "donor_host_icons_shutdown"
 }

@@ -23,15 +23,87 @@ pub struct BackupReport {
     pub errors: Vec<str> = []
 }
 
-/// Runs a full backup. Reads state through `dir`, uploads through the provided `BlobStore`.
-pub fn run_backup(
+pub const PROGRESS_SCAN: u64 = 0
+pub const PROGRESS_BACKUP: u64 = 1
+pub const PROGRESS_FINALIZE: u64 = 2
+pub const PROGRESS_DONE: u64 = 3
+
+/// Live progress for a backup run, safe to read from the UI thread while the worker updates it.
+pub struct BackupProgress {
+    pub phase: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    pub processed_bytes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    pub total_bytes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    pub files_done: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    pub files_total: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    /// Monotonic time when the current measured phase began (scan start, then processing start).
+    pub started_ns: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    pub paused: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+}
+
+/// Requests or clears a cooperative pause of a running backup.
+pub fn set_progress_paused(progress: std.sync.Shared<BackupProgress>, paused: bool) {
+    std.sync.Shared.with(progress) { p =>
+        std.sync.Atomic.store(p.paused, paused, std.sync.Ordering.Release)
+    }
+}
+
+fn progress_is_paused(progress: std.sync.Shared<BackupProgress>) -> bool {
+    std.sync.Shared.with(progress) { p =>
+        std.sync.Atomic.load(p.paused, std.sync.Ordering.Acquire)
+    }
+}
+
+/// Blocks the backup worker while paused, then shifts its measured start time so paused time is
+/// excluded from throughput and ETA.
+fn progress_wait_if_paused(progress: std.sync.Shared<BackupProgress>) needs { std.sys.Clock } {
+    if !progress_is_paused(progress) {
+        return
+    }
+    let paused_at = std.sys.Clock.now()
+    while progress_is_paused(progress) {
+        std.time.sleep(std.time.millis(100))
+    }
+    let resumed_at = std.sys.Clock.now()
+    let paused_for = if resumed_at > paused_at { resumed_at - paused_at } else { 0u64 }
+    std.sync.Shared.with(progress) { p =>
+        let started = std.sync.Atomic.load(p.started_ns, std.sync.Ordering.Acquire)
+        std.sync.Atomic.store(p.started_ns, started + paused_for, std.sync.Ordering.Release)
+    }
+}
+
+fn progress_begin(progress: std.sync.Shared<BackupProgress>, phase: u64, started_ns: u64, total_bytes: u64, files_total: u64) {
+    std.sync.Shared.with(progress) { p =>
+        std.sync.Atomic.store(p.total_bytes, total_bytes, std.sync.Ordering.Release)
+        std.sync.Atomic.store(p.files_total, files_total, std.sync.Ordering.Release)
+        std.sync.Atomic.store(p.started_ns, started_ns, std.sync.Ordering.Release)
+        std.sync.Atomic.store(p.phase, phase, std.sync.Ordering.Release)
+    }
+}
+
+fn progress_processed(progress: std.sync.Shared<BackupProgress>, processed_bytes: u64, files_done: u64) {
+    std.sync.Shared.with(progress) { p =>
+        std.sync.Atomic.store(p.processed_bytes, processed_bytes, std.sync.Ordering.Release)
+        std.sync.Atomic.store(p.files_done, files_done, std.sync.Ordering.Release)
+    }
+}
+
+fn progress_phase(progress: std.sync.Shared<BackupProgress>, phase: u64) {
+    std.sync.Shared.with(progress) { p =>
+        std.sync.Atomic.store(p.phase, phase, std.sync.Ordering.Release)
+    }
+}
+
+/// Runs a full backup with an explicit progress cell shared with the caller.
+pub fn run_backup_with_progress(
     dir: str,
     cfg: donor.model.MachineConfig,
     ident: donor.model.Identity,
     reason: str,
+    progress: std.sync.Shared<BackupProgress>,
 ) -> BackupReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { donor.store.StoreError, donor.identity.IdentityError } {
     let start_ns = std.sys.Clock.now()
     let now = std.sys.Clock.wall().ns
+    progress_begin(progress, PROGRESS_SCAN, start_ns, 0u64, 0u64)
     let report = BackupReport {}
     let st = donor.state.load(dir, cfg.machine_id)
     let dest_id = donor.config.destination_id(cfg.destination)
@@ -46,6 +118,14 @@ pub fn run_backup(
     for e in scan.errors {
         report.errors.push(e.clone())
     }
+    let cache_index = donor.state.file_index_map(st)
+    let plan_start_ns = std.sys.Clock.now()
+    let total_bytes = scan.stats.bytes
+    let total_files = scan.stats.files
+    progress_begin(progress, PROGRESS_BACKUP, plan_start_ns, total_bytes, total_files)
+    progress_wait_if_paused(progress)
+    let processed_bytes: u64 = 0u64
+    let files_done: u64 = 0u64
 
     let entries: Vec<donor.model.Entry> = Vec.with_capacity(scan.files.len())
     let new_cache: Vec<donor.state.CachedFile> = Vec.with_capacity(scan.files.len())
@@ -54,6 +134,7 @@ pub fn run_backup(
     let empty_hash = donor.chunker.hash_hex(b"")
 
     for f in scan.files {
+        progress_wait_if_paused(progress)
         let abs_root = root_paths.lookup(f.root) ?? ""
         if abs_root.is_empty() {
             report.errors.push("${f.root}: source is not configured, skipped")
@@ -103,10 +184,12 @@ pub fn run_backup(
                         hash: empty_hash.clone()
                     })
                     report.files += 1
+                    files_done += 1
+                    progress_processed(progress, processed_bytes, files_done)
                     continue
                 }
                 // Unchanged since the last backup? Reuse its chunk list without reading the file.
-                if donor.state.find_file_index(st, f.root, f.path) is .Some(ci) {
+                if cache_index.lookup("${f.root}/${f.path}") is .Some(ci) {
                     let c = st.files[ci]
                     if c.size == f.size && c.mtime_ns == f.mtime_ns && !c.hash.is_empty() {
                         entries.push(donor.model.Entry {
@@ -131,6 +214,9 @@ pub fn run_backup(
                         report.total_bytes += c.size
                         report.chunk_refs += c.chunks.len()
                         report.reused_files += 1
+                        processed_bytes += c.size
+                        files_done += 1
+                        progress_processed(progress, processed_bytes, files_done)
                         continue
                     }
                 }
@@ -138,17 +224,25 @@ pub fn run_backup(
                 let data = std.sys.Fs.read(abs) catch {
                     std.sys.IoError { .. } => {
                         report.errors.push("${f.root}/${f.path}: read failed, skipped")
+                        processed_bytes += f.size
+                        files_done += 1
+                        progress_processed(progress, processed_bytes, files_done)
                         continue
                     }
                 }
                 donor.chunker.chunk_with_options(data, cfg.backup, mut spans)
                 let refs: Vec<donor.model.ChunkRef> = Vec.with_capacity(spans.len())
                 for sp in spans {
+                    progress_wait_if_paused(progress)
                     let raw: [u8] = data[sp.off..sp.off + sp.len]
                     let h = donor.chunker.hash_hex(raw)
                     donor.upload.offer(mut up, raw, h.clone(), cfg.backup.compression, mut stored)?
                     refs.push(donor.model.ChunkRef { hash: h, size: sp.len })
+                    progress_processed(progress, processed_bytes + sp.off + sp.len, files_done)
                 }
+                processed_bytes += data.len()
+                files_done += 1
+                progress_processed(progress, processed_bytes, files_done)
                 let fhash = donor.chunker.file_hash_from_chunks(refs)
                 entries.push(donor.model.Entry {
                     root: f.root.clone()
@@ -174,6 +268,9 @@ pub fn run_backup(
             }
         }
     }
+    progress_wait_if_paused(progress)
+    progress_processed(progress, total_bytes, total_files)
+    progress_phase(progress, PROGRESS_FINALIZE)
     donor.upload.finish(mut up, dir, now)?
     report.new_chunks = up.new_chunks
     report.new_bytes = up.new_bytes
@@ -237,5 +334,55 @@ pub fn run_backup(
 
     report.snapshot_id = sid
     report.elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+    progress_phase(progress, PROGRESS_DONE)
     report
+}
+
+/// Runs a full backup. Reads state through `dir`, uploads through the provided `BlobStore`.
+pub fn run_backup(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+    reason: str,
+) -> BackupReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { donor.store.StoreError, donor.identity.IdentityError } {
+    let progress = std.sync.Shared.new<BackupProgress>(BackupProgress {})
+    defer std.sync.Shared.release(move progress)
+    run_backup_with_progress(dir, cfg, ident, reason, progress)?
+}
+
+/// Raw bytes in the configured sources that are new or changed since the last backup's scan
+/// cache (what a backup run would still have to read and account for). Never-backed-up files
+/// count in full.
+pub fn pending_bytes(cfg: donor.model.MachineConfig, dir: str) -> u64 needs { std.sys.Fs } {
+    let scan = donor.scan.scan(cfg, dir, 0)
+    pending_bytes_for_scan(cfg, dir, scan.files.view_of())
+}
+
+/// `pending_bytes` using an already-computed scan (lets the UI share one tree walk between
+/// the Backup totals and the Sync suggestion list).
+pub fn pending_bytes_for_scan(cfg: donor.model.MachineConfig, dir: str, files: [donor.scan.ScannedFile]) -> u64 needs { std.sys.Fs } {
+    let st = donor.state.load(dir, cfg.machine_id)
+    pending_bytes_for_state(st, files)
+}
+
+/// `pending_bytes` with an already-loaded state and scan, for callers that need both anyway.
+pub fn pending_bytes_for_state(st: donor.state.MachineState, files: [donor.scan.ScannedFile]) -> u64 {
+    let cache_index = donor.state.file_index_map(st)
+    let total: u64 = 0
+    for f in files {
+        if f.kind != .File {
+            continue
+        }
+        let unchanged = false
+        if cache_index.lookup("${f.root}/${f.path}") is .Some(ci) {
+            let c = st.files[ci]
+            if c.size == f.size && c.mtime_ns == f.mtime_ns && !c.hash.is_empty() {
+                unchanged = true
+            }
+        }
+        if !unchanged {
+            total += f.size
+        }
+    }
+    total
 }

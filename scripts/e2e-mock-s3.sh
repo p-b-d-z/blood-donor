@@ -13,7 +13,8 @@ run_kind() {
   KIND="$1"; shift
   D="$T/$KIND"; mkdir -p "$D/home/docs" "$D/restore"
   echo "hello $KIND" > "$D/home/docs/a.txt"
-  head -c 20000 /dev/urandom > "$D/home/blob.bin"
+  # Large enough for several chunks and more than one 16-PUT upload wave.
+  head -c 40000000 /dev/urandom > "$D/home/blob.bin"
   export DONOR_HOME="$D/state" DONOR_ACCESS_KEY=TESTACCESSKEY \
     DONOR_SECRET_KEY=TESTSECRETKEY0123456789abcdef DONOR_STS_ENDPOINT=http://127.0.0.1:19001
   "$CLI" init --name "box-$KIND" --source "$D/home" --dest-kind "$KIND" \

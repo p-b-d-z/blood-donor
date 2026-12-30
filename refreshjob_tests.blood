@@ -1,0 +1,214 @@
+namespace donor.refreshjob_tests
+
+test "startup refresh computes dashboard data and round-trips through its result file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-refreshjob")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Documents"))?
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.Fs.make_dir_all(bucket.clone())?
+        std.sys.Fs.write(std.path.join(home, "Documents/a.txt"), std.bytes.of_str("hello"))?
+        let ident = donor.identity.create(data.clone(), "ui")?
+        let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: "ui", onboarded: true }
+        let _ = donor.config.add_source(mut cfg, home.clone())
+        cfg.destination = donor.model.Destination { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
+        let res = donor.refreshjob.compute(data.clone(), cfg, ident, 7u64)
+        assert res.token == 7u64
+        assert res.snapshots_ok && res.snapshots.len() == 0u64
+        assert res.pending_bytes == 5u64
+        assert res.cloud_ok && res.cloud_bytes == 0u64
+        let path = donor.refreshjob.result_path(data.clone())
+        assert donor.refreshjob.write(path.clone(), res)
+        let read = donor.refreshjob.read(path) ?? {
+            assert false
+            return
+        }
+        assert read.token == 7u64 && read.pending_bytes == 5u64 && read.snapshots_ok && read.cloud_ok
+    }
+}
+
+test "dashboard cache persists protected and pending sizes across launches" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-refresh-cache")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Documents"))?
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.Fs.make_dir_all(bucket.clone())?
+        std.sys.Fs.write(std.path.join(home, "Documents/a.txt"), std.bytes.of_str("hello"))?
+        let ident = donor.identity.create(data.clone(), "ui")?
+        let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: "ui", onboarded: true }
+        let _ = donor.config.add_source(mut cfg, home.clone())
+        cfg.destination = donor.model.Destination { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
+        donor.config.save(data.clone(), cfg.clone())?
+        let res = donor.refreshjob.compute(data.clone(), cfg.clone(), ident.clone(), 11u64)
+        assert res.pending_bytes == 5u64 && res.cloud_ok && res.cloud_bytes == 0u64
+        assert donor.refreshjob.read_cache(data.clone(), cfg.clone()) is .Some(_)
+        let app = donor.ui_app.init_app_at(data.clone())
+        assert app.pending_bytes == 5u64 && app.backup_sizes_fresh && !app.startup_refreshing
+        // A new file on disk does not force a rescan while the cached dashboard is reused.
+        std.sys.Fs.write(std.path.join(home, "Documents/b.txt"), std.bytes.of_str("later"))?
+        let app2 = donor.ui_app.init_app_at(data.clone())
+        assert app2.pending_bytes == 5u64 && app2.backup_sizes_fresh
+        // Changing the config invalidates the cached values.
+        cfg.name = "changed".clone()
+        donor.config.save(data.clone(), cfg.clone())?
+        let app3 = donor.ui_app.init_app_at(data.clone())
+        assert app3.pending_bytes == 0u64 && !app3.backup_sizes_fresh
+    }
+}
+
+test "runtime auto-reattaches an in-progress backup on startup refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-refresh-resume")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let cfg = donor.model.MachineConfig {
+            machine_id: "m_resume"
+            name: "resume"
+            onboarded: true
+            mode: .Backup
+            backup_source: true
+        }
+        let app = donor.ui_app.App {
+            data_dir: data.clone()
+            cfg
+            ident: donor.model.Identity { machine_id: "m_resume", name: "resume" }
+        }
+        let rt = donor.ui_app.Runtime { app }
+        donor.jobfile.write_progress(donor.jobfile.progress_path(data.clone()), donor.jobfile.ProgressFile {
+            pid: std.os.current_pid()
+            phase: donor.backup.PROGRESS_BACKUP
+            processed_bytes: 10u64
+            total_bytes: 20u64
+            files_done: 1u64
+            files_total: 2u64
+            started_ns: 1u64
+        })
+        let cmds = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt, .StartupRefresh, mut cmds)
+        assert rt.backup_pid == std.os.current_pid()
+        assert rt.app.backup_live.running && rt.app.backup_live.phase == donor.backup.PROGRESS_BACKUP
+        assert cmds.len() >= 1u64
+    }
+}
+
+test "runtime applies a matching background refresh result" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-refresh")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let cfg = donor.model.MachineConfig {
+            machine_id: "m_async"
+            name: "async"
+            onboarded: true
+            mode: .Backup
+            backup_source: true
+        }
+        let app = donor.ui_app.App {
+            data_dir: data.clone()
+            cfg
+            ident: donor.model.Identity { machine_id: "m_async", name: "async" }
+        }
+        let rt = donor.ui_app.Runtime {
+            app
+            refresh_token: 42u64
+            refresh_result_path: donor.refreshjob.result_path(data.clone())
+        }
+        rt.app.startup_refreshing = true
+        rt.refresh_cfg = std.json.encode(rt.app.cfg)
+        let res = donor.refreshjob.StartupRefreshResult {
+            token: 42u64
+            snapshots_ok: true
+            snapshots: [
+                donor.dispatch.MachineEntry {
+                    machine_id: "m_async"
+                    name: "async"
+                    ed25519_pub: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+                    is_self: true
+                    signature_ok: true
+                    trusted: true
+                    snapshots: [donor.model.SnapshotInfo { id: "s_1", files: 1u64, total_bytes: 5u64, reason: "manual" }]
+                    in_store: true
+                }
+            ]
+            pending_bytes: 123u64
+            cloud_ok: true
+            cloud_bytes: 456u64
+            conflict_keys: ["home/Documents/a.txt"]
+        }
+        assert donor.refreshjob.write(rt.refresh_result_path.clone(), res)
+        let cmds = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt, .StartupRefreshTick, mut cmds)
+        assert rt.app.snapshots.len() == 1u64
+        assert rt.app.selected_machine == "m_async" && rt.app.selected_snapshot == "s_1"
+        assert rt.app.pending_bytes == 123u64 && rt.app.cloud_bytes == 456u64
+        assert rt.app.conflict_count == 1u64 && rt.app.sync_conflict_keys[0] == "home/Documents/a.txt"
+        assert rt.app.backup_sizes_fresh && !rt.app.startup_refreshing && !rt.app.sync_scan_fresh && !rt.app.sync_rows_fresh
+        assert cmds.is_empty()
+        assert rt.refresh_result_path.is_empty() && rt.refresh_token == 0u64
+    }
+}
+
+test "backup page draws its loading state while startup refresh is running" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-loading")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let app = donor.ui_app.App { data_dir: t.path() }
+        app.cfg = donor.model.MachineConfig { machine_id: "m_loading", name: "loading", onboarded: true }
+        app.startup_refreshing = true
+        let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, { s, mut v => donor.ui_draw.draw_app(s, mut v) })
+        assert true
+    }
+}
+
+test "runtime discards a background refresh result after the config changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-refresh-stale")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let cfg = donor.model.MachineConfig {
+            machine_id: "m_stale"
+            name: "before"
+            onboarded: true
+            mode: .Backup
+            backup_source: true
+        }
+        let app = donor.ui_app.App {
+            data_dir: data.clone()
+            cfg
+            ident: donor.model.Identity { machine_id: "m_stale", name: "before" }
+        }
+        let rt = donor.ui_app.Runtime {
+            app
+            refresh_token: 9u64
+            refresh_result_path: donor.refreshjob.result_path(data.clone())
+        }
+        rt.refresh_cfg = std.json.encode(rt.app.cfg)
+        rt.app.startup_refreshing = true
+        rt.app.cfg.name = "edited"
+        let res = donor.refreshjob.StartupRefreshResult {
+            token: 9u64
+            snapshots_ok: true
+            pending_bytes: 999u64
+            cloud_ok: true
+            cloud_bytes: 888u64
+        }
+        assert donor.refreshjob.write(rt.refresh_result_path.clone(), res)
+        let cmds = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt, .StartupRefreshTick, mut cmds)
+        assert rt.app.pending_bytes == 0u64 && rt.app.cloud_bytes == 0u64
+        assert rt.app.snapshots.len() == 0u64 && !rt.app.backup_sizes_fresh && !rt.app.startup_refreshing
+        assert rt.refresh_result_path.is_empty()
+    }
+}

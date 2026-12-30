@@ -61,6 +61,14 @@ test "short, parse_u64, sha256, ct_eq" {
     assert !donor.util.ct_eq(b"abc", b"ab")
 }
 
+test "host_name is non-empty and trimmed" {
+    provide { std.sys.Host } {
+        let name = donor.util.host_name()
+        assert !name.is_empty()
+        assert name == name.trim()
+    }
+}
+
 test "random_hex length and data_dir override" {
     provide { std.sys.Random.Fixed } {
         let h = donor.util.random_hex(8)?

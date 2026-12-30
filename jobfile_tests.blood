@@ -1,0 +1,90 @@
+namespace donor.jobfile_tests
+
+test "progress and result files round-trip" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("donor-jobfile")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let pp = donor.jobfile.progress_path(t.path())
+        donor.jobfile.write_progress(pp, donor.jobfile.ProgressFile {
+            pid: 4321u32
+            phase: 1u64
+            processed_bytes: 123456u64
+            total_bytes: 654321u64
+            files_done: 7u64
+            files_total: 9u64
+            started_ns: 987654321u64
+            paused: true
+        })
+        let p = donor.jobfile.read_progress(pp) ?? donor.jobfile.ProgressFile { phase: 99u64 }
+        assert p.pid == 4321u32
+        assert p.phase == 1u64
+        assert p.processed_bytes == 123456u64
+        assert p.total_bytes == 654321u64
+        assert p.files_done == 7u64
+        assert p.files_total == 9u64
+        assert p.started_ns == 987654321u64
+        assert p.paused
+
+        let rp = donor.jobfile.result_path(t.path())
+        donor.jobfile.write_result(rp, donor.jobfile.JobResult {
+            ok: true
+            snapshot_id: "s_test"
+            files: 3u64
+            dirs: 2u64
+            symlinks: 1u64
+            total_bytes: 4096u64
+            chunk_refs: 5u64
+            new_chunks: 4u64
+            new_bytes: 1024u64
+            dedup_chunks: 1u64
+            compressed_chunks: 3u64
+            raw_chunks: 1u64
+            reused_files: 2u64
+            elapsed_ms: 77u64
+            errors: ["one warning".clone(), "another".clone()]
+        })
+        let r = donor.jobfile.read_result(rp) ?? donor.jobfile.JobResult { elapsed_ms: 0u64 }
+        assert r.ok
+        assert r.snapshot_id == "s_test"
+        assert r.files == 3u64 && r.dirs == 2u64 && r.symlinks == 1u64
+        assert r.total_bytes == 4096u64
+        assert r.chunk_refs == 5u64 && r.new_chunks == 4u64 && r.new_bytes == 1024u64
+        assert r.dedup_chunks == 1u64 && r.compressed_chunks == 3u64 && r.raw_chunks == 1u64
+        assert r.reused_files == 2u64 && r.elapsed_ms == 77u64
+        assert r.errors.len() == 2u64 && r.errors[0] == "one warning" && r.errors[1] == "another"
+        let cp = donor.jobfile.control_path(t.path())
+        assert !donor.jobfile.read_paused(cp.clone())
+        donor.jobfile.write_paused(cp.clone(), true)
+        assert donor.jobfile.read_paused(cp.clone())
+        donor.jobfile.write_paused(cp.clone(), false)
+        assert !donor.jobfile.read_paused(cp)
+        let rep = donor.jobfile.report_from_result(r)
+        assert rep.snapshot_id == "s_test" && rep.files == 3u64 && rep.elapsed_ms == 77u64
+    }
+}
+
+test "in-progress backup detection tracks progress, result and done states" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("donor-jobfile-progress")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        assert !donor.jobfile.backup_in_progress(dir.clone())
+        donor.jobfile.write_progress(donor.jobfile.progress_path(dir.clone()), donor.jobfile.ProgressFile { pid: 12u32, phase: donor.backup.PROGRESS_BACKUP, started_ns: 1u64 })
+        assert donor.jobfile.backup_in_progress(dir.clone())
+        donor.jobfile.write_result(donor.jobfile.result_path(dir.clone()), donor.jobfile.JobResult { ok: true })
+        assert !donor.jobfile.backup_in_progress(dir.clone())
+        donor.jobfile.clear_job(dir.clone())
+        assert !donor.jobfile.backup_in_progress(dir.clone())
+        donor.jobfile.write_progress(donor.jobfile.progress_path(dir.clone()), donor.jobfile.ProgressFile { pid: 12u32, phase: donor.backup.PROGRESS_DONE, started_ns: 1u64 })
+        assert !donor.jobfile.backup_in_progress(dir)
+    }
+}
+
+test "missing status files return None" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("donor-jobfile-missing")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        assert donor.jobfile.read_progress(t.join("absent-progress")?) is .None
+        assert donor.jobfile.read_result(t.join("absent-result")?) is .None
+    }
+}

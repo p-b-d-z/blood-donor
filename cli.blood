@@ -249,7 +249,7 @@ fn fmt_time_ns(ns: i64) -> str {
 
 fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std.sys.Process } {
     let dir = donor.util.data_dir()
-    let name = flag(a, "name") ?? "machine"
+    let name = flag(a, "name") ?? donor.util.host_name()
     let ident = donor.identity.load_or_create(dir, name) catch {
         _ => {
             err("cannot create the machine identity")
@@ -379,7 +379,95 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
     0
 }
 
-fn cmd_backup() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+struct ProgressWriterArgs {
+    pub path: str = ""
+    pub control_file: str = ""
+    pub progress: std.sync.Shared<donor.backup.BackupProgress>
+    pub done: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+fn progress_writer(move args: ProgressWriterArgs) needs { std.sys.Fs, std.tasks.Tasks } {
+    let ProgressWriterArgs { path, control_file, progress, done } = move args
+    let stopped = false
+    while !stopped {
+        if !control_file.is_empty() {
+            let paused = donor.jobfile.read_paused(control_file.clone())
+            donor.backup.set_progress_paused(progress, paused)
+        }
+        let snap = donor.jobfile.snapshot_progress(progress)
+        if snap.started_ns != 0u64 {
+            snap.pid = std.os.current_pid()
+            donor.jobfile.write_progress(path.clone(), snap)
+        }
+        let flag = std.sync.Shared.with(done) { d =>
+            std.sync.Atomic.load(d, std.sync.Ordering.Acquire)
+        }
+        if flag {
+            break
+        }
+        std.tasks.sleep(std.time.millis(100)) catch { _ => {} }
+    }
+    std.sync.Shared.release(move progress)
+    std.sync.Shared.release(move done)
+}
+
+fn cmd_backup_progressed(progress_file: str, result_file: str, control_file: str) -> u8 needs {
+    std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads
+} {
+    let ctx_opt = load_ctx()
+    let .Some((dir, cfg, ident)) = ctx_opt else {
+        donor.jobfile.write_result(result_file.clone(), donor.jobfile.JobResult { ok: false, message: "not set up yet" })
+        return 1
+    }
+    let progress = std.sync.Shared.new<donor.backup.BackupProgress>(donor.backup.BackupProgress {})
+    let done = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+    let writer_progress = progress.share()
+    let writer_done = done.share()
+    let wargs = ProgressWriterArgs {
+        path: progress_file.clone()
+        control_file: control_file.clone()
+        progress: writer_progress
+        done: writer_done
+    }
+    let writer = match std.sys.Thread.spawn(move wargs, progress_writer) {
+        .Ok(t) => t,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move err
+            let ProgressWriterArgs { progress: wp, done: wd, .. } = move arg
+            std.sync.Shared.release(move wp)
+            std.sync.Shared.release(move wd)
+            std.sync.Shared.release(move progress)
+            std.sync.Shared.release(move done)
+            donor.jobfile.write_result(result_file.clone(), donor.jobfile.JobResult { ok: false, message: "cannot start progress reporter" })
+            return 1
+        },
+    }
+    let env = donor.s3.capture_env()
+    let (ok, rep, msg) = donor.dispatch.backup_with_progress(dir, cfg, ident, "manual", env, progress)
+    std.sync.Shared.with(done) { d =>
+        std.sync.Atomic.store(d, true, std.sync.Ordering.Release)
+    }
+    std.sys.Thread.join(move writer)
+    let final_progress = donor.jobfile.snapshot_progress(progress)
+    if final_progress.started_ns != 0u64 {
+        final_progress.pid = std.os.current_pid()
+        donor.jobfile.write_progress(progress_file.clone(), final_progress)
+    }
+    std.sync.Shared.release(move progress)
+    std.sync.Shared.release(move done)
+    let result = donor.jobfile.result_from_report(ok, rep, msg)
+    donor.jobfile.write_result(result_file.clone(), result)
+    if ok { 0 } else { 1 }
+}
+
+fn cmd_backup(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Threads, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let progress_file = flag(a, "progress-file") ?? ""
+    let result_file = flag(a, "result-file") ?? ""
+    let control_file = flag(a, "control-file") ?? ""
+    if !progress_file.is_empty() && !result_file.is_empty() {
+        return cmd_backup_progressed(progress_file, result_file, control_file)
+    }
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     let (ok, rep, msg) = donor.dispatch.backup(dir, cfg, ident)
     if !ok {
@@ -488,6 +576,21 @@ fn cmd_machines() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http
         outln("${e.machine_id}  ${e.name}  $state  ${donor.model.key_fingerprint(e.ed25519_pub)}  snapshots=${e.snapshots.len()}")
     }
     0
+}
+
+fn cmd_startup_refresh(a: Args) -> u8 needs {
+    std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio
+} {
+    let token = donor.util.parse_u64(flag(a, "token") ?? "0") ?? 0u64
+    let .Some(result_file) = flag(a, "result-file") else { return 1 }
+    let .Some((dir, cfg, ident)) = load_ctx() else {
+        let r = donor.refreshjob.StartupRefreshResult { token, snapshots_message: "not set up yet" }
+        let _ = donor.refreshjob.write(result_file, r)
+        return 1
+    }
+    let res = donor.refreshjob.compute(dir, cfg, ident, token)
+    if donor.refreshjob.write(result_file, res) { 0 } else { 1 }
 }
 
 fn cmd_trust(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -653,7 +756,7 @@ fn cmd_kit(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
             err("recovery kit file is malformed")
             return 1
         }
-        let name = flag(a, "name") ?? "machine"
+        let name = flag(a, "name") ?? donor.util.host_name()
         let ident = donor.identity.load_or_create(dir, name) catch {
             _ => {
                 err("cannot create the local machine identity")
@@ -891,7 +994,7 @@ fn cmd_bench(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, 
     donor.benchrun.run_cli(corpus)
 }
 
-fn run(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+fn run(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Threads, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     if a.positional.is_empty() {
         usage()
         return 2
@@ -900,11 +1003,12 @@ fn run(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.H
     match cmd {
         "status" => cmd_status(),
         "init" => cmd_init(a),
-        "backup" => cmd_backup(),
+        "backup" => cmd_backup(a),
         "sync" => cmd_sync(),
         "snapshots" => cmd_snapshots(),
         "restore" => cmd_restore(a),
         "machines" => cmd_machines(),
+        "startup-refresh" => cmd_startup_refresh(a),
         "trust" => cmd_trust(a),
         "sync-enable" => cmd_sync_toggle(a, true),
         "sync-disable" => cmd_sync_toggle(a, false),
@@ -933,7 +1037,7 @@ fn run(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.H
 
 /// CLI entry point.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
         let all = std.os.args()
         let args = parse_args(all)
         run(args)

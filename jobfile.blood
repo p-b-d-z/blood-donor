@@ -1,0 +1,228 @@
+/// Small line-based status files used to report a background backup's live progress and final
+/// result from the `donor-cli` worker process back to the desktop UI.
+namespace donor.jobfile
+
+@derive(Eq, Show)
+pub struct ProgressFile {
+    /// PID of the worker that owns this progress file; lets the UI reattach after reopening.
+    pub pid: u32 = 0
+    pub phase: u64 = 0
+    pub processed_bytes: u64 = 0
+    pub total_bytes: u64 = 0
+    pub files_done: u64 = 0
+    pub files_total: u64 = 0
+    pub started_ns: u64 = 0
+    pub paused: bool = false
+}
+
+@derive(Eq, Show)
+pub struct JobResult {
+    pub ok: bool = false
+    pub message: str = ""
+    pub snapshot_id: str = ""
+    pub files: u64 = 0
+    pub dirs: u64 = 0
+    pub symlinks: u64 = 0
+    pub total_bytes: u64 = 0
+    pub chunk_refs: u64 = 0
+    pub new_chunks: u64 = 0
+    pub new_bytes: u64 = 0
+    pub dedup_chunks: u64 = 0
+    pub compressed_chunks: u64 = 0
+    pub raw_chunks: u64 = 0
+    pub reused_files: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub errors: Vec<str> = []
+}
+
+pub fn progress_path(dir: str) -> str {
+    std.path.join(dir, "backup-progress.txt")
+}
+
+pub fn result_path(dir: str) -> str {
+    std.path.join(dir, "backup-result.txt")
+}
+
+pub fn control_path(dir: str) -> str {
+    std.path.join(dir, "backup-control.txt")
+}
+
+/// True when a progress record exists for a backup that never reached DONE and has no result,
+/// so the desktop app can reattach to it or resume it after reopening.
+pub fn backup_in_progress(dir: str) -> bool needs { std.sys.Fs } {
+    let .Some(p) = read_progress(progress_path(dir)) else { return false }
+    if p.phase == donor.backup.PROGRESS_DONE {
+        return false
+    }
+    if read_result(result_path(dir)) is .Some(_) {
+        return false
+    }
+    true
+}
+
+/// Removes old progress/result files before a fresh backup worker starts.
+pub fn clear_job(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(progress_path(dir)) catch { std.sys.IoError { .. } => {} }
+    std.sys.Fs.remove(result_path(dir)) catch { std.sys.IoError { .. } => {} }
+}
+
+/// Writes the pause/resume flag polled by the backup worker.
+pub fn write_paused(path: str, paused: bool) needs { std.sys.Fs } {
+    let text = "paused=${if paused { "1" } else { "0" }}\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { _ => {} }
+}
+
+/// Whether the control file currently asks the worker to pause. Missing/unreadable means run.
+pub fn read_paused(path: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return false }
+    for raw in text.lines() {
+        if line_value(raw.trim(), "paused") is .Some(v) {
+            return v == "1"
+        }
+    }
+    false
+}
+
+fn line_value(line: str, key: str) -> Option<str> {
+    let prefix = "$key="
+    if !line.starts_with(prefix) {
+        return .None
+    }
+    let v: view str = line[prefix.len()..]
+    .Some(v.to_owned())
+}
+
+pub fn snapshot_progress(progress: std.sync.Shared<donor.backup.BackupProgress>) -> ProgressFile {
+    std.sync.Shared.with(progress) { p =>
+        ProgressFile {
+            phase: std.sync.Atomic.load(p.phase, std.sync.Ordering.Acquire)
+            processed_bytes: std.sync.Atomic.load(p.processed_bytes, std.sync.Ordering.Acquire)
+            total_bytes: std.sync.Atomic.load(p.total_bytes, std.sync.Ordering.Acquire)
+            files_done: std.sync.Atomic.load(p.files_done, std.sync.Ordering.Acquire)
+            files_total: std.sync.Atomic.load(p.files_total, std.sync.Ordering.Acquire)
+            started_ns: std.sync.Atomic.load(p.started_ns, std.sync.Ordering.Acquire)
+            paused: std.sync.Atomic.load(p.paused, std.sync.Ordering.Acquire)
+        }
+    }
+}
+
+pub fn write_progress(path: str, p: ProgressFile) needs { std.sys.Fs } {
+    let text = "pid=${p.pid}\nphase=${p.phase}\nprocessed_bytes=${p.processed_bytes}\ntotal_bytes=${p.total_bytes}\nfiles_done=${p.files_done}\nfiles_total=${p.files_total}\nstarted_ns=${p.started_ns}\npaused=${if p.paused { "1" } else { "0" }}\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { _ => {} }
+}
+
+pub fn read_progress(path: str) -> Option<ProgressFile> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let p = ProgressFile {}
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line_value(line, "pid") is .Some(v) {
+            p.pid = (donor.util.parse_u64(v) ?? p.pid.to_u64()).to_u32()
+        } else if line_value(line, "phase") is .Some(v) {
+            p.phase = donor.util.parse_u64(v) ?? p.phase
+        } else if line_value(line, "processed_bytes") is .Some(v) {
+            p.processed_bytes = donor.util.parse_u64(v) ?? p.processed_bytes
+        } else if line_value(line, "total_bytes") is .Some(v) {
+            p.total_bytes = donor.util.parse_u64(v) ?? p.total_bytes
+        } else if line_value(line, "files_done") is .Some(v) {
+            p.files_done = donor.util.parse_u64(v) ?? p.files_done
+        } else if line_value(line, "files_total") is .Some(v) {
+            p.files_total = donor.util.parse_u64(v) ?? p.files_total
+        } else if line_value(line, "started_ns") is .Some(v) {
+            p.started_ns = donor.util.parse_u64(v) ?? p.started_ns
+        } else if line_value(line, "paused") is .Some(v) {
+            p.paused = v == "1"
+        }
+    }
+    .Some(p)
+}
+
+pub fn result_from_report(ok: bool, rep: donor.backup.BackupReport, message: str) -> JobResult {
+    JobResult {
+        ok
+        message: message.clone()
+        snapshot_id: rep.snapshot_id.clone()
+        files: rep.files
+        dirs: rep.dirs
+        symlinks: rep.symlinks
+        total_bytes: rep.total_bytes
+        chunk_refs: rep.chunk_refs
+        new_chunks: rep.new_chunks
+        new_bytes: rep.new_bytes
+        dedup_chunks: rep.dedup_chunks
+        compressed_chunks: rep.compressed_chunks
+        raw_chunks: rep.raw_chunks
+        reused_files: rep.reused_files
+        elapsed_ms: rep.elapsed_ms
+        errors: rep.errors.clone()
+    }
+}
+
+pub fn report_from_result(r: JobResult) -> donor.backup.BackupReport {
+    donor.backup.BackupReport {
+        snapshot_id: r.snapshot_id.clone()
+        files: r.files
+        dirs: r.dirs
+        symlinks: r.symlinks
+        total_bytes: r.total_bytes
+        chunk_refs: r.chunk_refs
+        new_chunks: r.new_chunks
+        new_bytes: r.new_bytes
+        dedup_chunks: r.dedup_chunks
+        compressed_chunks: r.compressed_chunks
+        raw_chunks: r.raw_chunks
+        reused_files: r.reused_files
+        elapsed_ms: r.elapsed_ms
+        errors: r.errors.clone()
+    }
+}
+
+pub fn write_result(path: str, r: JobResult) needs { std.sys.Fs } {
+    let out = "ok=${if r.ok { "1" } else { "0" }}\nmessage=${r.message}\nsnapshot_id=${r.snapshot_id}\nfiles=${r.files}\ndirs=${r.dirs}\nsymlinks=${r.symlinks}\ntotal_bytes=${r.total_bytes}\nchunk_refs=${r.chunk_refs}\nnew_chunks=${r.new_chunks}\nnew_bytes=${r.new_bytes}\ndedup_chunks=${r.dedup_chunks}\ncompressed_chunks=${r.compressed_chunks}\nraw_chunks=${r.raw_chunks}\nreused_files=${r.reused_files}\nelapsed_ms=${r.elapsed_ms}\n"
+    for e in r.errors {
+        out.push("error=$e\n")
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(out)) catch { _ => {} }
+}
+
+pub fn read_result(path: str) -> Option<JobResult> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let r = JobResult {}
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line_value(line, "ok") is .Some(v) {
+            r.ok = v == "1"
+        } else if line_value(line, "message") is .Some(v) {
+            r.message = v
+        } else if line_value(line, "snapshot_id") is .Some(v) {
+            r.snapshot_id = v
+        } else if line_value(line, "files") is .Some(v) {
+            r.files = donor.util.parse_u64(v) ?? r.files
+        } else if line_value(line, "dirs") is .Some(v) {
+            r.dirs = donor.util.parse_u64(v) ?? r.dirs
+        } else if line_value(line, "symlinks") is .Some(v) {
+            r.symlinks = donor.util.parse_u64(v) ?? r.symlinks
+        } else if line_value(line, "total_bytes") is .Some(v) {
+            r.total_bytes = donor.util.parse_u64(v) ?? r.total_bytes
+        } else if line_value(line, "chunk_refs") is .Some(v) {
+            r.chunk_refs = donor.util.parse_u64(v) ?? r.chunk_refs
+        } else if line_value(line, "new_chunks") is .Some(v) {
+            r.new_chunks = donor.util.parse_u64(v) ?? r.new_chunks
+        } else if line_value(line, "new_bytes") is .Some(v) {
+            r.new_bytes = donor.util.parse_u64(v) ?? r.new_bytes
+        } else if line_value(line, "dedup_chunks") is .Some(v) {
+            r.dedup_chunks = donor.util.parse_u64(v) ?? r.dedup_chunks
+        } else if line_value(line, "compressed_chunks") is .Some(v) {
+            r.compressed_chunks = donor.util.parse_u64(v) ?? r.compressed_chunks
+        } else if line_value(line, "raw_chunks") is .Some(v) {
+            r.raw_chunks = donor.util.parse_u64(v) ?? r.raw_chunks
+        } else if line_value(line, "reused_files") is .Some(v) {
+            r.reused_files = donor.util.parse_u64(v) ?? r.reused_files
+        } else if line_value(line, "elapsed_ms") is .Some(v) {
+            r.elapsed_ms = donor.util.parse_u64(v) ?? r.elapsed_ms
+        } else if line_value(line, "error") is .Some(v) {
+            r.errors.push(v.clone())
+        }
+    }
+    .Some(r)
+}

@@ -390,19 +390,13 @@ pub fn get_creds(dir: str, name: str) -> Option<donor.model.DestinationCreds> ne
     .None
 }
 
-/// Builds a recovery kit: the passphrase envelope of the master key plus the encrypted secrets
-/// blob, the workspace machine id and the keys it trusts.
-pub fn export_recovery(
-    dir: str,
+fn build_recovery_kit(
+    doc: donor.model.VaultDoc,
     machine_id: str,
     ed25519_pub: str,
     trusted_keys: [str],
-    passphrase: str,
-) -> donor.model.RecoveryKit needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { VaultError } {
-    let master = unlock(dir)?
-    defer std.mem.volatile_zero(mut master)
-    let env = make_passphrase_envelope(master, passphrase)?
-    let doc = load_doc(dir)?
+    env: donor.model.PassphraseEnvelope,
+) -> donor.model.RecoveryKit {
     let keys = Vec.with_capacity<str>(trusted_keys.len() + 1)
     for k in trusted_keys {
         keys.push(k.clone())
@@ -422,10 +416,42 @@ pub fn export_recovery(
         machine_id: machine_id.clone()
         ed25519_pub: ed25519_pub.clone()
         trusted_keys: keys
-        passphrase: env
-        secrets_nonce: doc.secrets_nonce
-        secrets: doc.secrets
+        passphrase: env.clone()
+        secrets_nonce: doc.secrets_nonce.clone()
+        secrets: doc.secrets.clone()
     }
+}
+
+/// Builds a recovery kit: the passphrase envelope of the master key plus the encrypted secrets
+/// blob, the workspace machine id and the keys it trusts. The envelope is re-derived from
+/// `passphrase`, so exporting with a new passphrase does not change the vault's saved one.
+pub fn export_recovery(
+    dir: str,
+    machine_id: str,
+    ed25519_pub: str,
+    trusted_keys: [str],
+    passphrase: str,
+) -> donor.model.RecoveryKit needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let master = unlock(dir)?
+    defer std.mem.volatile_zero(mut master)
+    let env = make_passphrase_envelope(master, passphrase)?
+    let doc = load_doc(dir)?
+    build_recovery_kit(doc, machine_id, ed25519_pub, trusted_keys, env)
+}
+
+/// Builds a recovery kit reusing the passphrase envelope already saved in the vault.
+pub fn export_recovery_stored(
+    dir: str,
+    machine_id: str,
+    ed25519_pub: str,
+    trusted_keys: [str],
+) -> donor.model.RecoveryKit needs { std.os.Libc, std.sys.Fs } fails { VaultError } {
+    let doc = load_doc(dir)?
+    let env = match doc.passphrase {
+        .Some(e) => e,
+        .None => fail .BadPassphrase,
+    }
+    build_recovery_kit(doc, machine_id, ed25519_pub, trusted_keys, env)
 }
 
 /// Adds this machine to a workspace from a recovery kit: unwraps the master key with the

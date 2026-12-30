@@ -6,7 +6,7 @@
 /// `http.HostLookup` (e.g. `http.DnsLookup`). S3 calls add `http.Client.Reactor(...)` locally.
 namespace donor.dispatch
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct MachineEntry {
     pub machine_id: str = ""
     pub name: str = ""
@@ -16,6 +16,13 @@ pub struct MachineEntry {
     pub trusted: bool = false
     pub snapshots: Vec<donor.model.SnapshotInfo> = []
     pub in_store: bool = false
+}
+
+@derive(Eq, Show)
+pub struct BackupOutcome {
+    pub ok: bool = false
+    pub report: donor.backup.BackupReport = donor.backup.BackupReport {}
+    pub message: str = ""
 }
 
 fn store_err_text(e: donor.store.StoreError) -> str {
@@ -74,15 +81,23 @@ pub fn local_folder(dest: donor.model.Destination) -> str {
 
 /// Serializes mutating operations (backup, sync, promote, restore) against the same data dir.
 /// The daemon and manual UI/CLI runs share `.op.lock`, so state.json is never written by two
-/// operations at once. Returns `None` (and callers report an error) when the lock cannot open.
+/// operations at once. Returns `None` when the lock cannot open or another operation already
+/// holds it, so duplicate workers fail fast instead of queueing behind a running backup.
 priv fn lock_op(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
     std.sys.Fs.make_dir_all(dir) catch { _ => return .None }
-    .Some(std.sys.Fs.lock_path(std.path.join(dir, "op"), .Exclusive) catch { _ => return .None })
+    std.sys.Fs.try_lock_path(std.path.join(dir, "op"), .Exclusive) catch { _ => return .None }
 }
 
-fn backup_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, reason: str) -> (bool, donor.backup.BackupReport, str) needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let res = try { donor.backup.run_backup(dir, cfg, ident, reason)? } catch {
-        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, donor.backup.BackupReport {}, "backup failed: destination or local I/O error"),
+fn backup_tracked(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, reason: str, progress: std.sync.Shared<donor.backup.BackupProgress>) -> (bool, donor.backup.BackupReport, str) needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let res = try { donor.backup.run_backup_with_progress(dir, cfg, ident, reason, progress)? } catch {
+        donor.store.StoreError.NotFound => return (false, donor.backup.BackupReport {}, "backup failed: ${store_err_text(donor.store.StoreError.NotFound)}"),
+        donor.store.StoreError.Denied => return (false, donor.backup.BackupReport {}, "backup failed: ${store_err_text(donor.store.StoreError.Denied)}"),
+        donor.store.StoreError.Network => return (false, donor.backup.BackupReport {}, "backup failed: ${store_err_text(donor.store.StoreError.Network)}"),
+        donor.store.StoreError.Server => return (false, donor.backup.BackupReport {}, "backup failed: ${store_err_text(donor.store.StoreError.Server)}"),
+        donor.store.StoreError.BadResponse => return (false, donor.backup.BackupReport {}, "backup failed: ${store_err_text(donor.store.StoreError.BadResponse)}"),
+        donor.store.StoreError.Io => return (false, donor.backup.BackupReport {}, "backup failed: ${store_err_text(donor.store.StoreError.Io)}"),
+        donor.store.StoreError.Config => return (false, donor.backup.BackupReport {}, "backup failed: ${store_err_text(donor.store.StoreError.Config)}"),
+        donor.store.StoreError.Unsupported => return (false, donor.backup.BackupReport {}, "backup failed: ${store_err_text(donor.store.StoreError.Unsupported)}"),
         donor.identity.IdentityError.Io => return (false, donor.backup.BackupReport {}, "backup failed: cannot read the machine key"),
         donor.identity.IdentityError.Malformed => return (false, donor.backup.BackupReport {}, "backup failed: malformed machine key"),
         donor.identity.IdentityError.Keygen => return (false, donor.backup.BackupReport {}, "backup failed: key generation error"),
@@ -90,8 +105,18 @@ fn backup_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Iden
     (true, res, "")
 }
 
-/// Runs a backup against the configured destination with an explicit snapshot reason.
-pub fn backup_with_reason(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, reason: str) -> (bool, donor.backup.BackupReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+fn backup_impl(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+    reason: str,
+    env: donor.s3.EnvInputs,
+    progress: std.sync.Shared<donor.backup.BackupProgress>,
+) -> (bool, donor.backup.BackupReport, str) needs {
+    std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls
+} {
     if !donor.model.does_backups(cfg) {
         return (false, donor.backup.BackupReport {}, "this machine is not a backup source (mode/backup_source)")
     }
@@ -105,19 +130,44 @@ pub fn backup_with_reason(dir: str, cfg: donor.model.MachineConfig, ident: donor
             return (false, donor.backup.BackupReport {}, "no local folder is configured")
         }
         provide { donor.store.Dir(folder) } {
-            return backup_with(dir, cfg, ident, reason)
+            return backup_tracked(dir, cfg, ident, reason, progress)
         }
     }
     let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
     provide { http.Client.Reactor(rcfg) } {
         let creds = donor.vault.get_creds(dir, cfg.destination.name)
-        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
+        let scfg = donor.s3.resolve_config_with_env(cfg.destination, creds, donor.s3.insecure_for(cfg.destination), env) catch {
             donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.backup.BackupReport {}, "backup failed: destination configuration or credentials problem"),
         }
         provide { donor.s3.S3(scfg) } {
-            return backup_with(dir, cfg, ident, reason)
+            return backup_tracked(dir, cfg, ident, reason, progress)
         }
     }
+}
+
+/// Runs a backup against the configured destination with an explicit snapshot reason.
+pub fn backup_with_reason(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, reason: str) -> (bool, donor.backup.BackupReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    let env = donor.s3.capture_env()
+    let progress = std.sync.Shared.new<donor.backup.BackupProgress>(donor.backup.BackupProgress {})
+    defer std.sync.Shared.release(move progress)
+    backup_impl(dir, cfg, ident, reason, env, progress)
+}
+
+/// Worker-thread backup: uses only shareable host services plus environment values captured on
+/// the UI thread before spawning.
+pub fn backup_with_progress(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+    reason: str,
+    env: donor.s3.EnvInputs,
+    progress: std.sync.Shared<donor.backup.BackupProgress>,
+) -> (bool, donor.backup.BackupReport, str) needs {
+    std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls
+} {
+    backup_impl(dir, cfg, ident, reason, env, progress)
 }
 
 /// Runs a manual backup against the configured destination.
@@ -353,6 +403,40 @@ pub fn restore(
             return restore_with(dir, cfg, ident, machine_id, snapshot_id, opts)
         }
     }
+}
+
+/// Total bytes currently stored under the configured destination prefix.
+pub fn destination_used_bytes(dir: str, cfg: donor.model.MachineConfig) -> (bool, u64, str) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    if cfg.destination.kind == .LocalFolder {
+        let folder = local_folder(cfg.destination)
+        if folder.is_empty() {
+            return (false, 0, "no local folder is configured")
+        }
+        provide { donor.store.Dir(folder) } {
+            return destination_used_bytes_with()
+        }
+    }
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    provide { http.Client.Reactor(rcfg) } {
+        let creds = donor.vault.get_creds(dir, cfg.destination.name)
+        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, 0, "cannot resolve the destination configuration or credentials"),
+        }
+        provide { donor.s3.S3(scfg) } {
+            return destination_used_bytes_with()
+        }
+    }
+}
+
+fn destination_used_bytes_with() -> (bool, u64, str) needs { donor.store.BlobStore } {
+    let objs = donor.store.BlobStore.list("") catch {
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, 0, "cannot list the destination"),
+    }
+    let total: u64 = 0
+    for o in objs {
+        total += o.size
+    }
+    (true, total, "")
 }
 
 /// Tests that the configured destination is reachable with the stored credentials.

@@ -7,8 +7,20 @@ pub enum FolderTarget { Source, Destination, RestoreTarget }
 @derive(Copy, Eq)
 pub enum BrowseMode { SyncPath, Folder, ExcludeFolder, ExcludeFile }
 
+@derive(Copy, Eq)
+pub enum SettingsSection {
+    Machine
+    Automation
+    Sources
+    Exclusions
+    Destination
+    Vault
+    Recovery
+}
+
 pub enum Msg {
     Nav(u64),
+    NavSettings(SettingsSection),
     WizNext,
     WizBack,
     SourceInput(str),
@@ -31,7 +43,11 @@ pub enum Msg {
     FinishSetup,
     TestDest,
     BackupNow,
+    TrayBackupNow,
+    BackupTick,
     RefreshSnapshots,
+    StartupRefresh,
+    StartupRefreshTick,
     SyncNow,
     BrowseOpenSync,
     BrowseOpenFolder(FolderTarget),
@@ -49,6 +65,7 @@ pub enum Msg {
     SyncPromote(u64),
     SyncUnpromote(u64),
     RefreshSyncRows,
+    SyncFilter(str),
     PickMachine(u64),
     PickSnapshot(str),
     TargetInput(str),
@@ -89,6 +106,9 @@ pub enum Msg {
     StartService,
     StopService,
     NoticeTimeout(u64),
+    HideToTray,
+    ShowFromTray,
+    QuitApp,
 }
 
 @derive(Copy, Eq)
@@ -100,53 +120,77 @@ pub enum Page {
     Settings
 }
 
+/// One rasterized Blood Icon: the upright image plus pre-turned native wiggle frames.
+@derive(Copy)
+pub struct Icon {
+    pub rest: ui.ImageId = ui.ImageId.none()
+    pub frames: [ui.ImageId; 13] = [ui.ImageId.none(); 13]
+}
+
+/// The image to draw for wiggle frame `ix`; falls back to the upright icon when a frame is missing.
+pub fn Icon.frame(icon: Icon, ix: u64) -> ui.ImageId {
+    if ix < icon.frames.len {
+        let id = icon.frames[ix]
+        if !id.is_none() {
+            return id
+        }
+    }
+    icon.rest
+}
+
 /// Rasterized Blood Icons, uploaded once when the window opens.
 pub struct IconSet {
-    pub brand: ui.ImageId = ui.ImageId.none()
-    pub nav_backup: ui.ImageId = ui.ImageId.none()
-    pub nav_sync: ui.ImageId = ui.ImageId.none()
-    pub nav_restore: ui.ImageId = ui.ImageId.none()
-    pub nav_settings: ui.ImageId = ui.ImageId.none()
-    pub nav_backup_on: ui.ImageId = ui.ImageId.none()
-    pub nav_sync_on: ui.ImageId = ui.ImageId.none()
-    pub nav_restore_on: ui.ImageId = ui.ImageId.none()
-    pub nav_settings_on: ui.ImageId = ui.ImageId.none()
-    pub folder: ui.ImageId = ui.ImageId.none()
-    pub folder_open: ui.ImageId = ui.ImageId.none()
-    pub file: ui.ImageId = ui.ImageId.none()
-    pub shield: ui.ImageId = ui.ImageId.none()
-    pub key: ui.ImageId = ui.ImageId.none()
-    pub drive: ui.ImageId = ui.ImageId.none()
-    pub laptop: ui.ImageId = ui.ImageId.none()
-    pub plus: ui.ImageId = ui.ImageId.none()
-    pub save_plus: ui.ImageId = ui.ImageId.none()
-    pub save_check: ui.ImageId = ui.ImageId.none()
-    pub x: ui.ImageId = ui.ImageId.none()
-    pub play: ui.ImageId = ui.ImageId.none()
-    pub circle_play: ui.ImageId = ui.ImageId.none()
-    pub download: ui.ImageId = ui.ImageId.none()
-    pub upload: ui.ImageId = ui.ImageId.none()
-    pub lock: ui.ImageId = ui.ImageId.none()
-    pub eye: ui.ImageId = ui.ImageId.none()
-    pub eye_off: ui.ImageId = ui.ImageId.none()
-    pub alert: ui.ImageId = ui.ImageId.none()
-    pub check: ui.ImageId = ui.ImageId.none()
-    pub arrow_right: ui.ImageId = ui.ImageId.none()
-    pub arrow_left: ui.ImageId = ui.ImageId.none()
-    pub arrow_big_left: ui.ImageId = ui.ImageId.none()
-    pub arrow_big_right: ui.ImageId = ui.ImageId.none()
-    pub trash: ui.ImageId = ui.ImageId.none()
-    pub cloud: ui.ImageId = ui.ImageId.none()
-    pub server: ui.ImageId = ui.ImageId.none()
-    pub database: ui.ImageId = ui.ImageId.none()
-    pub sparkles: ui.ImageId = ui.ImageId.none()
-    pub zap: ui.ImageId = ui.ImageId.none()
-    pub refresh: ui.ImageId = ui.ImageId.none()
-    pub merge: ui.ImageId = ui.ImageId.none()
-    pub heart: ui.ImageId = ui.ImageId.none()
-    pub search: ui.ImageId = ui.ImageId.none()
-    pub arrow_up: ui.ImageId = ui.ImageId.none()
-    pub home: ui.ImageId = ui.ImageId.none()
+    pub brand: Icon = Icon {}
+    pub nav_backup: Icon = Icon {}
+    pub nav_sync: Icon = Icon {}
+    pub nav_restore: Icon = Icon {}
+    pub nav_settings: Icon = Icon {}
+    pub nav_backup_on: Icon = Icon {}
+    pub nav_sync_on: Icon = Icon {}
+    pub nav_restore_on: Icon = Icon {}
+    pub nav_settings_on: Icon = Icon {}
+    pub folder: Icon = Icon {}
+    pub folder_open: Icon = Icon {}
+    pub file: Icon = Icon {}
+    pub shield: Icon = Icon {}
+    pub timer: Icon = Icon {}
+    pub key: Icon = Icon {}
+    pub drive: Icon = Icon {}
+    pub laptop: Icon = Icon {}
+    pub plus: Icon = Icon {}
+    pub save_plus: Icon = Icon {}
+    pub save_check: Icon = Icon {}
+    pub x: Icon = Icon {}
+    pub play: Icon = Icon {}
+    pub circle_play: Icon = Icon {}
+    pub pause: Icon = Icon {}
+    pub download: Icon = Icon {}
+    pub upload: Icon = Icon {}
+    pub lock: Icon = Icon {}
+    pub eye: Icon = Icon {}
+    pub eye_off: Icon = Icon {}
+    pub alert: Icon = Icon {}
+    pub check: Icon = Icon {}
+    pub arrow_right: Icon = Icon {}
+    pub chevrons_right: Icon = Icon {}
+    pub arrow_left: Icon = Icon {}
+    pub arrow_big_left: Icon = Icon {}
+    pub arrow_big_right: Icon = Icon {}
+    pub trash: Icon = Icon {}
+    pub cloud: Icon = Icon {}
+    pub server: Icon = Icon {}
+    pub database: Icon = Icon {}
+    pub sparkles: Icon = Icon {}
+    pub zap: Icon = Icon {}
+    pub refresh: Icon = Icon {}
+    pub stop: Icon = Icon {}
+    pub merge: Icon = Icon {}
+    pub heart: Icon = Icon {}
+    pub search: Icon = Icon {}
+    pub arrow_up: Icon = Icon {}
+    pub home: Icon = Icon {}
+    pub window_minus: Icon = Icon {}
+    pub power: Icon = Icon {}
 }
 
 @derive(Eq)
@@ -156,6 +200,8 @@ pub struct BrowseEntry {
     pub path: str = ""
     pub is_dir: bool = false
     pub size: u64 = 0
+    /// Lowercased name for allocation-free filter matching.
+    pub name_lower: str = ""
 }
 
 pub struct BrowseCrumb {
@@ -172,6 +218,8 @@ pub struct SyncRow {
     pub active: bool = false
     pub conflicted: bool = false
     pub suggestion: bool = false
+    /// Lowercased full path, precomputed once so search never re-normalizes rows.
+    pub search: str = ""
 }
 
 @derive(Eq)
@@ -198,16 +246,41 @@ pub const SECRET_WRAPPED: u64 = 5
 pub const SECRET_SECRETS_NONCE: u64 = 6
 pub const SECRET_SECRETS: u64 = 7
 
+pub struct SecretSnapshot {
+    pub value: str = ""
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+}
+
 /// Owns the displayed editor state for one masked credential field.
 /// `field.value` is masked unless `shown` is explicitly enabled.
 pub struct SecretField {
     pub field: ui.TextField = ui.TextField {}
     pub shown: bool = false
+    pub undo: Vec<SecretSnapshot> = []
+    pub redo: Vec<SecretSnapshot> = []
+}
+
+/// Progress snapshot rendered by the Backup page while a background backup runs.
+@derive(Copy, Eq)
+pub struct BackupLive {
+    pub running: bool = false
+    pub paused: bool = false
+    /// `donor.backup.PROGRESS_*` values.
+    pub phase: u64 = 0
+    pub processed_bytes: u64 = 0
+    pub total_bytes: u64 = 0
+    pub files_done: u64 = 0
+    pub files_total: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub rate_bytes_s: u64 = 0
+    pub eta_secs: u64 = 0
 }
 
 pub struct App {
     pub page: Page = Page.Backup
     pub page_ix: u64 = 0
+    pub settings_section: SettingsSection = SettingsSection.Machine
     pub wizard_step: u64 = 0
     pub data_dir: str = ""
     pub cfg: donor.model.MachineConfig = donor.model.MachineConfig {}
@@ -274,13 +347,34 @@ pub struct App {
     // results
     pub snapshots: Vec<donor.dispatch.MachineEntry> = []
     pub sync_rows: Vec<SyncRow> = []
+    pub sync_filter: str = ""
+    pub sync_matches: Vec<u64> = []
+    pub sync_matches_query: str = ""
+    /// Last filesystem scan backing `sync_rows`; toggling policies rebuilds from this cache.
+    pub sync_scan_files: Vec<donor.scan.ScannedFile> = []
+    /// True while `sync_scan_files` matches the current sources and exclusions.
+    pub sync_scan_fresh: bool = false
+    pub sync_conflict_keys: Vec<str> = []
+    pub sync_conflicts_fresh: bool = false
+    pub sync_rows_fresh: bool = false
     pub backup_report: Option<donor.backup.BackupReport> = .None
+    pub backup_live: BackupLive = BackupLive {}
+    pub pending_bytes: u64 = 0
+    pub cloud_bytes: u64 = 0
+    /// True once existing bytes/pending sizes were computed for the current config.
+    pub backup_sizes_fresh: bool = false
+    /// True while the background startup refresh is still collecting dashboard data.
+    pub startup_refreshing: bool = false
+    /// True while the window is hidden in the system tray.
+    pub hidden_to_tray: bool = false
     pub sync_report: Option<donor.sync.SyncReport> = .None
     pub restore_report: Option<donor.restore.RestoreReport> = .None
     pub notice: str = ""
     pub notice_kind: u8 = 0
     pub notice_seq: u64 = 0
     pub notice_timer_seq: u64 = 0
+    // Path of a recovery kit PDF to launch in the system viewer after the current event.
+    pub pending_open: str = ""
     pub selected_machine: str = ""
     pub selected_snapshot: str = ""
     pub restore_overwrite: bool = true
@@ -298,6 +392,19 @@ pub struct App {
     pub browser_filter: str = ""
     pub browser_error: str = ""
     pub browser_entries: Vec<BrowseEntry> = []
+}
+
+/// Owns the background backup worker process state alongside the app state.
+pub struct Runtime {
+    pub app: App = App {}
+    pub backup_pid: u32 = 0
+    pub backup_progress_path: str = ""
+    pub backup_result_path: str = ""
+    pub backup_control_path: str = ""
+    pub refresh_pid: u32 = 0
+    pub refresh_result_path: str = ""
+    pub refresh_token: u64 = 0
+    pub refresh_cfg: str = ""
 }
 
 // ── small helpers ────────────────────────────────────────────────────────────
@@ -374,10 +481,23 @@ pub fn load_sched_fields(mut app: App) {
     app.f_sync_reconcile = "${donor.schedule.sync_reconcile_secs(app.cfg.schedule.sync)}"
 }
 
-pub fn refresh_daemon_view(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn load_daemon_status(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let st = donor.daemon.load_status(app.data_dir)
     app.daemon_live = st.running && donor.daemon.pid_alive(st.pid)
     app.daemon_status = st
+}
+
+/// Startup view of the daemon: reads the status file and whether the unit exists without
+/// spawning `systemctl`. The Settings page calls [[refresh_daemon_view]] for the live state.
+fn refresh_daemon_view_fast(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    load_daemon_status(mut app)
+    let unit = donor.service.unit_path()
+    let installed = std.sys.Fs.exists(unit) catch { _ => false }
+    app.service_active = if installed { "installed".clone() } else { "not installed".clone() }
+}
+
+pub fn refresh_daemon_view(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    load_daemon_status(mut app)
     let unit = donor.service.unit_path()
     let installed = std.sys.Fs.exists(unit) catch { _ => false }
     app.service_active = if installed { donor.service.active_state() } else { "not installed".clone() }
@@ -412,6 +532,7 @@ fn load_dest_fields(mut app: App) {
 }
 
 const NOTICE_TOAST_DELAY_MS: i64 = 5000i64
+const STARTUP_REFRESH_POLL_MS: i64 = 75i64
 
 fn set_notice(mut app: App, kind: u8, text: str) {
     app.notice = text.clone()
@@ -463,57 +584,102 @@ pub fn secret_display(value: str, shown: bool) -> str {
     if shown { value.clone() } else { mask_secret(value) }
 }
 
-/// Recover the real value from an edit made against its masked display.
-/// Common prefix/suffix bullets cancel out; the changed middle is the raw edit text.
-pub fn apply_secret_edit(actual: str, new_display: str) -> str {
-    let old_mask = mask_secret(actual)
-    if std.bytes.eq(old_mask, new_display) {
-        return actual.clone()
-    }
-    let old_offs = char_offsets(old_mask)
-    let new_offs = char_offsets(new_display)
-    let act_offs = char_offsets(actual)
-    let old_n = old_offs.len() - 1u64
-    let new_n = new_offs.len() - 1u64
-    let act_n = act_offs.len() - 1u64
-    let pre = 0u64
-    while pre < old_n && pre < new_n {
-        let oc = std.text.decode_char(old_mask, old_offs[pre])
-        let nc = std.text.decode_char(new_display, new_offs[pre])
-        if oc.c != nc.c { break }
-        pre += 1u64
-    }
-    let suf = 0u64
-    let old_left = old_n - pre
-    let new_left = new_n - pre
-    while suf < old_left && suf < new_left {
-        let oc = std.text.decode_char(old_mask, old_offs[old_n - 1u64 - suf])
-        let nc = std.text.decode_char(new_display, new_offs[new_n - 1u64 - suf])
-        if oc.c != nc.c { break }
-        suf += 1u64
-    }
-    let a_pre = if pre > act_n { act_n } else { pre }
-    let old_end = old_n - suf
-    let a_end = if old_end > act_n { act_n } else { old_end }
-    let prefix = actual[0..act_offs[a_pre]].clone()
-    let suffix = actual[act_offs[a_end]..].clone()
-    let inserted = new_display[new_offs[pre]..new_offs[new_n - suf]].clone()
-    let out = "$prefix$inserted$suffix"
+fn splice_str(s: str, lo: u64, hi: u64, text: str) -> str {
+    let out = ""
+    out.push(s[0..lo])
+    out.push(text)
+    out.push(s[hi..])
     out
+}
+
+fn char_at_display_byte(display: str, byte_at: u64, actual_chars: u64) -> u64 {
+    let offs = char_offsets(display)
+    let idx = char_index_at_byte(offs, byte_at)
+    if idx > actual_chars { actual_chars } else { idx }
+}
+
+fn push_secret_undo(mut st: SecretField, value: str, anchor: u64, caret: u64) {
+    st.undo.push(SecretSnapshot { value: value.clone(), anchor, caret })
+    st.redo.clear()
+}
+
+fn restore_secret_snapshot(display: str, mut st: SecretField, anchor: u64, caret: u64) {
+    st.field.set(display.clone())
+    let len = display.len
+    let a = if anchor > len { len } else { anchor }
+    let c = if caret > len { len } else { caret }
+    st.field.select(a, c)
+}
+
+fn clear_secret_history(mut st: SecretField) {
+    st.undo.clear()
+    st.redo.clear()
 }
 
 /// Apply one field edit to a secret field. Hidden fields never retain raw text or raw undo history.
 pub fn secret_apply_change(actual: str, mut st: SecretField, move change: ui.FieldChange) -> str {
-    let _ = st.field.apply_change(change)
+    if change.operation is .Undo {
+        if st.undo.is_empty() { return actual.clone() }
+        st.redo.push(SecretSnapshot { value: actual.clone(), anchor: st.field.selection.anchor, caret: st.field.selection.caret })
+        let snap = st.undo.pop() catch { _ => return actual.clone() }
+        let display = secret_display(snap.value.clone(), st.shown)
+        restore_secret_snapshot(display, mut st, snap.anchor, snap.caret)
+        return snap.value.clone()
+    }
+    if change.operation is .Redo {
+        if st.redo.is_empty() { return actual.clone() }
+        st.undo.push(SecretSnapshot { value: actual.clone(), anchor: st.field.selection.anchor, caret: st.field.selection.caret })
+        let snap = st.redo.pop() catch { _ => return actual.clone() }
+        let display = secret_display(snap.value.clone(), st.shown)
+        restore_secret_snapshot(display, mut st, snap.anchor, snap.caret)
+        return snap.value.clone()
+    }
+    let old_anchor = st.field.selection.anchor
+    let old_caret = st.field.selection.caret
+    let old_display = st.field.value.clone()
+    let action = st.field.apply_change(change.clone())
+    if action is .Pass {
+        return actual.clone()
+    }
     if st.shown {
-        return st.field.value.clone()
+        let next = st.field.value.clone()
+        if !std.bytes.eq(next, actual) {
+            push_secret_undo(mut st, actual.clone(), old_anchor, old_caret)
+        }
+        return next
+    }
+    let act_offs = char_offsets(actual)
+    let act_chars = act_offs.len() - 1u64
+    let a_idx = char_at_display_byte(old_display, change.selection.anchor, act_chars)
+    let c_idx = char_at_display_byte(old_display, change.selection.caret, act_chars)
+    let lo_idx = if a_idx < c_idx { a_idx } else { c_idx }
+    let hi_idx = if a_idx < c_idx { c_idx } else { a_idx }
+    let lo = act_offs[lo_idx]
+    let hi = act_offs[hi_idx]
+    let next = if change.operation is .Type || change.operation is .Commit || change.operation is .Paste {
+        let inserted = ui.field_single_line(change.text.clone())
+        splice_str(actual, lo, hi, inserted)
+    } else if change.operation is .Backspace || change.operation is .ForwardDelete || change.operation is .Cut {
+        if lo_idx != hi_idx {
+            splice_str(actual, lo, hi, "")
+        } else if change.operation is .Cut {
+            actual.clone()
+        } else if change.operation is .Backspace {
+            if lo_idx > 0u64 { splice_str(actual, act_offs[lo_idx - 1u64], lo, "") } else { actual.clone() }
+        } else {
+            if lo_idx < act_chars { splice_str(actual, lo, act_offs[lo_idx + 1u64], "") } else { actual.clone() }
+        }
+    } else {
+        actual.clone()
+    }
+    if !std.bytes.eq(next, actual) {
+        push_secret_undo(mut st, actual.clone(), old_anchor, old_caret)
     }
     let temp = st.field.value.clone()
-    let next = apply_secret_edit(actual, temp.clone())
     let masked = mask_secret(next.clone())
-    let old_offs = char_offsets(temp)
-    let anchor_chars = char_index_at_byte(old_offs, st.field.selection.anchor)
-    let caret_chars = char_index_at_byte(old_offs, st.field.selection.caret)
+    let temp_offs = char_offsets(temp)
+    let anchor_chars = char_index_at_byte(temp_offs, st.field.selection.anchor)
+    let caret_chars = char_index_at_byte(temp_offs, st.field.selection.caret)
     st.field.value = masked.clone()
     st.field.line.dirty = true
     st.field.unmark()
@@ -529,16 +695,19 @@ pub fn toggle_secret_field(actual: str, mut st: SecretField) {
     st.shown = !st.shown
     let display = if st.shown { actual } else { mask_secret(actual) }
     st.field.set(display)
+    clear_secret_history(mut st)
 }
 
 pub fn hide_secret_field(actual: str, mut st: SecretField) {
     st.shown = false
     st.field.set(mask_secret(actual))
+    clear_secret_history(mut st)
 }
 
 pub fn clear_secret_field(mut st: SecretField) {
     st.shown = false
     st.field.set("")
+    clear_secret_history(mut st)
 }
 
 fn hide_all_secret_fields(mut app: App) {
@@ -731,17 +900,13 @@ fn commit_destination(mut app: App) -> bool needs { std.os.Libc, std.sys.Host } 
         }
     }
     refresh_vault_flags(mut app)
+    invalidate_backup_sizes(mut app)
     persist(mut app)
 }
 
 // ── data refresh from the destination ────────────────────────────────────────
 
-fn refresh_snapshots(mut app: App) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
-    let (ok, entries, msg) = donor.dispatch.machines(app.data_dir, app.cfg, app.ident)
-    if !ok {
-        set_notice(mut app, 2, msg)
-        return
-    }
+fn apply_snapshots(mut app: App, move entries: Vec<donor.dispatch.MachineEntry>) {
     app.snapshots = entries
     // Keep the machine selection valid.
     let found = false
@@ -764,6 +929,48 @@ fn refresh_snapshots(mut app: App) needs { std.os.Libc, std.sys.Host, std.tasks.
     }
 }
 
+fn refresh_snapshots(mut app: App) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    let (ok, entries, msg) = donor.dispatch.machines(app.data_dir, app.cfg, app.ident)
+    if !ok {
+        set_notice(mut app, 2, msg)
+        return
+    }
+    apply_snapshots(mut app, entries)
+}
+
+/// Recomputes the backup dashboard's pending (local) and cloud (destination) data sizes.
+/// The local tree walk is cached for the Sync page so switching pages does not scan twice.
+fn refresh_backup_sizes(mut app: App) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    let st = donor.state.load(app.data_dir, app.cfg.machine_id)
+    let scan = donor.scan.scan(app.cfg, app.data_dir, 0)
+    app.pending_bytes = donor.backup.pending_bytes_for_state(st, scan.files.view_of())
+    apply_conflict_view(mut app, st)
+    app.sync_conflicts_fresh = true
+    app.sync_scan_files = scan.files
+    app.sync_scan_fresh = true
+    app.sync_rows_fresh = false
+    let (ok, bytes, _msg) = donor.dispatch.destination_used_bytes(app.data_dir.clone(), app.cfg.clone())
+    if ok {
+        app.cloud_bytes = bytes
+    }
+    app.backup_sizes_fresh = true
+    app.startup_refreshing = false
+    let cached = donor.refreshjob.StartupRefreshResult {
+        snapshots_ok: true
+        snapshots: app.snapshots.clone()
+        pending_bytes: app.pending_bytes
+        cloud_ok: ok || app.cloud_bytes > 0u64
+        cloud_bytes: app.cloud_bytes
+        conflict_keys: app.sync_conflict_keys.clone()
+    }
+    let _ = donor.refreshjob.save_cache(app.data_dir.clone(), app.cfg.clone(), cached)
+}
+
+/// Invalidates cached backup totals after sources, exclusions or destination change.
+fn invalidate_backup_sizes(mut app: App) {
+    app.backup_sizes_fresh = false
+}
+
 // ── sync path browser ────────────────────────────────────────────────────────
 
 pub fn browser_filter_query(filter: str) -> str {
@@ -773,6 +980,14 @@ pub fn browser_filter_query(filter: str) -> str {
 pub fn browser_name_matches(name: str, query: str) -> bool {
     if query.len() == 0u64 { return true }
     std.text.lower(name).contains(query)
+}
+
+pub fn browser_entry_matches(e: BrowseEntry, query: str) -> bool {
+    if query.len() == 0u64 { return true }
+    if !e.name_lower.is_empty() {
+        return e.name_lower.contains(query)
+    }
+    std.text.lower(e.name).contains(query)
 }
 
 pub fn browser_source_rooted(app: App) -> bool {
@@ -788,7 +1003,7 @@ pub fn browser_visible_count(app: App, query: str) -> u64 {
         return count
     }
     for e in app.browser_entries {
-        if browser_name_matches(e.name, query) { count += 1u64 }
+        if browser_entry_matches(e, query) { count += 1u64 }
     }
     count
 }
@@ -907,6 +1122,7 @@ fn sync_browser_reload(mut app: App) needs { std.sys.Fs } {
                         path: abs
                         is_dir
                         size: if is_dir { 0u64 } else { st.len }
+                        name_lower: std.text.lower(e.name.clone())
                     })
                 }
             }
@@ -971,7 +1187,7 @@ fn folder_browser_reload(mut app: App) needs { std.sys.Fs } {
             let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(abs.clone())?) } catch { std.sys.IoError { .. } => .None }
             if st_opt is .Some(st) {
                 if st.kind == .Dir {
-                    entries.push(BrowseEntry { name, rel: "", path: abs, is_dir: true, size: 0u64 })
+                    entries.push(BrowseEntry { name, rel: "", path: abs, is_dir: true, size: 0u64, name_lower: std.text.lower(e.name.clone()) })
                 }
             }
         }
@@ -1042,50 +1258,203 @@ fn sync_browser_root(mut app: App) {
     app.browser_entries = []
 }
 
-fn refresh_sync_rows(mut app: App) needs { std.sys.Host } {
-    let rows: Vec<SyncRow> = []
-    let st = donor.state.load(app.data_dir, app.cfg.machine_id)
-    app.conflict_count = st.conflicts.len()
-    let scan = donor.scan.scan(app.cfg, app.data_dir, 0)
-    // Policy rows first.
-    for k in app.cfg.sync.enabled {
-        let is_dir = true
-        let conflicted = false
-        for c in st.conflicts {
-            if c.key == k {
-                conflicted = true
+pub fn sync_search_terms(raw: str) -> Vec<str> {
+    let q = std.text.lower(raw.trim())
+    let terms: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < q.len() {
+        let c = q.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            if i > start { terms.push(q[start..i].clone()) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if q.len() > start { terms.push(q[start..q.len()].clone()) }
+    terms
+}
+
+pub fn sync_row_search_text(key: str) -> str {
+    std.text.lower(key)
+}
+
+fn sync_row_matches_terms(hay: str, terms: [str]) -> bool {
+    if hay.is_empty() {
+        return terms.len() == 0u64
+    }
+    for t in terms {
+        if !hay.contains(t) { return false }
+    }
+    true
+}
+
+/// Indices into `rows` matching every whitespace-separated term in `query` (case-insensitive,
+/// substring across the full path). Exposed for fast, testable filtering off the draw path.
+pub fn sync_filter_indices(rows: Vec<SyncRow>, query: str) -> Vec<u64> {
+    let terms = sync_search_terms(query)
+    let out: Vec<u64> = Vec.new()
+    if terms.len() == 0u64 {
+        for i in 0..rows.len() { out.push(i) }
+        return out
+    }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if !row.search.is_empty() {
+            if sync_row_matches_terms(row.search, terms.view_of()) { out.push(i) }
+        } else {
+            let hay = sync_row_search_text(row.key.clone())
+            if sync_row_matches_terms(hay, terms.view_of()) { out.push(i) }
+        }
+    }
+    out
+}
+
+fn refresh_sync_matches(mut app: App) {
+    let query = app.sync_filter.clone()
+    let terms = sync_search_terms(query.clone())
+    let out: Vec<u64> = Vec.new()
+    if terms.len() == 0u64 {
+        app.sync_matches = out
+        app.sync_matches_query = query
+        return
+    }
+    let prev = app.sync_matches_query.clone()
+    let narrower = !prev.trim().is_empty() && query.starts_with(prev)
+    if narrower {
+        for mi in 0..app.sync_matches.len() {
+            let i = app.sync_matches[mi]
+            if i < app.sync_rows.len() {
+                if app.sync_rows[i].search.is_empty() {
+                    let key = app.sync_rows[i].key.clone()
+                    app.sync_rows[i].search = sync_row_search_text(key)
+                }
+                if sync_row_matches_terms(app.sync_rows[i].search, terms.view_of()) {
+                    out.push(i)
+                }
             }
         }
+    } else {
+        for i in 0..app.sync_rows.len() {
+            if app.sync_rows[i].search.is_empty() {
+                let key = app.sync_rows[i].key.clone()
+                app.sync_rows[i].search = sync_row_search_text(key)
+            }
+            if sync_row_matches_terms(app.sync_rows[i].search, terms.view_of()) {
+                out.push(i)
+            }
+        }
+    }
+    app.sync_matches = out
+    app.sync_matches_query = query
+}
+
+/// Rebuilds policy and suggestion rows from the last filesystem scan without touching disk.
+/// Search text stays lazy so page loads do not lowercase every path unless the user searches.
+fn rebuild_sync_rows(mut app: App) {
+    let rows: Vec<SyncRow> = Vec.with_capacity(app.cfg.sync.enabled.len() + app.sync_scan_files.len())
+    let conflicts: Set<str> = Set.new()
+    for k in app.sync_conflict_keys {
+        conflicts.insert(k.clone())
+    }
+    // Policy rows first.
+    for k in app.cfg.sync.enabled {
+        let key = k.clone()
         rows.push(SyncRow {
-            key: k.clone()
-            is_dir
+            key: key.clone()
+            is_dir: true
             enabled: true
-            active: app.cfg.sync.active.contains(k)
-            conflicted
+            active: app.cfg.sync.active.contains(key)
+            conflicted: conflicts.contains(key)
             suggestion: false
+            search: ""
         })
     }
-    // Suggestions: not yet covered by any policy, at most 80 entries (folders first).
-    let added: u64 = 0
-    for f in scan.files {
-        if added >= 80 {
-            break
+    // Suggestions: every path not yet covered by a policy.
+    let has_policies = app.cfg.sync.enabled.len() > 0u64
+    for i in 0..app.sync_scan_files.len() {
+        let f = app.sync_scan_files[i]
+        if has_policies && donor.model.is_sync_enabled(app.cfg.sync.enabled, f.root, f.path) {
+            continue
         }
-        if !donor.model.is_sync_enabled(app.cfg.sync.enabled, f.root, f.path) {
-            let key = "${f.root}/${f.path}"
-            rows.push(SyncRow {
-                key
-                is_dir: f.kind == .Dir
-                size: f.size
-                enabled: false
-                active: false
-                conflicted: false
-                suggestion: true
-            })
-            added += 1
-        }
+        let key = "${f.root}/${f.path}"
+        rows.push(SyncRow {
+            key
+            is_dir: f.kind == .Dir
+            size: f.size
+            enabled: false
+            active: false
+            conflicted: false
+            suggestion: true
+            search: ""
+        })
     }
     app.sync_rows = rows
+    // Row order may have changed; never narrow against stale indices after a refresh.
+    app.sync_matches = []
+    app.sync_matches_query = ""
+    refresh_sync_matches(mut app)
+}
+
+fn apply_conflict_view(mut app: App, st: donor.state.MachineState) {
+    app.conflict_count = st.conflicts.len()
+    let conflict_keys: Vec<str> = Vec.with_capacity(st.conflicts.len())
+    for c in st.conflicts {
+        conflict_keys.push(c.key.clone())
+    }
+    app.sync_conflict_keys = conflict_keys
+}
+
+fn refresh_conflict_view(mut app: App) needs { std.sys.Host } {
+    let st = donor.state.load(app.data_dir, app.cfg.machine_id)
+    apply_conflict_view(mut app, st)
+    app.sync_conflicts_fresh = true
+}
+
+fn refresh_sync_rows(mut app: App) needs { std.sys.Host } {
+    let st = donor.state.load(app.data_dir, app.cfg.machine_id)
+    apply_conflict_view(mut app, st)
+    app.sync_conflicts_fresh = true
+    let scan = donor.scan.scan(app.cfg, app.data_dir, 0)
+    app.sync_scan_files = scan.files
+    app.sync_scan_fresh = true
+    app.sync_rows_fresh = true
+    if app.backup_sizes_fresh {
+        app.pending_bytes = donor.backup.pending_bytes_for_state(st, app.sync_scan_files.view_of())
+    }
+    rebuild_sync_rows(mut app)
+}
+
+/// Builds the Sync list on demand, reusing a scan already computed for the Backup page.
+fn ensure_sync_rows(mut app: App) needs { std.sys.Host } {
+    if app.sync_rows_fresh {
+        return
+    }
+    if app.sync_scan_fresh {
+        if !app.sync_conflicts_fresh {
+            refresh_conflict_view(mut app)
+        }
+        app.sync_rows_fresh = true
+        rebuild_sync_rows(mut app)
+    } else {
+        refresh_sync_rows(mut app)
+    }
+}
+
+/// Uses the cached scan for policy-only edits; rescans only when no list has been loaded yet.
+fn refresh_sync_rows_for_policy(mut app: App) needs { std.sys.Host } {
+    if app.sync_rows_fresh {
+        rebuild_sync_rows(mut app)
+    } else {
+        ensure_sync_rows(mut app)
+    }
+}
+
+fn invalidate_sync_rows(mut app: App) {
+    app.sync_rows_fresh = false
+    app.sync_scan_fresh = false
+    app.sync_scan_files = []
+    app.sync_conflicts_fresh = false
 }
 
 // ── message handling ─────────────────────────────────────────────────────────
@@ -1151,6 +1520,32 @@ fn manual_recovery_kit(app: App) -> Option<donor.model.RecoveryKit> {
     })
 }
 
+fn enter_settings(mut app: App, section: SettingsSection) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    clear_notice(mut app)
+    hide_all_secret_fields(mut app)
+    app.page = .Settings
+    app.page_ix = 3u64
+    app.settings_section = section
+    load_dest_fields(mut app)
+    load_sched_fields(mut app)
+    app.f_name = app.cfg.name.clone()
+    refresh_vault_flags(mut app)
+    refresh_daemon_view(mut app)
+}
+
+fn apply_backup_outcome(mut app: App, outcome: donor.dispatch.BackupOutcome) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    if !outcome.ok {
+        set_notice(mut app, 2, outcome.message)
+        return
+    }
+    let rep = outcome.report
+    let lines = "Snapshot ${donor.util.short(rep.snapshot_id, 30)} · ${rep.files} files · ${donor.util.format_bytes(rep.total_bytes)} · ${rep.new_chunks} new chunks · ${rep.elapsed_ms} ms"
+    app.backup_report = .Some(rep.clone())
+    set_notice(mut app, 1, lines)
+    refresh_snapshots(mut app)
+    refresh_backup_sizes(mut app)
+}
+
 pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     match message {
         .Nav(ix) => {
@@ -1161,10 +1556,13 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 0 => {
                     app.page = .Backup
                     refresh_snapshots(mut app)
+                    if !app.backup_sizes_fresh {
+                        refresh_backup_sizes(mut app)
+                    }
                 }
                 1 => {
                     app.page = .Sync
-                    refresh_sync_rows(mut app)
+                    ensure_sync_rows(mut app)
                     refresh_snapshots(mut app)
                 }
                 2 => {
@@ -1172,15 +1570,12 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                     refresh_snapshots(mut app)
                 }
                 _ => {
-                    app.page = .Settings
-                    load_dest_fields(mut app)
-                    load_sched_fields(mut app)
-                    app.f_name = app.cfg.name.clone()
-                    refresh_vault_flags(mut app)
-                    refresh_daemon_view(mut app)
+                    let section = app.settings_section
+                    enter_settings(mut app, section)
                 }
             }
         }
+        .NavSettings(section) => enter_settings(mut app, section),
         .WizNext => {
             if app.wizard_step < 3 {
                 app.wizard_step += 1
@@ -1219,6 +1614,8 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             if donor.config.add_source(mut app.cfg, expanded) is .Some(_) {
                 app.src_input = ""
                 app.has_preview = false
+                invalidate_backup_sizes(mut app)
+                invalidate_sync_rows(mut app)
                 let _ = persist(mut app)
                 set_notice(mut app, 1, "Source added: $path")
             } else {
@@ -1230,6 +1627,8 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 let label = app.cfg.sources[i].label.clone()
                 donor.config.remove_source(mut app.cfg, label)
                 app.has_preview = false
+                invalidate_backup_sizes(mut app)
+                invalidate_sync_rows(mut app)
                 let _ = persist(mut app)
             }
         }
@@ -1254,12 +1653,16 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             app.cfg.exclusions = next
             app.excl_input = ""
             app.has_preview = false
+            invalidate_backup_sizes(mut app)
+            invalidate_sync_rows(mut app)
             let _ = persist(mut app)
         }
         .ExclToggle(i) => {
             if i < app.cfg.exclusions.len() {
                 app.cfg.exclusions[i].enabled = !app.cfg.exclusions[i].enabled
                 app.has_preview = false
+                invalidate_backup_sizes(mut app)
+                invalidate_sync_rows(mut app)
                 let _ = persist(mut app)
             }
         }
@@ -1275,6 +1678,8 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 }
                 app.cfg.exclusions = kept
                 app.has_preview = false
+                invalidate_backup_sizes(mut app)
+                invalidate_sync_rows(mut app)
                 let _ = persist(mut app)
             }
         }
@@ -1384,20 +1789,33 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             clear_secret_field(mut app.sec_pass)
             hide_secret_field(app.f_access.clone(), mut app.sec_access)
             set_notice(mut app, 1, "Setup complete · ${app.cfg.machine_id}")
+            invalidate_sync_rows(mut app)
             refresh_snapshots(mut app)
+            refresh_backup_sizes(mut app)
         }
+        // Synchronous fallback for direct callers/tests; the window loop intercepts this in
+        // `runtime_handle` and runs it on a worker thread with live progress.
         .BackupNow => {
             let (ok, rep, msg) = donor.dispatch.backup(app.data_dir, app.cfg, app.ident)
-            if !ok {
-                set_notice(mut app, 2, msg)
-                return
-            }
-            let lines = "Snapshot ${donor.util.short(rep.snapshot_id, 30)} · ${rep.files} files · ${donor.util.format_bytes(rep.total_bytes)} · ${rep.new_chunks} new chunks · ${rep.elapsed_ms} ms"
-            app.backup_report = .Some(rep.clone())
-            set_notice(mut app, 1, lines)
-            refresh_snapshots(mut app)
+            apply_backup_outcome(mut app, donor.dispatch.BackupOutcome { ok, report: rep, message: msg })
         }
-        .RefreshSnapshots => refresh_snapshots(mut app),
+        .TrayBackupNow => handle(mut app, .BackupNow),
+        .BackupTick => {}
+        .RefreshSnapshots => {
+            refresh_snapshots(mut app)
+            if app.page == .Backup {
+                refresh_backup_sizes(mut app)
+            } else {
+                invalidate_backup_sizes(mut app)
+            }
+        }
+        // Direct callers (tests/CLI-style use) refresh synchronously; the window loop intercepts
+        // these messages in `runtime_handle` and runs the work in a background worker.
+        .StartupRefresh => {
+            refresh_snapshots(mut app)
+            refresh_backup_sizes(mut app)
+        }
+        .StartupRefreshTick => {}
         .SyncNow => {
             let (ok, rep, msg) = donor.dispatch.sync(app.data_dir, app.cfg, app.ident)
             if !ok {
@@ -1408,6 +1826,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             app.sync_report = .Some(rep.clone())
             var_to_notice(mut app, rep, text)
             refresh_snapshots(mut app)
+            refresh_backup_sizes(mut app)
             refresh_sync_rows(mut app)
         }
         .BrowseOpenSync => open_sync_browser(mut app),
@@ -1486,7 +1905,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 let _ = persist(mut app)
                 set_notice(mut app, 1, "Sync enabled for ${donor.ui_draw.key_label(key)}")
                 close_browser(mut app)
-                refresh_sync_rows(mut app)
+                refresh_sync_rows_for_policy(mut app)
             } else if app.browser_mode == .ExcludeFolder {
                 let pattern = app.browser_rel.clone()
                 if pattern.is_empty() { return }
@@ -1520,7 +1939,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             donor.config.enable_sync(mut app.cfg, key.clone())
             let _ = persist(mut app)
             set_notice(mut app, 1, "Sync enabled for ${donor.ui_draw.key_label(key)}")
-            refresh_sync_rows(mut app)
+            refresh_sync_rows_for_policy(mut app)
         }
         .SyncToggle(i) => {
             if i < app.sync_rows.len() {
@@ -1533,7 +1952,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                     set_notice(mut app, 0, "Sync enabled for ${donor.ui_draw.key_label(key)}")
                 }
                 let _ = persist(mut app)
-                refresh_sync_rows(mut app)
+                refresh_sync_rows_for_policy(mut app)
             }
         }
         .SyncPromote(i) => {
@@ -1544,7 +1963,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                     donor.config.mark_active(mut app.cfg, key.clone())
                     let _ = persist(mut app)
                     set_notice(mut app, 1, "${donor.ui_draw.key_label(key)} is now active everywhere")
-                    refresh_sync_rows(mut app)
+                    refresh_sync_rows_for_policy(mut app)
                     refresh_snapshots(mut app)
                 } else {
                     set_notice(mut app, 2, msg)
@@ -1562,10 +1981,14 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 } else {
                     set_notice(mut app, 2, msg)
                 }
-                refresh_sync_rows(mut app)
+                refresh_sync_rows_for_policy(mut app)
             }
         }
         .RefreshSyncRows => refresh_sync_rows(mut app),
+        .SyncFilter(s) => {
+            app.sync_filter = s.clone()
+            refresh_sync_matches(mut app)
+        },
         .PickMachine(i) => {
             if i < app.snapshots.len() {
                 app.selected_machine = app.snapshots[i].machine_id.clone()
@@ -1653,6 +2076,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             hide_secret_field(app.f_access.clone(), mut app.sec_access)
             set_notice(mut app, 1, "Destination saved · credentials sealed in vault")
             refresh_snapshots(mut app)
+            refresh_backup_sizes(mut app)
         }
         .TestDestination => {
             let problem = validate_dest(app)
@@ -1697,15 +2121,30 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             set_notice(mut app, 1, "Recovery passphrase cleared")
         }
         .ExportKit => {
-            if app.f_pass.len() < 8 {
+            app.pending_open = ""
+            if app.f_pass.len() > 0 && app.f_pass.len() < 8 {
+                set_notice(mut app, 2, "Passphrase must be 8+ characters")
+                return
+            }
+            let kit_opt: Option<donor.model.RecoveryKit> = if app.f_pass.len() >= 8 {
+                try {
+                    .Some(donor.vault.export_recovery(app.data_dir, app.cfg.machine_id, app.ident.ed25519_pub, app.cfg.trusted_keys, app.f_pass)?)
+                } catch {
+                    _ => .None
+                }
+            } else if app.has_passphrase {
+                try {
+                    .Some(donor.vault.export_recovery_stored(app.data_dir, app.cfg.machine_id, app.ident.ed25519_pub, app.cfg.trusted_keys)?)
+                } catch {
+                    _ => .None
+                }
+            } else {
                 set_notice(mut app, 2, "Enter an 8+ character passphrase first")
                 return
             }
-            let kit = donor.vault.export_recovery(app.data_dir, app.cfg.machine_id, app.ident.ed25519_pub, app.cfg.trusted_keys, app.f_pass) catch {
-                _ => {
-                    set_notice(mut app, 2, "Cannot export kit (vault missing or locked)")
-                    return
-                }
+            let .Some(kit) = kit_opt else {
+                set_notice(mut app, 2, "Cannot export kit (vault missing or locked)")
+                return
             }
             let pdf = donor.kitpdf.render(kit, app.data_dir)
             if pdf.is_empty() {
@@ -1722,6 +2161,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             let _ = donor.secure.restrict_private(path)
             app.f_pass = ""
             clear_secret_field(mut app.sec_pass)
+            app.pending_open = path.clone()
             set_notice(mut app, 1, "Kit written to $path · keep it and its passphrase apart")
         }
         .RecoveryOpen => {
@@ -1800,6 +2240,8 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             if !persist(mut app) {
                 return
             }
+            invalidate_backup_sizes(mut app)
+            invalidate_sync_rows(mut app)
             refresh_vault_flags(mut app)
             app.recovery_open = false
             app.recovery_manual = false
@@ -1912,7 +2354,375 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 clear_notice(mut app)
             }
         }
+        .HideToTray => app.hidden_to_tray = true,
+        .ShowFromTray => app.hidden_to_tray = false,
+        .QuitApp => {}
     }
+}
+
+/// Short live status line shown at the top of the system tray menu.
+pub fn tray_status(app: App) -> str {
+    let live = app.backup_live
+    if live.running {
+        if live.paused {
+            return "Backup paused"
+        }
+        match live.phase {
+            donor.backup.PROGRESS_SCAN => return "Backup in progress... scanning",
+            donor.backup.PROGRESS_FINALIZE => return "Backup in progress... signing",
+            donor.backup.PROGRESS_DONE => return "Backup in progress... finishing",
+            _ => {}
+        }
+        if live.total_bytes > 0 {
+            let pct = (backup_progress_fraction(live).to_f64() * 100.0 + 0.5).to_u64()
+            return "Backup in progress... ${pct}%"
+        }
+        return "Backup in progress..."
+    }
+    if app.startup_refreshing {
+        return "Refreshing..."
+    }
+    "Ready"
+}
+
+/// Opens a freshly exported recovery kit in the desktop's default PDF viewer. Called once per
+/// event by the window loop so tests of `handle` never launch external processes.
+pub fn flush_pending_open(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if app.pending_open.is_empty() {
+        return
+    }
+    let path = app.pending_open.clone()
+    app.pending_open = ""
+    if donor.kitpdf.open_in_viewer(path.clone()) {
+        set_notice(mut app, 1, "Recovery kit saved to $path · keep it and its passphrase apart")
+    } else {
+        set_notice(mut app, 1, "Recovery kit written to $path · open it to view or print; keep it and its passphrase apart")
+    }
+}
+
+fn read_backup_live(p: donor.jobfile.ProgressFile, now_ns: u64) -> BackupLive {
+    let elapsed_ns = if now_ns > p.started_ns { now_ns - p.started_ns } else { 0u64 }
+    let elapsed_ms = elapsed_ns / 1_000_000u64
+    let rate_f: f64 = if elapsed_ns > 0 && p.processed_bytes > 0 {
+        p.processed_bytes.to_f64() * 1_000_000_000.0 / elapsed_ns.to_f64()
+    } else {
+        0.0
+    }
+    let capped_rate = std.num.min<f64>(rate_f, 1.0e15)
+    let rate_bytes_s = capped_rate.to_u64()
+    let remaining = if p.total_bytes > p.processed_bytes { p.total_bytes - p.processed_bytes } else { 0u64 }
+    let eta_f: f64 = if p.phase == donor.backup.PROGRESS_BACKUP && rate_f > 0.0 && remaining > 0 {
+        remaining.to_f64() / rate_f
+    } else {
+        0.0
+    }
+    let eta_secs = if eta_f > 0.0 && eta_f < 1.0 {
+        1u64
+    } else {
+        std.num.min<f64>(eta_f + 0.5, 9_999_999_999.0).to_u64()
+    }
+    BackupLive {
+        running: true
+        paused: p.paused
+        phase: p.phase
+        processed_bytes: p.processed_bytes
+        total_bytes: p.total_bytes
+        files_done: p.files_done
+        files_total: p.files_total
+        elapsed_ms
+        rate_bytes_s
+        eta_secs
+    }
+}
+
+/// Fraction shown by the Backup progress bar.
+pub fn backup_progress_fraction(live: BackupLive) -> f32 {
+    if live.phase >= donor.backup.PROGRESS_FINALIZE {
+        return 1.0
+    }
+    if live.total_bytes == 0 {
+        return 0.0
+    }
+    let frac = live.processed_bytes.to_f64() / live.total_bytes.to_f64()
+    if frac <= 0.0 {
+        0.0
+    } else if frac >= 1.0 {
+        1.0
+    } else {
+        frac.to_f32()
+    }
+}
+
+/// Reattaches to a detached worker already backing up this data directory (for example after
+/// the window was closed and reopened while the worker kept running).
+fn adopt_existing_backup(mut rt: Runtime) -> bool needs {
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    let progress_path = donor.jobfile.progress_path(rt.app.data_dir.clone())
+    let .Some(p) = donor.jobfile.read_progress(progress_path.clone()) else {
+        return false
+    }
+    if p.pid == 0u32 || p.phase == donor.backup.PROGRESS_DONE || !worker_alive(p.pid) {
+        return false
+    }
+    if donor.jobfile.read_result(donor.jobfile.result_path(rt.app.data_dir.clone())) is .Some(_) {
+        return false
+    }
+    rt.backup_pid = p.pid
+    rt.backup_progress_path = progress_path
+    rt.backup_result_path = donor.jobfile.result_path(rt.app.data_dir.clone())
+    rt.backup_control_path = donor.jobfile.control_path(rt.app.data_dir.clone())
+    rt.app.backup_live = read_backup_live(p, std.sys.Clock.now())
+    if !rt.backup_control_path.is_empty() {
+        rt.app.backup_live.paused = donor.jobfile.read_paused(rt.backup_control_path.clone())
+    }
+    true
+}
+
+/// Reattaches to an in-progress backup worker after the app reopens, or starts a fresh backup
+/// when an interrupted run left a progress record behind but no live worker.
+fn resume_interrupted_backup(mut rt: Runtime) -> bool needs {
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
+    std.tasks.Tasks, http.HostLookup, tls.Tls
+} {
+    if rt.backup_pid != 0 || !rt.app.cfg.onboarded {
+        return false
+    }
+    if !donor.jobfile.backup_in_progress(rt.app.data_dir.clone()) {
+        return false
+    }
+    if adopt_existing_backup(mut rt) {
+        return true
+    }
+    if !donor.model.does_backups(rt.app.cfg) {
+        return false
+    }
+    start_backup_job(mut rt)
+}
+
+fn start_backup_job(mut rt: Runtime) -> bool needs {
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
+    std.tasks.Tasks, http.HostLookup, tls.Tls
+} {
+    if !donor.model.does_backups(rt.app.cfg) {
+        set_notice(mut rt.app, 2, "Backups are off in ${donor.ui_draw.mode_title(rt.app.cfg)} mode. Switch mode below to enable.")
+        return false
+    }
+    let cli = donor.service.resolve_cli_exe()
+    let self_path = std.sys.Process.self_path() catch { _ => "" }
+    if cli.is_empty() || cli == self_path {
+        set_notice(mut rt.app, 2, "Cannot locate donor-cli; set DONOR_CLI to its path")
+        return false
+    }
+    let progress_path = donor.jobfile.progress_path(rt.app.data_dir.clone())
+    let result_path = donor.jobfile.result_path(rt.app.data_dir.clone())
+    let control_path = donor.jobfile.control_path(rt.app.data_dir.clone())
+    donor.jobfile.clear_job(rt.app.data_dir.clone())
+    donor.jobfile.write_paused(control_path.clone(), false)
+    let cmd = std.sys.command(cli)
+    std.sys.arg(mut cmd, "backup".clone())
+    std.sys.arg(mut cmd, "--progress-file".clone())
+    std.sys.arg(mut cmd, progress_path.clone())
+    std.sys.arg(mut cmd, "--result-file".clone())
+    std.sys.arg(mut cmd, result_path.clone())
+    std.sys.arg(mut cmd, "--control-file".clone())
+    std.sys.arg(mut cmd, control_path.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { _ => {
+        set_notice(mut rt.app, 2, "Cannot start backup worker")
+        return false
+    } }
+    match child.detach() {
+        .Ok(pid) => {
+            rt.backup_pid = pid
+            rt.backup_progress_path = progress_path.clone()
+            rt.backup_result_path = result_path.clone()
+            rt.backup_control_path = control_path.clone()
+            // Persist the job immediately so closing/reopening the app can find and resume it
+            // even if the worker is interrupted before reporting its first progress tick.
+            donor.jobfile.write_progress(progress_path.clone(), donor.jobfile.ProgressFile {
+                pid
+                phase: donor.backup.PROGRESS_SCAN
+                started_ns: std.sys.Clock.now()
+            })
+            rt.app.backup_live = BackupLive { running: true }
+            true
+        },
+        .Err(err) => {
+            let std.sys.IoDetachError { child: c, error: _ } = move err
+            c.abort()
+            set_notice(mut rt.app, 2, "Cannot start backup worker")
+            false
+        },
+    }
+}
+
+/// True while the worker is alive; Linux zombies are reported as exited even before reaping.
+fn worker_alive(pid: u32) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if pid == 0 || !donor.daemon.pid_alive(pid) {
+        return false
+    }
+    let stat_path = "/proc/${pid}/stat"
+    let text = std.sys.Fs.read_text(stat_path) catch { _ => return true }
+    let i = text.len()
+    let close = 0u64
+    let found = false
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == ')' {
+            close = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        return true
+    }
+    let state_ix = close + 2u64
+    if state_ix >= text.len() {
+        return true
+    }
+    let state = text.byte(state_ix)
+    !(state == 'Z' || state == 'X')
+}
+
+/// Polls the background backup worker once. Returns `true` while it is still running.
+fn poll_backup_job(mut rt: Runtime) -> bool needs {
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Process,
+    std.tasks.Tasks, http.HostLookup, tls.Tls
+} {
+    if rt.backup_pid == 0 {
+        rt.app.backup_live = BackupLive {}
+        return false
+    }
+    if donor.jobfile.read_progress(rt.backup_progress_path.clone()) is .Some(p) {
+        let live = read_backup_live(p, std.sys.Clock.now())
+        if !rt.backup_control_path.is_empty() {
+            // Follow the UI's requested state immediately instead of waiting for the worker tick.
+            live.paused = donor.jobfile.read_paused(rt.backup_control_path.clone())
+        }
+        rt.app.backup_live = live
+    }
+    if donor.jobfile.read_result(rt.backup_result_path.clone()) is .Some(res) {
+        let outcome = donor.dispatch.BackupOutcome {
+            ok: res.ok
+            report: donor.jobfile.report_from_result(res)
+            message: res.message.clone()
+        }
+        rt.app.backup_live = BackupLive {}
+        rt.backup_pid = 0
+        rt.backup_progress_path = ""
+        rt.backup_result_path = ""
+        rt.backup_control_path = ""
+        apply_backup_outcome(mut rt.app, outcome)
+        return false
+    }
+    if !worker_alive(rt.backup_pid) {
+        rt.app.backup_live = BackupLive {}
+        rt.backup_pid = 0
+        rt.backup_progress_path = ""
+        rt.backup_result_path = ""
+        rt.backup_control_path = ""
+        set_notice(mut rt.app, 2, "Backup worker stopped without a result")
+        return false
+    }
+    true
+}
+
+pub fn runtime_handle(mut rt: Runtime, move message: Msg, mut cmds: ui.Cmds<Msg>) needs {
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Process,
+    std.tasks.Tasks, http.HostLookup, tls.Tls
+} {
+    match move message {
+        .BackupNow => {
+            if rt.backup_pid != 0 {
+                let next_paused = !rt.app.backup_live.paused
+                let control_path = if !rt.backup_control_path.is_empty() {
+                    rt.backup_control_path.clone()
+                } else {
+                    donor.jobfile.control_path(rt.app.data_dir.clone())
+                }
+                donor.jobfile.write_paused(control_path, next_paused)
+                rt.app.backup_live.paused = next_paused
+                return
+            }
+            if adopt_existing_backup(mut rt) {
+                cmds.after(std.time.millis(100), Msg.BackupTick)
+                return
+            }
+            if start_backup_job(mut rt) {
+                cmds.after(std.time.millis(100), Msg.BackupTick)
+            }
+        },
+        .TrayBackupNow => {
+            if rt.backup_pid != 0 {
+                return
+            }
+            if adopt_existing_backup(mut rt) {
+                cmds.after(std.time.millis(100), Msg.BackupTick)
+                return
+            }
+            if start_backup_job(mut rt) {
+                cmds.after(std.time.millis(100), Msg.BackupTick)
+            }
+        },
+        .BackupTick => {
+            if poll_backup_job(mut rt) {
+                cmds.after(std.time.millis(100), Msg.BackupTick)
+            }
+        },
+        .StartupRefresh => {
+            // Reuse cached dashboard values immediately when they belong to this config.
+            if resume_interrupted_backup(mut rt) {
+                cmds.after(std.time.millis(100), Msg.BackupTick)
+            }
+            let cached = donor.refreshjob.read_cache(rt.app.data_dir.clone(), rt.app.cfg.clone())
+            if cached is .Some(res) {
+                if !rt.app.backup_sizes_fresh {
+                    apply_startup_refresh(mut rt.app, res.clone())
+                }
+                if donor.refreshjob.cache_is_fresh(res, std.sys.Clock.wall().ns) {
+                    // Cached sizes/snapshots are still fresh; avoid a redundant scan and listing.
+                    return
+                }
+            }
+            if start_startup_refresh(mut rt) {
+                cmds.after(std.time.millis(STARTUP_REFRESH_POLL_MS), Msg.StartupRefreshTick)
+            } else if rt.app.cfg.onboarded {
+                first_refresh(mut rt.app)
+            }
+        },
+        .StartupRefreshTick => {
+            if poll_startup_refresh(mut rt) {
+                cmds.after(std.time.millis(STARTUP_REFRESH_POLL_MS), Msg.StartupRefreshTick)
+            }
+        },
+        .QuitApp => cmds.quit(),
+        other => handle(mut rt.app, move other),
+    }
+}
+
+/// Resumes a paused background backup when the window closes so the detached worker can finish.
+pub fn finish_runtime(mut rt: Runtime) needs { std.sys.Fs } {
+    if rt.backup_pid != 0 && rt.app.backup_live.paused {
+        let control_path = if !rt.backup_control_path.is_empty() {
+            rt.backup_control_path.clone()
+        } else {
+            donor.jobfile.control_path(rt.app.data_dir.clone())
+        }
+        donor.jobfile.write_paused(control_path, false)
+    }
+}
+
+pub fn init_runtime() -> Runtime needs { std.os.Libc, std.sys.Host, std.sys.Process } {
+    Runtime { app: init_app() }
 }
 
 fn var_to_notice(mut app: App, rep: donor.sync.SyncReport, text: str) {
@@ -1932,16 +2742,30 @@ fn var_to_notice(mut app: App, rep: donor.sync.SyncReport, text: str) {
 
 // ── icons and fonts ──────────────────────────────────────────────────────────
 
-fn up_icon_px(mut sh: ui.Window, row: str, ink: str, side: u64) -> ui.ImageId needs { ui.WindowHost } {
+fn up_icon_px(mut sh: ui.Window, row: str, ink: str, side: u64) -> Icon needs { ui.WindowHost } {
     let px = donor.icons.rasterize(row, ink, side)
-    if px.len() == side * side * 4 {
-        sh.upload_image(px, side, side)
-    } else {
-        ui.ImageId.none()
+    if px.len() != side * side * 4 {
+        return Icon {}
     }
+    let rest = sh.upload_image(px, side, side)
+    let frames: [ui.ImageId; 13] = [ui.ImageId.none(); 13]
+    for i in 0..donor.icons.WIGGLE_FRAMES {
+        let deg = donor.icons.WIGGLE_DEGREES[i]
+        if deg == 0 {
+            frames[i] = rest
+            continue
+        }
+        let turned = donor.icons.rasterize_turned(row, ink, side, deg)
+        if turned.len() == side * side * 4 {
+            frames[i] = sh.upload_image(turned, side, side)
+        } else {
+            frames[i] = rest
+        }
+    }
+    Icon { rest, frames }
 }
 
-fn up_icon(mut sh: ui.Window, row: str, ink: str) -> ui.ImageId needs { ui.WindowHost } {
+fn up_icon(mut sh: ui.Window, row: str, ink: str) -> Icon needs { ui.WindowHost } {
     up_icon_px(mut sh, row, ink, 40)
 }
 
@@ -1962,6 +2786,7 @@ pub fn upload_icons(mut sh: ui.Window) -> IconSet needs { ui.WindowHost } {
         folder_open: up_icon(mut sh, blood_icons.art.FOLDER_OPEN, ink)
         file: up_icon(mut sh, blood_icons.art.FILE, ink)
         shield: up_icon(mut sh, blood_icons.art.SHIELD_CHECK, ink)
+        timer: up_icon(mut sh, blood_icons.art.TIMER, ink)
         key: up_icon(mut sh, blood_icons.art.KEY_ROUND, ink)
         drive: up_icon(mut sh, blood_icons.art.HARD_DRIVE, ink)
         laptop: up_icon(mut sh, blood_icons.art.LAPTOP, ink)
@@ -1970,7 +2795,8 @@ pub fn upload_icons(mut sh: ui.Window) -> IconSet needs { ui.WindowHost } {
         save_check: up_icon(mut sh, blood_icons.art.SAVE_CHECK, ink)
         x: up_icon(mut sh, blood_icons.art.X, ink)
         play: up_icon(mut sh, blood_icons.art.PLAY, ink)
-        circle_play: up_icon(mut sh, blood_icons.art.CIRCLE_PLAY, ink)
+        circle_play: up_icon_px(mut sh, blood_icons.art.CIRCLE_PLAY, ink, 96)
+        pause: up_icon_px(mut sh, blood_icons.art.CIRCLE_PAUSE, ink, 96)
         download: up_icon(mut sh, blood_icons.art.DOWNLOAD, ink)
         upload: up_icon(mut sh, blood_icons.art.UPLOAD, ink)
         lock: up_icon(mut sh, blood_icons.art.LOCK, ink)
@@ -1979,6 +2805,7 @@ pub fn upload_icons(mut sh: ui.Window) -> IconSet needs { ui.WindowHost } {
         alert: up_icon(mut sh, blood_icons.art.TRIANGLE_ALERT, ink)
         check: up_icon(mut sh, blood_icons.art.CHECK, ink)
         arrow_right: up_icon(mut sh, blood_icons.art.ARROW_RIGHT, ink)
+        chevrons_right: up_icon(mut sh, blood_icons.art.CHEVRONS_RIGHT, ink)
         arrow_left: up_icon(mut sh, blood_icons.art.ARROW_LEFT, ink)
         arrow_big_left: up_icon_px(mut sh, blood_icons.art.ARROW_BIG_LEFT_DASH, red, 96)
         arrow_big_right: up_icon_px(mut sh, blood_icons.art.ARROW_BIG_RIGHT_DASH, red, 96)
@@ -1989,11 +2816,14 @@ pub fn upload_icons(mut sh: ui.Window) -> IconSet needs { ui.WindowHost } {
         sparkles: up_icon(mut sh, blood_icons.art.SPARKLES, ink)
         zap: up_icon(mut sh, blood_icons.art.ZAP, ink)
         refresh: up_icon_px(mut sh, blood_icons.art.REFRESH_CW, ink, 96)
+        stop: up_icon(mut sh, blood_icons.art.SQUARE, ink)
         merge: up_icon(mut sh, blood_icons.art.GIT_MERGE_CONFLICT, ink)
         heart: up_icon(mut sh, blood_icons.art.HEART_PULSE, ink)
         search: up_icon(mut sh, blood_icons.art.SEARCH, ink)
         arrow_up: up_icon(mut sh, blood_icons.art.ARROW_UP, ink)
         home: up_icon(mut sh, blood_icons.art.HOUSE, ink)
+        window_minus: up_icon(mut sh, blood_icons.art.APP_WINDOW_MINUS, ink)
+        power: up_icon(mut sh, blood_icons.art.CIRCLE_POWER, ink)
     }
 }
 
@@ -2029,23 +2859,34 @@ pub fn init_app() -> App needs { std.os.Libc, std.sys.Host, std.sys.Process } {
 
 pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.Process } {
     std.sys.Fs.make_dir_all(dir.clone()) catch { _ => {} }
-    let ident = donor.identity.load_or_create(dir.clone(), "machine") catch {
-        _ => donor.model.Identity { machine_id: "m_unknown", name: "machine" }
+    let default_name = donor.util.host_name()
+    let ident = donor.identity.load_or_create(dir.clone(), default_name.clone()) catch {
+        _ => donor.model.Identity { machine_id: "m_unknown", name: default_name.clone() }
     }
     let loaded = donor.config.try_load(dir.clone())
     let first_run = loaded is .None
     let cfg0 = loaded ?? donor.config.default_config(ident.machine_id.clone(), ident.name.clone())
     cfg0.machine_id = ident.machine_id.clone()
+    // Upgrade installs that still carry the old placeholder name.
+    if cfg0.name == "machine" && default_name != "machine" {
+        cfg0.name = default_name.clone()
+        ident.name = default_name.clone()
+        donor.identity.write(dir.clone(), ident) catch { _ => {} }
+        donor.config.save(dir.clone(), cfg0) catch { _ => {} }
+    }
     let app = App { data_dir: dir.clone(), cfg: cfg0, ident }
     load_dest_fields(mut app)
     load_sched_fields(mut app)
     app.f_name = app.cfg.name.clone()
     refresh_vault_flags(mut app)
-    refresh_daemon_view(mut app)
+    refresh_daemon_view_fast(mut app)
     if app.cfg.onboarded {
         app.page = .Backup
         app.page_ix = 0
         app.selected_machine = app.cfg.machine_id.clone()
+        if donor.refreshjob.read_cache(dir.clone(), app.cfg.clone()) is .Some(cached) {
+            apply_startup_refresh(mut app, cached)
+        }
     } else {
         app.page = .Wizard
         app.wizard_step = if app.cfg.wizard_step > 3u64 { 3u64 } else { app.cfg.wizard_step }
@@ -2066,4 +2907,109 @@ pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.P
 /// Startup refresh of destination data for an already configured machine.
 pub fn first_refresh(mut app: App) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     refresh_snapshots(mut app)
+    refresh_backup_sizes(mut app)
+}
+
+/// Starts the non-blocking startup refresh worker. Returns false when no sibling `donor-cli`
+/// is available so callers can fall back to the synchronous path.
+pub fn start_startup_refresh(mut rt: Runtime) -> bool needs {
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock
+} {
+    if !rt.app.cfg.onboarded {
+        return false
+    }
+    let cli = donor.service.resolve_cli_exe()
+    let self_path = std.sys.Process.self_path() catch { _ => "" }
+    if cli.is_empty() || cli == self_path {
+        return false
+    }
+    let result_path = donor.refreshjob.result_path(rt.app.data_dir.clone())
+    std.sys.Fs.remove(result_path.clone()) catch { std.sys.IoError { .. } => {} }
+    let now = std.sys.Clock.now()
+    let token = if now == 0u64 { 1u64 } else { now }
+    let cmd = std.sys.command(cli)
+    std.sys.arg(mut cmd, "startup-refresh".clone())
+    std.sys.arg(mut cmd, "--result-file".clone())
+    std.sys.arg(mut cmd, result_path.clone())
+    std.sys.arg(mut cmd, "--token".clone())
+    std.sys.arg(mut cmd, "${token}")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { _ => return false }
+    match child.detach() {
+        .Ok(pid) => {
+            rt.refresh_pid = pid
+            rt.refresh_result_path = result_path.clone()
+            rt.refresh_token = token
+            rt.refresh_cfg = std.json.encode(rt.app.cfg)
+            rt.app.startup_refreshing = true
+            true
+        },
+        .Err(err) => {
+            let std.sys.IoDetachError { child: c, error: _ } = move err
+            c.abort()
+            false
+        },
+    }
+}
+
+fn apply_startup_refresh(mut app: App, res: donor.refreshjob.StartupRefreshResult) needs { std.sys.Fs, std.sys.Clock } {
+    if res.snapshots_ok {
+        apply_snapshots(mut app, res.snapshots.clone())
+    } else if !res.snapshots_message.is_empty() {
+        set_notice(mut app, 2, res.snapshots_message)
+    }
+    app.pending_bytes = res.pending_bytes
+    if res.cloud_ok {
+        app.cloud_bytes = res.cloud_bytes
+    }
+    let keys = res.conflict_keys.clone()
+    app.conflict_count = keys.len()
+    app.sync_conflict_keys = keys
+    app.sync_conflicts_fresh = true
+    app.backup_sizes_fresh = true
+    app.startup_refreshing = false
+    app.sync_scan_fresh = false
+    app.sync_rows_fresh = false
+    let _ = donor.refreshjob.save_cache(app.data_dir.clone(), app.cfg.clone(), res)
+}
+
+/// Polls the startup refresh worker once. Returns true while the worker is still running.
+fn poll_startup_refresh(mut rt: Runtime) -> bool needs {
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Process,
+    std.tasks.Tasks, http.HostLookup, tls.Tls
+} {
+    if rt.refresh_result_path.is_empty() {
+        return false
+    }
+    if donor.refreshjob.read(rt.refresh_result_path.clone()) is .Some(res) {
+        if res.token == rt.refresh_token {
+            let still_same = std.json.encode(rt.app.cfg) == rt.refresh_cfg
+            rt.refresh_pid = 0u32
+            rt.refresh_result_path = ""
+            rt.refresh_token = 0u64
+            rt.refresh_cfg = ""
+            rt.app.startup_refreshing = false
+            if still_same {
+                apply_startup_refresh(mut rt.app, res)
+            }
+            return false
+        }
+    }
+    if rt.refresh_pid != 0u32 && worker_alive(rt.refresh_pid) {
+        return true
+    }
+    rt.refresh_pid = 0u32
+    rt.refresh_result_path = ""
+    rt.refresh_token = 0u64
+    rt.refresh_cfg = ""
+    rt.app.startup_refreshing = false
+    set_notice(mut rt.app, 2, "Background refresh stopped before reporting (use refresh to retry)")
+    false
 }

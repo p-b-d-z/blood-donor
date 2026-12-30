@@ -2,36 +2,85 @@
 /// closure can call host services (provided here) through `donor.ui_app.handle`.
 namespace donor
 
+fn app_window_spec(visible: bool) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: 1200.0, h: 820.0 }
+            close: .Ask
+            visible
+        }
+    }
+}
+
+fn app_shell(rt: donor.ui_app.Runtime, mut sh: ui.app.Shell<ui.app.Main, donor.ui_app.Msg>) {
+    sh.window_with(ui.app.MAIN, "Blood Donor", app_window_spec(!rt.app.hidden_to_tray))
+    sh.on_close(.HideToTray)
+    sh.on_quit(.QuitApp)
+}
+
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live, HostIcons } {
-        let app = donor.ui_app.init_app()
-        let sh = ui.Window.open(1200.0, 820.0, "Blood Donor", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
-        if !sh.is_open() {
+        let rt = donor.ui_app.Runtime { app: donor.ui_app.init_app() }
+        let r = ui.app.Runner.open<ui.app.Main, donor.ui_app.Msg>()
+        defer r.close()
+        r.set_quit_policy(ui.app.QuitPolicy.Explicit)
+        r.sh.clear()
+        app_shell(rt, mut r.sh)
+        r.reconcile_windows()
+        if !r.is_open(ui.app.MAIN) {
             return 2u8
         }
-        defer sh.close()
-        let _ = HostIcons.init(ui.Window.host_handle(sh))
+        let _ = HostIcons.init(r.window_handle(ui.app.MAIN))
         defer HostIcons.shutdown()
         // Blood Mono for every face slot, when the font file is available.
-        let font = donor.ui_app.ensure_font(app.data_dir)
+        let font = donor.ui_app.ensure_font(rt.app.data_dir.clone())
         if !font.is_empty() {
             // Linux registers app fonts in slots FACE_USER and above; every text style uses FACE_USER.
-            let ok = sh.font(ui.FACE_USER, font, 0)
+            let ok = false
+            let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                let ok1 = sh.font(ui.FACE_USER, font, 0)
+                if ok1 {
+                    let _ = sh.font(ui.FACE_USER + 1u8, font, 2)
+                    ok = true
+                }
+            })
             if ok {
-                let _ = sh.font(ui.FACE_USER + 1u8, font, 2)
-                app.font_ok = true
+                rt.app.font_ok = true
             }
         }
-        app.icons = donor.ui_app.upload_icons(mut sh)
-        if app.cfg.onboarded {
-            donor.ui_app.first_refresh(mut app)
-        }
-        let scene = ui.Scene.new<donor.ui_app.Msg>(1200.0, 820.0)
-        sh.run_with(mut scene, mut app, 16u64, donor.ui_draw.draw_app, |mut s: donor.ui_app.App, move msg: donor.ui_app.Msg, move cmds: ui.Cmds<donor.ui_app.Msg>| -> ui.Cmds<donor.ui_app.Msg> {
-            donor.ui_app.handle(mut s, msg)
-            donor.ui_app.arm_notice_timer(mut s, mut cmds)
-            move cmds
+        let icons = donor.ui_app.IconSet {}
+        let _ = r.with_window(ui.app.MAIN, |mut sh| {
+            icons = donor.ui_app.upload_icons(mut sh)
         })
+        rt.app.icons = icons
+        let last_status = ""
+        if rt.app.cfg.onboarded {
+            // Kick off the dashboard refresh as a background worker and arm its poll timer before
+            // the loop starts, so the first frame paints without waiting on the network or scan.
+            let _ = r.send(mut rt, ui.app.MAIN, donor.ui_app.Msg.StartupRefresh, |mut s: donor.ui_app.Runtime, move msg: donor.ui_app.Msg, mut cmds: ui.Cmds<donor.ui_app.Msg>| {
+                donor.ui_app.runtime_handle(mut s, move msg, mut cmds)
+                donor.ui_app.flush_pending_open(mut s.app)
+                donor.ui_app.arm_notice_timer(mut s.app, mut cmds)
+            })
+        }
+        while r.next(
+            mut rt,
+            app_shell,
+            |_w: ui.app.Main, s: donor.ui_app.Runtime, mut v: ui.View<donor.ui_app.Msg>| donor.ui_draw.draw_app(s.app, mut v),
+            |mut s: donor.ui_app.Runtime, move msg: donor.ui_app.Msg, mut cmds: ui.Cmds<donor.ui_app.Msg>| {
+                donor.ui_app.runtime_handle(mut s, move msg, mut cmds)
+                donor.ui_app.flush_pending_open(mut s.app)
+                donor.ui_app.arm_notice_timer(mut s.app, mut cmds)
+            },
+        ) {
+            let status = donor.ui_app.tray_status(rt.app)
+            if status != last_status {
+                let status_bytes = std.bytes.of_str(status.clone())
+                HostIcons.set_status(status_bytes.view_of())
+                last_status = status
+            }
+        }
+        donor.ui_app.finish_runtime(mut rt)
         0u8
     }
 }
