@@ -918,6 +918,63 @@ test "draw_app renders recovery import code and manual forms" {
     }
 }
 
+test "protected and pending fluid levels split known data" {
+    let (protected, pending) = donor.ui_app.data_share(0u64, 0u64)
+    assert protected == 0.0 && pending == 0.0
+    let (protected, pending) = donor.ui_app.data_share(13u64, 117u64)
+    assert (protected - 0.10).abs() < 0.0001 && (pending - 0.90).abs() < 0.0001
+    let (protected, pending) = donor.ui_app.data_share(100u64, 0u64)
+    assert protected == 1.0 && pending == 0.0
+    let (protected, pending) = donor.ui_app.data_share(0u64, 100u64)
+    assert protected == 0.0 && pending == 1.0
+    // A live backup moves processed bytes from pending into protected without changing the total.
+    let live = donor.ui_app.BackupLive { running: true, phase: donor.backup.PROGRESS_BACKUP, processed_bytes: 30u64, total_bytes: 100u64 }
+    let (cloud, pending) = donor.ui_app.live_data_bytes(10u64, 100u64, live)
+    assert cloud == 40u64 && pending == 70u64
+    live.processed_bytes = 150u64
+    let (cloud, pending) = donor.ui_app.live_data_bytes(10u64, 100u64, live)
+    assert cloud == 110u64 && pending == 0u64
+    live.phase = donor.backup.PROGRESS_FINALIZE
+    live.processed_bytes = 50u64
+    let (cloud, pending) = donor.ui_app.live_data_bytes(10u64, 100u64, live)
+    assert cloud == 110u64 && pending == 0u64
+    live.running = false
+    let (cloud, pending) = donor.ui_app.live_data_bytes(10u64, 100u64, live)
+    assert cloud == 10u64 && pending == 100u64
+}
+
+test "fluid animation tick arms once only while the backup page is visible" {
+    let app = donor.ui_app.App {}
+    let cmds = ui.Cmds.new<donor.ui_app.Msg>()
+    donor.ui_app.arm_fluid_tick(mut app, mut cmds)
+    assert app.fluid_tick_armed && cmds.len() == 1u64
+    donor.ui_app.arm_fluid_tick(mut app, mut cmds)
+    assert cmds.len() == 1u64
+    app.fluid_tick_armed = false
+    app.page = .Sync
+    donor.ui_app.arm_fluid_tick(mut app, mut cmds)
+    assert !app.fluid_tick_armed && cmds.len() == 1u64
+    app.page = .Backup
+    app.hidden_to_tray = true
+    donor.ui_app.arm_fluid_tick(mut app, mut cmds)
+    assert !app.fluid_tick_armed && cmds.len() == 1u64
+    app.hidden_to_tray = false
+    donor.ui_app.arm_fluid_tick(mut app, mut cmds)
+    assert app.fluid_tick_armed && cmds.len() == 2u64
+    // Settled idle tanks rest; a running backup (or a level still easing) wakes the tick again.
+    app.fluid_tick_armed = false
+    app.fluid_levels_ready = true
+    app.cloud_bytes = 10u64
+    app.pending_bytes = 90u64
+    app.fluid_cloud_level = 0.1
+    app.fluid_pending_level = 0.9
+    donor.ui_app.arm_fluid_tick(mut app, mut cmds)
+    assert !app.fluid_tick_armed && cmds.len() == 2u64
+    app.backup_live.running = true
+    donor.ui_app.arm_fluid_tick(mut app, mut cmds)
+    assert app.fluid_tick_armed && cmds.len() == 3u64
+}
+
 test "backup progress bar renders while a backup is running" {
     provide { std.sys.Host, std.os.Libc } {
         let t = std.r#test.TempDir.with_prefix("donor-ui-progress-draw")?

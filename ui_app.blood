@@ -45,6 +45,7 @@ pub enum Msg {
     BackupNow,
     TrayBackupNow,
     BackupTick,
+    FluidTick,
     RefreshSnapshots,
     StartupRefresh,
     StartupRefreshTick,
@@ -158,6 +159,7 @@ pub struct IconSet {
     pub drive: Icon = Icon {}
     pub laptop: Icon = Icon {}
     pub plus: Icon = Icon {}
+    pub save: Icon = Icon {}
     pub save_plus: Icon = Icon {}
     pub save_check: Icon = Icon {}
     pub x: Icon = Icon {}
@@ -367,6 +369,12 @@ pub struct App {
     pub startup_refreshing: bool = false
     /// True while the window is hidden in the system tray.
     pub hidden_to_tray: bool = false
+    /// True while a `FluidTick` is queued to keep the backup tank waves moving.
+    pub fluid_tick_armed: bool = false
+    /// Smoothed tank levels rendered by the Backup page.
+    pub fluid_cloud_level: f32 = 0.0
+    pub fluid_pending_level: f32 = 0.0
+    pub fluid_levels_ready: bool = false
     pub sync_report: Option<donor.sync.SyncReport> = .None
     pub restore_report: Option<donor.restore.RestoreReport> = .None
     pub notice: str = ""
@@ -753,6 +761,36 @@ pub fn arm_notice_timer(mut app: App, mut cmds: ui.Cmds<Msg>) {
     }
     app.notice_timer_seq = app.notice_seq
     cmds.after(std.time.millis(NOTICE_TOAST_DELAY_MS), Msg.NoticeTimeout(app.notice_seq))
+}
+
+/// How often the Backup page repaints its fluid tanks while they are animating.
+pub const FLUID_TICK_MS: i64 = 50i64
+
+/// True while the tanks should keep repainting: an active backup or water levels still easing
+/// toward their target. An idle Backup page rests at its current fluid silhouette.
+fn fluid_needs_tick(app: App) -> bool {
+    if app.page != .Backup || app.hidden_to_tray {
+        return false
+    }
+    if app.backup_live.running && !app.backup_live.paused {
+        return true
+    }
+    if !app.fluid_levels_ready {
+        return true
+    }
+    let (cloud_now, pending_now) = live_data_bytes(app.cloud_bytes, app.pending_bytes, app.backup_live)
+    let (protected, pending) = data_share(cloud_now, pending_now)
+    (app.fluid_cloud_level - protected).abs() > 0.0005 || (app.fluid_pending_level - pending).abs() > 0.0005
+}
+
+/// Keeps one `FluidTick` timer queued while the Backup page has fluid to animate. The handler
+/// clears the armed flag before this runs, so a hidden window or another page lets the loop idle.
+pub fn arm_fluid_tick(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if app.fluid_tick_armed || !fluid_needs_tick(app) {
+        return
+    }
+    app.fluid_tick_armed = true
+    cmds.after(std.time.millis(FLUID_TICK_MS), Msg.FluidTick)
 }
 
 fn refresh_vault_flags(mut app: App) needs { std.os.Libc, std.sys.Host } {
@@ -1801,6 +1839,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         }
         .TrayBackupNow => handle(mut app, .BackupNow),
         .BackupTick => {}
+        .FluidTick => {}
         .RefreshSnapshots => {
             refresh_snapshots(mut app)
             if app.page == .Backup {
@@ -2453,6 +2492,44 @@ pub fn backup_progress_fraction(live: BackupLive) -> f32 {
     }
 }
 
+/// Bytes transferred so far during a live backup: protected gains what pending loses, keeping
+/// the two tanks' total constant while the worker runs.
+pub fn live_data_bytes(cloud_bytes: u64, pending_bytes: u64, live: BackupLive) -> (u64, u64) {
+    if !live.running || pending_bytes == 0u64 {
+        return (cloud_bytes, pending_bytes)
+    }
+    let moved = if live.phase >= donor.backup.PROGRESS_FINALIZE {
+        pending_bytes
+    } else if live.phase == donor.backup.PROGRESS_BACKUP {
+        std.num.min<u64>(live.processed_bytes, pending_bytes)
+    } else {
+        0u64
+    }
+    (std.u64.saturating_add(cloud_bytes, moved), pending_bytes - moved)
+}
+
+/// Share of known data that is protected vs still pending, as two complementary `[0, 1]` tank
+/// levels. Both are empty when nothing is known yet.
+pub fn data_share(protected_bytes: u64, pending_bytes: u64) -> (f32, f32) {
+    let total = protected_bytes.to_f64() + pending_bytes.to_f64()
+    if !(total > 0.0) {
+        return (0.0, 0.0)
+    }
+    let p = (protected_bytes.to_f64() / total).to_f32()
+    let q = (pending_bytes.to_f64() / total).to_f32()
+    let cp = if p <= 0.0 { 0.0 } else if p >= 1.0 { 1.0 } else { p }
+    let cq = if q <= 0.0 { 0.0 } else if q >= 1.0 { 1.0 } else { q }
+    (cp, cq)
+}
+
+fn fluid_approach(current: f32, target: f32, k: f32) -> f32 {
+    let delta = target - current
+    if delta.abs() < 0.0005 {
+        return target
+    }
+    current + delta * k
+}
+
 /// Reattaches to a detached worker already backing up this data directory (for example after
 /// the window was closed and reopened while the worker kept running).
 fn adopt_existing_backup(mut rt: Runtime) -> bool needs {
@@ -2678,6 +2755,19 @@ pub fn runtime_handle(mut rt: Runtime, move message: Msg, mut cmds: ui.Cmds<Msg>
                 cmds.after(std.time.millis(100), Msg.BackupTick)
             }
         },
+        .FluidTick => {
+            rt.app.fluid_tick_armed = false
+            let (cloud_now, pending_now) = live_data_bytes(rt.app.cloud_bytes, rt.app.pending_bytes, rt.app.backup_live)
+            let (protected, pending) = data_share(cloud_now, pending_now)
+            if !rt.app.fluid_levels_ready {
+                rt.app.fluid_cloud_level = protected
+                rt.app.fluid_pending_level = pending
+                rt.app.fluid_levels_ready = true
+            } else {
+                rt.app.fluid_cloud_level = fluid_approach(rt.app.fluid_cloud_level, protected, 0.28)
+                rt.app.fluid_pending_level = fluid_approach(rt.app.fluid_pending_level, pending, 0.28)
+            }
+        },
         .StartupRefresh => {
             // Reuse cached dashboard values immediately when they belong to this config.
             if resume_interrupted_backup(mut rt) {
@@ -2791,6 +2881,7 @@ pub fn upload_icons(mut sh: ui.Window) -> IconSet needs { ui.WindowHost } {
         drive: up_icon(mut sh, blood_icons.art.HARD_DRIVE, ink)
         laptop: up_icon(mut sh, blood_icons.art.LAPTOP, ink)
         plus: up_icon(mut sh, blood_icons.art.PLUS, ink)
+        save: up_icon(mut sh, blood_icons.art.SAVE, ink)
         save_plus: up_icon(mut sh, blood_icons.art.SAVE_PLUS, ink)
         save_check: up_icon(mut sh, blood_icons.art.SAVE_CHECK, ink)
         x: up_icon(mut sh, blood_icons.art.X, ink)

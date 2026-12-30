@@ -61,6 +61,7 @@ pub fn main() -> u8 {
                 donor.ui_app.runtime_handle(mut s, move msg, mut cmds)
                 donor.ui_app.flush_pending_open(mut s.app)
                 donor.ui_app.arm_notice_timer(mut s.app, mut cmds)
+                donor.ui_app.arm_fluid_tick(mut s.app, mut cmds)
             })
         }
         while r.next(
@@ -71,6 +72,7 @@ pub fn main() -> u8 {
                 donor.ui_app.runtime_handle(mut s, move msg, mut cmds)
                 donor.ui_app.flush_pending_open(mut s.app)
                 donor.ui_app.arm_notice_timer(mut s.app, mut cmds)
+                donor.ui_app.arm_fluid_tick(mut s.app, mut cmds)
             },
         ) {
             let status = donor.ui_app.tray_status(rt.app)

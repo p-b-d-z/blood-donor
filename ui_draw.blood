@@ -208,18 +208,138 @@ fn stat_tile(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, value: str,
     }
 }
 
-fn run_stat(mut v: ui.View<donor.ui_app.Msg>, key: str, icon: donor.ui_app.Icon, label: str, value: str, tint: ui.Color, loading: bool) {
-    v.row(key, ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        ico(mut v, "i", icon, 22.0)
-        v.col("c", ui.Box { gap: 0.0 }) { mut v =>
-            v.text("l", label, v.style(ui.Style { color: .Some(c_faint()), font: font_pt(0.78) }))
-            if loading {
-                v.row("loading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    ui.kit.spinner(mut v, "spin", 20.0, tint)
-                    v.text("v", "Loading…", v.style(ui.Style { color: .Some(c_muted()), font: font_bold(2.0) }))
+const FLUID_TILE_H: f32 = 82.0
+const FLUID_COLS: u64 = 28u64
+
+fn fluid_wave_y(x: f32, w: f32, h: f32, level: f32, amp_scale: f32, seed: f32, p1: f32, p2: f32, p3: f32) -> f32 {
+    if level >= 0.999 {
+        return 0.0
+    }
+    let u = if w > 0.0 { x / w } else { 0.0 }
+    let w1 = std.f32.sin(u * 7.1 + p1 + seed * 1.7)
+    let w2 = std.f32.sin(u * 12.7 - p2 + seed * 0.9)
+    let w3 = std.f32.sin(u * 3.7 + p3 - seed * 0.6)
+    let wave = 0.55 * w1 + 0.28 * w2 + 0.17 * w3
+    let depth = h * level
+    let amp = std.num.min<f32>(h * 0.075, depth * 0.42) * amp_scale
+    let y = h - depth + amp * wave
+    if y < 0.0 {
+        0.0
+    } else if y > h {
+        h
+    } else {
+        y
+    }
+}
+
+fn paint_fluid_layer(
+    mut c: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    level: f32,
+    tint: ui.Color,
+    seed: f32,
+    p1: f32,
+    p2: f32,
+    p3: f32,
+    amp_scale: f32,
+    top_alpha: f32,
+    bottom_alpha: f32,
+    surface_line: bool,
+) {
+    if !(level > 0.002) {
+        return
+    }
+    let lit = ui.Color.mix_srgb(tint, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 0.3)
+    let top = lit.with_alpha(top_alpha)
+    let bottom = tint.with_alpha(bottom_alpha)
+    let line_st = ui.canvas.StrokeStyle {
+        width: 1.4
+        ink: lit.with_alpha(0.42)
+        caps: ui.CAP_ROUND
+    }
+    let cw = w / FLUID_COLS.to_f32()
+    let x0: f32 = 0.0
+    let y0 = fluid_wave_y(x0, w, h, level, amp_scale, seed, p1, p2, p3)
+    for i in 0..FLUID_COLS {
+        let x1 = cw * (i + 1u64).to_f32()
+        let y1 = fluid_wave_y(x1, w, h, level, amp_scale, seed, p1, p2, p3)
+        let a = ui.canvas.Pt.new(x0, y0)
+        let b = ui.canvas.Pt.new(x1, y1)
+        let br = ui.canvas.Pt.new(x1, h)
+        let bl = ui.canvas.Pt.new(x0, h)
+        c.tri(a, b, br, top, top, bottom, 0u32)
+        c.tri(a, br, bl, top, bottom, bottom, 0u32)
+        if surface_line {
+            c.line(a, b, line_st)
+        }
+        x0 = x1
+        y0 = y1
+    }
+}
+
+fn paint_fluid_tank(mut c: ui.canvas.Ctx, w: f32, h: f32, level: f32, tint: ui.Color, seed: f32, t: ui.Time) {
+    let lvl = ui.clamp01(level)
+    if !(lvl > 0.002) {
+        return
+    }
+    let p1 = t.cycle_ns(4_900_000_000u64) * motion.TAU
+    let p2 = t.cycle_ns(3_400_000_000u64) * motion.TAU
+    let p3 = t.cycle_ns(6_300_000_000u64) * motion.TAU
+    // A translucent swell behind the brighter front surface gives the tank depth.
+    let back_tint = ui.Color.mix_srgb(tint, c_surface2(), 0.25)
+    paint_fluid_layer(mut c, w, h, lvl, back_tint, seed + 2.3, p1, p2, p3, 1.15, 0.06, 0.01, false)
+    paint_fluid_layer(mut c, w, h, lvl, tint, seed, p2, p3, p1, 0.78, 0.14, 0.038, true)
+}
+
+fn fluid_tile_width(vp_w: f32) -> f32 {
+    // Sidebar (238) + page pad (2x26) + card pad (2x18) + stats gap (14), split across two tanks.
+    let w = (vp_w - 340.0) * 0.5
+    if w < 140.0 {
+        140.0
+    } else {
+        w
+    }
+}
+
+fn run_stat(
+    mut v: ui.View<donor.ui_app.Msg>,
+    key: str,
+    icon: donor.ui_app.Icon,
+    label: str,
+    value: str,
+    tint: ui.Color,
+    loading: bool,
+    level: f32,
+    tile_w: f32,
+    seed: f32,
+) {
+    let tank_st = v.style(ui.Style {
+        bg: .Some(c_surface2())
+        radius: 13.0
+        border_w: 1.0
+        border: .Some(ui.Color.mix_srgb(c_border(), tint, if loading { 0.0 } else { 0.16 }))
+        clip_children: true
+    })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: FLUID_TILE_H }, style: tank_st }) { mut v =>
+        if !loading {
+            v.canvas("fluid", ui.Size { w: tile_w, h: FLUID_TILE_H }) { mut c, t =>
+                paint_fluid_tank(mut c, tile_w, FLUID_TILE_H, level, tint, seed, t)
+            }
+            v.decorative()
+        }
+        v.row("stat", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            ico(mut v, "i", icon, 22.0)
+            v.col("c", ui.Box { gap: 0.0, w: .Fill }) { mut v =>
+                v.text("l", label, v.style(ui.Style { color: .Some(ui.Color.mix_srgb(c_muted(), c_text(), 0.32)), font: font_pt(0.78) }))
+                if loading {
+                    v.row("loading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        ui.kit.spinner(mut v, "spin", 20.0, tint)
+                        v.text("v", "Loading…", v.style(ui.Style { color: .Some(c_muted()), font: font_bold(2.0) }))
+                    }
+                } else {
+                    v.text("v", value, v.style(ui.Style { color: .Some(tint), font: font_bold(2.4) }))
                 }
-            } else {
-                v.text("v", value, v.style(ui.Style { color: .Some(tint), font: font_bold(2.4) }))
             }
         }
     }
@@ -301,12 +421,12 @@ fn eye_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, shown: bool, 
     }
 }
 
-fn bare_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, disabled: bool, move msg: donor.ui_app.Msg) {
+fn bare_icon_btn_pt(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, pt: f32, disabled: bool, move msg: donor.ui_app.Msg) {
     let id = v.scope_id().child(key)
     let hot = !disabled && v.is_hovered(id)
     let img = icon_frame(mut v, "ico-$key", icon, hot)
     let st = v.style(ui.Style { opacity: if disabled { 0.45 } else { 1.0 } })
-    v.image_styled(key, ui.Size { w: 30.0, h: 30.0 }, img, st)
+    v.image_styled(key, ui.Size { w: pt, h: pt }, img, st)
     if disabled {
         let _ = move msg
         v.describe(ui.DISABLED, label)
@@ -314,6 +434,10 @@ fn bare_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: d
         v.on_click(move msg)
         v.describe_label(label)
     }
+}
+
+fn bare_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, disabled: bool, move msg: donor.ui_app.Msg) {
+    bare_icon_btn_pt(mut v, key, label, icon, 30.0, disabled, move msg)
 }
 
 fn primary_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: donor.ui_app.Icon, disabled: bool, move msg: donor.ui_app.Msg) {
@@ -1856,24 +1980,54 @@ fn backup_progress_view(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>)
 }
 
 fn draw_backup(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
-    page_title(mut v, "Backup", "Signed, deduplicated snapshots of your sources.")
+    let running = app.backup_live.running
+    let paused = app.backup_live.paused
+    let icon = if running && !paused { app.icons.pause } else { app.icons.circle_play }
+    let label = if running {
+        if paused { "Resume backup" } else { "Pause backup" }
+    } else {
+        "Run backup now"
+    }
+    v.row("bp-title-row", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+        v.col("bp-title", ui.Box { w: .Fill }) { mut v =>
+            page_title(mut v, "Backup", "Signed, deduplicated snapshots of your sources.")
+        }
+        bare_icon_btn_pt(mut v, "backup-now", label, icon, 48.0, !donor.model.does_backups(app.cfg), .BackupNow)
+    }
     // Run card
     card(mut v, "run-card", 10.0) { mut v =>
-        v.row("run-row", ui.Box { w: .Fill, align: .Center, gap: 14.0 }) { mut v =>
-            let loading = app.startup_refreshing && !app.backup_sizes_fresh
-            v.row("run-stats", ui.Box { w: .Fill, align: .Center, gap: 36.0 }) { mut v =>
-                run_stat(mut v, "cloud", app.icons.shield, "PROTECTED DATA", donor.util.format_bytes(app.cloud_bytes), c_blue(), loading)
-                run_stat(mut v, "pending", app.icons.timer, "PENDING DATA", donor.util.format_bytes(app.pending_bytes), if loading { c_amber() } else if app.pending_bytes > 0u64 { c_amber() } else { c_green() }, loading)
-            }
-            let running = app.backup_live.running
-            let paused = app.backup_live.paused
-            let icon = if running && !paused { app.icons.pause } else { app.icons.circle_play }
-            let label = if running {
-                if paused { "Resume backup" } else { "Pause backup" }
-            } else {
-                "Run backup now"
-            }
-            bare_icon_btn(mut v, "backup-now", label, icon, !donor.model.does_backups(app.cfg), .BackupNow)
+        let loading = app.startup_refreshing && !app.backup_sizes_fresh
+        let (protected_bytes, pending_bytes) = donor.ui_app.live_data_bytes(app.cloud_bytes, app.pending_bytes, app.backup_live)
+        let (protected_frac, pending_frac) = donor.ui_app.data_share(protected_bytes, pending_bytes)
+        let protected_level = if app.fluid_levels_ready { app.fluid_cloud_level } else { protected_frac }
+        let pending_level = if app.fluid_levels_ready { app.fluid_pending_level } else { pending_frac }
+        let tile_w = fluid_tile_width(v.width())
+        let pending_tint = if loading { c_amber() } else if pending_bytes > 0u64 { c_amber() } else { c_green() }
+        v.row("run-stats", ui.Box { w: .Fill, align: .Center, gap: 14.0 }) { mut v =>
+            run_stat(
+                mut v,
+                "cloud",
+                app.icons.shield,
+                "PROTECTED DATA",
+                donor.util.format_bytes(protected_bytes),
+                c_blue(),
+                loading,
+                protected_level,
+                tile_w,
+                0.0,
+            )
+            run_stat(
+                mut v,
+                "pending",
+                app.icons.timer,
+                "PENDING DATA",
+                donor.util.format_bytes(pending_bytes),
+                pending_tint,
+                loading,
+                pending_level,
+                tile_w,
+                1.7,
+            )
         }
         if app.backup_live.running {
             backup_progress_view(app, mut v)
@@ -2367,7 +2521,7 @@ fn draw_settings(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                 h2(mut v, "t", "This machine")
                 v.row("name-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                     v.field("name-input", "Display name", app.f_name, field_style(mut v), { move s => donor.ui_app.Msg.NameInput(s) })
-                    secondary_btn(mut v, "name-save", "Save name", false, .SaveName)
+                    secondary_icon_btn(mut v, "name-save", "Save name", app.icons.save, false, .SaveName)
                 }
                 kv(mut v, "k1", "Machine id", app.cfg.machine_id)
                 kv(mut v, "k2", "Signing key", "${donor.model.key_fingerprint(app.ident.ed25519_pub)} · Ed25519")
