@@ -1,5 +1,7 @@
 # Blood Donor
 
+[![Written in Blood](https://shieldcn.dev/badge/written%20in-Blood-DC1F3A.svg?logo=blood&logoColor=fff&variant=branded)](https://blood-lang.org)
+
 A Blood-native Linux app for backing up a home directory, syncing chosen folders and files
 between your machines, and restoring signed snapshots from any trusted machine — all through a
 bucket (S3-compatible, Cloudflare R2, AWS S3 IAM or assumed role), a local folder, or both.
