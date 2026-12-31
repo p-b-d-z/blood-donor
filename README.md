@@ -62,22 +62,107 @@ from the [Blood Icons](https://bloodcode.dev/icons/) set. The same engines power
 
 ## Build
 
-Requirements (Linux x86-64):
+### Development environment (reproducible setup)
 
-- Blood 0.0.28+: `curl -fsSL https://blood-lang.org/install.sh | sh` then
-  `export PATH="$HOME/.blood/bin:$PATH"`
-- Clang 16+ (export `BLOOD_CC=/path/to/clang` if it is not the default `clang`)
-- Optional: `ffmpeg` on `PATH` for scanning recovery QR codes with a system camera
-- For the native window: a Vulkan driver, `wgpu-native` v29, and the development packages for
-  Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig (see Blood's `pkg/ui/README.md`).
-  Blood's `blood-clang` wrapper or a `clang` on `PATH` that adds those include/library paths
-  works.
+The development and test environment is Ubuntu 24.04 (x86-64) with:
+
+- Blood 0.0.28 (pinned)
+- Clang/LLVM 21.1.8 (Clang 16+ is required; LLVM 21 is what the workstation uses)
+- `wgpu-native` v29.0.1.1 (the Blood UI GPU backend)
+- FFmpeg 8.1 shared build (optional; `ffmpeg` on `PATH` is used for camera QR scanning)
+- Wayland, XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig, FriBidi, GLib, Cairo, libpng, zlib,
+  ICU, libexif, GLU, D-Bus, FFmpeg and Vulkan runtime/development packages (see Blood's
+  `pkg/ui/README.md`)
+
+The repository wrappers locate the toolchain automatically: `scripts/blood.sh` uses
+`~/.blood/bin/blood` (or `$BLOOD`) and `scripts/blood-clang` (or `$BLOOD_CC`).
+`scripts/blood-clang` prefers a local sysroot at `/tmp/opencode/sysroot`, then `clang` on
+`PATH`, then `~/.local/llvm-18`. It passes `/tmp/opencode/include` to the native icon/tray
+build when present.
+
+1. Install Blood 0.0.28:
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version            # blood 0.0.28 ...
+```
+
+2. Install the Ubuntu 24.04 native packages:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  build-essential clang git curl unzip xz-utils pkg-config python3 \
+  libvulkan1 mesa-vulkan-drivers \
+  libwayland-dev libxcb1-dev libxcb-keysyms1-dev libxcb-render0-dev \
+  libxcb-shape0-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libdbus-1-dev \
+  libfreetype-dev libharfbuzz-dev libfontconfig-dev libfribidi-dev \
+  libglib2.0-dev libcairo2-dev libpng-dev zlib1g-dev libicu-dev libexif-dev \
+  libglu1-mesa-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+  libpcre2-dev libbz2-dev libbrotli-dev libpixman-1-dev
+```
+
+The workstation runs without root and keeps the same Ubuntu packages plus LLVM 21 under
+`/tmp/opencode/sysroot`; to reproduce that layout, unpack the `.deb` files into it instead:
+
+```sh
+mkdir -p /tmp/opencode/sysroot /tmp/opencode/debs
+# Download the packages listed above plus the LLVM 21/clang-21 packages into debs/,
+# then:
+for deb in /tmp/opencode/debs/*.deb; do
+  dpkg-deb -x "$deb" /tmp/opencode/sysroot
+done
+mkdir -p /tmp/opencode/include
+cp -a /tmp/opencode/sysroot/usr/include/. /tmp/opencode/include/
+```
+
+3. Install `wgpu-native` v29.0.1.1:
+
+```sh
+mkdir -p "$HOME/.local/opt/wgpu-29"
+curl -fsSL -o /tmp/wgpu.zip \
+  https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+unzip -qo /tmp/wgpu.zip -d "$HOME/.local/opt/wgpu-29"
+```
+
+4. Optional FFmpeg 8.1 shared build (or use the distro `ffmpeg` package):
+
+```sh
+mkdir -p /tmp/opencode/ffmpeg8
+curl -fsSL \
+  https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz \
+  | tar -xJ --strip-components=1 -C /tmp/opencode/ffmpeg8
+export PATH="/tmp/opencode/ffmpeg8/bin:$PATH"
+```
+
+5. Export the paths used by the wrappers (add to your shell profile if you like):
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+export SYSROOT=/tmp/opencode/sysroot
+export WGPU_HOME="$HOME/.local/opt/wgpu-29"
+export CPATH="$SYSROOT/usr/include:$SYSROOT/usr/include/x86_64-linux-gnu:$SYSROOT/usr/include/fribidi:$SYSROOT/usr/include/freetype2:$SYSROOT/usr/include/harfbuzz:$SYSROOT/usr/include/glib-2.0:$SYSROOT/usr/lib/x86_64-linux-gnu/glib-2.0/include:$WGPU_HOME/include:/tmp/opencode/include${CPATH:+:$CPATH}"
+export LIBRARY_PATH="$WGPU_HOME/lib:$SYSROOT/usr/lib/x86_64-linux-gnu${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$WGPU_HOME/lib:/tmp/opencode/ffmpeg8/lib:$SYSROOT/usr/lib/llvm-21/lib:$SYSROOT/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PKG_CONFIG_PATH="$SYSROOT/usr/lib/x86_64-linux-gnu/pkgconfig:$SYSROOT/usr/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+```
+
+Then build, check and test:
 
 ```sh
 scripts/build.sh            # -> dist/donor (desktop) and dist/donor-cli (headless)
 scripts/install.sh          # optional: ~/.local/bin + Blood Mono assets + desktop icon/launcher
 scripts/install-desktop.sh  # optional: install icon theme, launcher and binary icon for dist/donor
+./scripts/blood.sh check
+./scripts/blood.sh test     # unit and integration tests: chunker, vault, backup/restore, sync, daemon, UI, secure files
+./scripts/blood.sh bench    # micro-benchmarks
+scripts/e2e-mock-s3.sh dist/donor-cli   # optional: S3/R2/IAM/AssumeRole against the SigV4-checking mock
 ```
+
+`scripts/build.sh` uses `/tmp/opencode/bin/blood-clang` when present, otherwise the `$BLOOD_CC` /
+`scripts/blood-clang` fallback. Set `BLOOD` or `BLOOD_CC` to override the toolchain or C compiler.
 
 The app looks for Blood Mono in `$DONOR_FONT`, `<data_dir>/assets/BloodMono.ttf`, or copies it
 from `assets/BloodMono.ttf` relative to the working directory on first run. The icon and font
@@ -91,15 +176,6 @@ embedded icon, and a StatusNotifierItem tray icon (live status line, Show Blood 
 Sync, Restore, Settings and Quit) is registered on the session bus. Closing the window hides it
 to the tray; the sidebar has Hide to tray and Quit actions. A bare ELF binary has no portable embedded file-manager icon, so the launcher and
 icon-theme files are what desktop panels and file managers use.
-
-Run checks and tests:
-
-```sh
-export BLOOD_CC=/path/to/blood-clang   # only needed for native test compilation
-blood check
-blood test                             # unit and integration tests: chunker, vault, backup/restore, sync, daemon, UI, secure files
-blood bench                            # micro-benchmarks
-```
 
 ## Use
 
