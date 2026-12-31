@@ -35,7 +35,7 @@ pub struct EnvInputs {
     pub sts_endpoint: str = ""
 }
 
-/// Captures the AWS/STS environment variables needed to resolve a destination.
+/// Captures the AWS/STS environment variables needed to resolve remote data.
 pub fn capture_env() -> EnvInputs needs { std.sys.Env } {
     EnvInputs {
         access_key_id: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? ""
@@ -70,8 +70,8 @@ fn trim_slashes(s: str) -> str {
     out.to_owned()
 }
 
-/// Effective `(endpoint, reg)` for a destination.
-pub fn destination_endpoint(dest: donor.model.Destination) -> (str, str) {
+/// Effective `(endpoint, reg)` for remote data.
+pub fn remote_data_endpoint(dest: donor.model.RemoteData) -> (str, str) {
     match dest.kind {
         .CloudflareR2 => {
             let ep = if dest.endpoint.trim().is_empty() {
@@ -98,8 +98,8 @@ pub fn destination_endpoint(dest: donor.model.Destination) -> (str, str) {
     }
 }
 
-fn env_creds(env: EnvInputs) -> donor.model.DestinationCreds {
-    donor.model.DestinationCreds {
+fn env_creds(env: EnvInputs) -> donor.model.RemoteDataCreds {
+    donor.model.RemoteDataCreds {
         name: "env"
         access_key_id: env.access_key_id.clone()
         secret_access_key: env.secret_access_key.clone()
@@ -107,7 +107,7 @@ fn env_creds(env: EnvInputs) -> donor.model.DestinationCreds {
     }
 }
 
-fn creds_present(c: donor.model.DestinationCreds) -> bool {
+fn creds_present(c: donor.model.RemoteDataCreds) -> bool {
     !c.access_key_id.trim().is_empty() && !c.secret_access_key.trim().is_empty()
 }
 
@@ -262,7 +262,7 @@ fn clone_pairs(xs: [(str, str)]) -> Vec<(str, str)> {
 /// Calls STS AssumeRole and returns temporary credentials.
 pub fn assume_role(
     aws_region: str,
-    base: donor.model.DestinationCreds,
+    base: donor.model.RemoteDataCreds,
     role_arn: str,
     external_id: str,
     session_name: str,
@@ -312,11 +312,11 @@ pub fn assume_role(
     }
 }
 
-/// Resolves the destination's endpoint, reg and usable credentials (env fallback for AWS IAM,
+/// Resolves remote data's endpoint, reg and usable credentials (env fallback for AWS IAM,
 /// STS AssumeRole for role-based AWS access).
 pub fn resolve_config(
-    dest: donor.model.Destination,
-    stored: Option<donor.model.DestinationCreds>,
+    dest: donor.model.RemoteData,
+    stored: Option<donor.model.RemoteDataCreds>,
     allow_insecure: bool,
 ) -> S3Config needs { http.Client, std.sys.Clock, std.sys.Env } fails { donor.store.StoreError } {
     resolve_config_with_env(dest, stored, allow_insecure, capture_env())?
@@ -324,18 +324,18 @@ pub fn resolve_config(
 
 /// Like `resolve_config`, but uses environment values captured before a worker thread starts.
 pub fn resolve_config_with_env(
-    dest: donor.model.Destination,
-    stored: Option<donor.model.DestinationCreds>,
+    dest: donor.model.RemoteData,
+    stored: Option<donor.model.RemoteDataCreds>,
     allow_insecure: bool,
     env: donor.s3.EnvInputs,
 ) -> S3Config needs { http.Client, std.sys.Clock } fails { donor.store.StoreError } {
-    let (endpoint, reg) = destination_endpoint(dest)
+    let (endpoint, reg) = remote_data_endpoint(dest)
     if dest.kind != .LocalFolder && (endpoint.is_empty() || dest.bucket.trim().is_empty()) {
         fail .Config
     }
     let from_vault = match stored {
         .Some(c) => c,
-        .None => donor.model.DestinationCreds {},
+        .None => donor.model.RemoteDataCreds {},
     }
     let base = if creds_present(from_vault) { from_vault } else { env_creds(env.clone()) }
     let cfg = S3Config {
@@ -662,15 +662,15 @@ pub layer S3(move cfg: S3Config): donor.store.BlobStore needs { http.Client, std
     }
 }
 
-/// Whether a destination points at a local/cleartext endpoint (emulator or test server) and so
+/// Whether remote data points at a local/cleartext endpoint (emulator or test server) and so
 /// needs the Reactor's fail-closed network policy relaxed.
-pub fn insecure_for(dest: donor.model.Destination) -> bool {
-    let (ep, _) = destination_endpoint(dest)
+pub fn insecure_for(dest: donor.model.RemoteData) -> bool {
+    let (ep, _) = remote_data_endpoint(dest)
     let e = ep.trim()
     e.starts_with("http://") || e.starts_with("localhost") || e.starts_with("127.0.0.1") || e.contains("://127.0.0.1") || e.contains("://localhost") || e.contains("://[::1]")
 }
 
-/// Reactor configuration for a destination.
+/// Reactor configuration for remote data.
 pub fn reactor_config(insecure: bool) -> http.ClientReactorConfig {
     let base = http.ClientReactorConfig.default()
     // Keep enough idle connections to cover one full PUT batch; the default of 8 would churn

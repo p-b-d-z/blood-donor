@@ -4,7 +4,7 @@ namespace donor.model
 
 /// Machine-local limits on what sync does for this machine. The publisher chooses paths with
 /// `enabled`; sync-only receivers also use `enabled` as their subscription list.
-/// - Backup: full backups of its sources plus sync according to `sync.direction`.
+/// - Backup: full backups of its Local Data plus sync according to `sync.direction`.
 /// - Sync: sync according to `sync.direction`; backs up and publishes a catalog only when
 ///   `backup_source` is set. Without it the machine is a receive-only sync client.
 /// - Restore: receives synced data and restores; never publishes a backup or a sync change.
@@ -16,7 +16,7 @@ pub enum MachineMode {
 }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum DestinationKind {
+pub enum RemoteDataKind {
     S3Compatible
     CloudflareR2
     AwsIam
@@ -24,12 +24,12 @@ pub enum DestinationKind {
     LocalFolder
 }
 
-/// Destination settings. Secrets are never stored here: they live in the post-quantum vault,
+/// Remote Data settings. Secrets are never stored here: they live in the post-quantum vault,
 /// keyed by `name`.
 @derive(Eq, Show, std.Json)
-pub struct Destination {
+pub struct RemoteData {
     pub name: str = "default"
-    pub kind: DestinationKind = DestinationKind.S3Compatible
+    pub kind: RemoteDataKind = RemoteDataKind.S3Compatible
     pub bucket: str = ""
     pub aws_region: str = "us-east-1"
     pub endpoint: str = ""
@@ -65,7 +65,7 @@ pub struct BackupOptions {
     pub compression: CompressionMode = CompressionMode.Zstd
 }
 
-/// Where a sync-only machine places incoming synced data: in the original source folders or in
+/// Where a sync-only machine places incoming synced data: in the original Local Data folders or in
 /// an alternate local folder.
 @derive(Copy, Eq, Show, std.Json)
 pub enum SyncPlacement {
@@ -76,7 +76,7 @@ pub enum SyncPlacement {
 /// Machine-wide direction for sync replication.
 /// - TwoWay publishes local enabled paths and pulls peer changes with conflict copies.
 /// - SendOnly publishes local enabled paths and never applies remote changes.
-/// - ReceiveOnly applies the primary source's enabled paths authoritatively and never publishes.
+/// - ReceiveOnly applies the primary publisher's enabled paths authoritatively and never publishes.
 @derive(Copy, Eq, Show, std.Json)
 pub enum SyncDirection {
     TwoWay
@@ -92,7 +92,7 @@ pub struct SyncSettings {
     pub active: Vec<str> = []
     /// Machine-wide sync direction (sync-only clients are always ReceiveOnly).
     pub direction: SyncDirection = SyncDirection.TwoWay
-    /// Sync-only destination choice: keep data in original locations or use `alternate_path`.
+    /// Sync-only placement choice: keep data in original locations or use `alternate_path`.
     pub placement: SyncPlacement = SyncPlacement.Original
     pub alternate_path: str = ""
     /// Days to retain locally replaced/deleted files under `<data_dir>/trash`. 0 keeps forever.
@@ -151,9 +151,9 @@ pub struct ScheduleSettings {
     pub sync: SyncSchedule = SyncSchedule {}
 }
 
-/// A source directory with a stable label used in manifests (`/home/alice` -> `alice`).
+/// A Local Data directory with a stable label used in manifests (`/home/alice` -> `alice`).
 @derive(Eq, Show, std.Json)
-pub struct SourceRef {
+pub struct LocalDataRef {
     pub label: str = ""
     pub path: str = ""
 }
@@ -169,9 +169,9 @@ pub struct MachineConfig {
     pub backup_source: bool = true
     /// Restore mode sets this: this machine only receives synced data and restores.
     pub receive_only: bool = false
-    pub sources: Vec<SourceRef> = []
+    pub local_data: Vec<LocalDataRef> = []
     pub exclusions: Vec<donor.exclude.Rule> = []
-    pub destination: Destination = Destination {}
+    pub remote_data: RemoteData = RemoteData {}
     pub backup: BackupOptions = BackupOptions {}
     pub sync: SyncSettings = SyncSettings {}
     /// Daemon automation cadence for backups and sync.
@@ -200,8 +200,8 @@ pub struct ChunkRef {
     pub size: u64 = 0
 }
 
-/// One filesystem object inside a snapshot or a sync entry. `path` is relative to the source
-/// labelled `root` and uses `/` separators.
+/// One filesystem object inside a snapshot or a sync entry. `path` is relative to the Local Data
+/// label `root` and uses `/` separators.
 @derive(Eq, Show, std.Json)
 pub struct Entry {
     pub root: str = ""
@@ -255,7 +255,7 @@ pub struct SnapshotBody {
     pub version: u64 = 1
     pub machine_id: str = ""
     pub info: SnapshotInfo = SnapshotInfo {}
-    pub sources: Vec<SourceRef> = []
+    pub local_data: Vec<LocalDataRef> = []
     pub entries: Vec<Entry> = []
     pub exclusions: Vec<donor.exclude.Rule> = []
     pub segments: Vec<SnapshotSegment> = []
@@ -265,6 +265,8 @@ pub struct SnapshotBody {
 pub struct SignedSnapshot {
     pub body: SnapshotBody = SnapshotBody {}
     pub signature: str = ""
+    /// Exact signed body JSON captured when loading from storage. Not persisted.
+    @std.Json(omit_empty) pub raw_body: str = ""
 }
 
 // ── Sync records ──────────────────────────────────────────────────────────────
@@ -308,6 +310,8 @@ pub struct DesiredEntry {
     /// Machine whose revision was promoted.
     pub from_machine: str = ""
     pub signature: str = ""
+    /// Exact stored record JSON captured when loading from storage. Not persisted.
+    @std.Json(omit_empty) pub raw_record: str = ""
 }
 
 /// The body that a machine signs when it publishes its manifest.
@@ -328,15 +332,17 @@ pub struct ManifestBody {
     pub sync: Vec<SyncEntry> = []
     /// Signed list of sync policy keys the publisher currently makes available.
     pub sync_catalog: Vec<str> = []
-    /// Source label -> original path mapping published with the catalog, so receivers can place
-    /// files at original locations without sharing local source configuration.
-    pub sync_roots: Vec<SourceRef> = []
+    /// Local Data label -> original path mapping published with the catalog, so receivers can
+    /// place files at original locations without sharing local data configuration.
+    pub sync_roots: Vec<LocalDataRef> = []
 }
 
 @derive(Eq, Show, std.Json)
 pub struct SignedManifest {
     pub body: ManifestBody = ManifestBody {}
     pub signature: str = ""
+    /// Exact signed body JSON captured when loading from storage. Not persisted.
+    @std.Json(omit_empty) pub raw_body: str = ""
 }
 
 /// Bucket-wide promoted datasets (`sync/active.json`), each signed by the promoting machine.
@@ -360,9 +366,9 @@ pub struct Identity {
     pub created_at: i64 = 0
 }
 
-/// One destination's secret material. Stored only inside the encrypted vault blob.
+/// One Remote Data profile's secret material. Stored only inside the encrypted vault blob.
 @derive(Eq, Show, std.Json)
-pub struct DestinationCreds {
+pub struct RemoteDataCreds {
     pub name: str = "default"
     pub access_key_id: str = ""
     pub secret_access_key: str = ""
@@ -372,7 +378,7 @@ pub struct DestinationCreds {
 /// Decrypted vault contents.
 @derive(Eq, Show, std.Json)
 pub struct VaultSecrets {
-    pub creds: Vec<DestinationCreds> = []
+    pub creds: Vec<RemoteDataCreds> = []
 }
 
 /// Passphrase recovery envelope for the master key (Argon2id + ChaCha20-Poly1305).
@@ -557,8 +563,8 @@ pub fn set_mode(mut cfg: MachineConfig, mode: MachineMode) {
     }
 }
 
-/// Shared key for a destination's credentials in the vault.
-pub fn cred_key(dest: Destination) -> str {
+/// Shared key for a Remote Data profile's credentials in the vault.
+pub fn cred_key(dest: RemoteData) -> str {
     dest.name.clone()
 }
 

@@ -32,6 +32,8 @@ pub fn main() -> u8 {
         }
         let _ = HostIcons.init(r.window_handle(ui.app.MAIN))
         defer HostIcons.shutdown()
+        rt.app.csd = HostIcons.has_csd() != 0
+        rt.app.maximized = HostIcons.is_maximized() != 0
         // Blood Mono for every face slot, when the font file is available.
         let font = donor.ui_app.ensure_font(rt.app.data_dir.clone())
         if !font.is_empty() {
@@ -62,6 +64,7 @@ pub fn main() -> u8 {
                 donor.ui_app.flush_pending_open(mut s.app)
                 donor.ui_app.arm_notice_timer(mut s.app, mut cmds)
                 donor.ui_app.arm_fluid_tick(mut s.app, mut cmds)
+                donor.ui_app.arm_operation_tick(mut s.app, mut cmds)
             })
         }
         while r.next(
@@ -69,10 +72,29 @@ pub fn main() -> u8 {
             app_shell,
             |_w: ui.app.Main, s: donor.ui_app.Runtime, mut v: ui.View<donor.ui_app.Msg>| donor.ui_draw.draw_app(s.app, mut v),
             |mut s: donor.ui_app.Runtime, move msg: donor.ui_app.Msg, mut cmds: ui.Cmds<donor.ui_app.Msg>| {
-                donor.ui_app.runtime_handle(mut s, move msg, mut cmds)
-                donor.ui_app.flush_pending_open(mut s.app)
-                donor.ui_app.arm_notice_timer(mut s.app, mut cmds)
-                donor.ui_app.arm_fluid_tick(mut s.app, mut cmds)
+                match msg {
+                    .WindowDrag => {
+                        let _ = HostIcons.begin_move()
+                    },
+                    .WindowResize(edge) => {
+                        let _ = HostIcons.begin_resize(edge)
+                    },
+                    .WindowMinimize => {
+                        let _ = HostIcons.minimize()
+                    },
+                    .WindowToggleMaximize => {
+                        let next = HostIcons.is_maximized() == 0
+                        let _ = HostIcons.set_maximized(if next { 1u64 } else { 0u64 })
+                        s.app.maximized = next
+                    },
+                    other => {
+                        donor.ui_app.runtime_handle(mut s, move other, mut cmds)
+                        donor.ui_app.flush_pending_open(mut s.app)
+                        donor.ui_app.arm_notice_timer(mut s.app, mut cmds)
+                        donor.ui_app.arm_fluid_tick(mut s.app, mut cmds)
+                        donor.ui_app.arm_operation_tick(mut s.app, mut cmds)
+                    },
+                }
             },
         ) {
             let status = donor.ui_app.tray_status(rt.app)

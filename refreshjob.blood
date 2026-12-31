@@ -1,4 +1,4 @@
-/// Background startup refresh: computes destination snapshots, local pending bytes, destination
+/// Background startup refresh: computes remote data snapshots, local pending bytes, remote data
 /// used bytes and conflict keys in a `donor-cli` worker so the window can paint immediately.
 namespace donor.refreshjob
 
@@ -16,13 +16,13 @@ pub struct StartupRefreshResult {
     pub snapshots_message: str = ""
     pub snapshots: Vec<donor.dispatch.MachineEntry> = []
     pub pending_bytes: u64 = 0
-    /// Source bytes covered by the last completed snapshot (source size minus pending bytes).
+    /// Local data bytes covered by the last completed snapshot (local data size minus pending bytes).
     pub protected_bytes: u64 = 0
     pub cloud_ok: bool = false
     pub cloud_bytes: u64 = 0
     pub conflict_keys: Vec<str> = []
     /// JSON of the config this result was computed for, so cached values are not reused after
-    /// sources, exclusions, destination or mode change.
+    /// local data, exclusions, remote data or mode change.
     pub config_key: str = ""
     /// `donor.state.stamp(dir)` when computation started; stale workers are ignored.
     pub state_stamp: str = ""
@@ -42,7 +42,7 @@ pub fn config_key(cfg: donor.model.MachineConfig) -> str {
 }
 
 /// Saves the dashboard data (protected/cloud bytes, pending bytes, conflicts and snapshots) for
-/// the next startup, so painting the dashboard does not require a scan or destination listing.
+/// the next startup, so painting the dashboard does not require a scan or remote data listing.
 pub fn save_cache(dir: str, cfg: donor.model.MachineConfig, res: StartupRefreshResult) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let cached = res.clone()
     let current_stamp = donor.state.stamp(dir.clone())
@@ -62,7 +62,7 @@ pub fn save_cache(dir: str, cfg: donor.model.MachineConfig, res: StartupRefreshR
 }
 
 /// Loads cached dashboard data only when it was computed for the current config. Version 1
-/// caches (from before protected source bytes were tracked) are migrated in place so an upgrade
+/// caches (from before protected Local Data bytes were tracked) are migrated in place so an upgrade
 /// never throws away the cached pending/cloud/snapshot values and shows a blank loading screen.
 fn read_file(path: str) -> Option<StartupRefreshResult> needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) catch { _ => return .None }
@@ -141,7 +141,7 @@ pub fn compute(
     for c in st.conflicts {
         res.conflict_keys.push(c.key.clone())
     }
-    // Protected/pending are source-byte totals now; listing every object in the destination just
+    // Protected/pending are local-data-byte totals now; listing every object in remote data just
     // to fill the diagnostic cloud_bytes field made startup refresh take minutes on real buckets.
     res.computed_at = std.sys.Clock.wall().ns
     res.config_key = config_key(cfg.clone())

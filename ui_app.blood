@@ -2,7 +2,7 @@
 namespace donor.ui_app
 
 @derive(Copy, Eq)
-pub enum FolderTarget { Source, Destination, RestoreTarget, SyncAlternate }
+pub enum FolderTarget { LocalData, RemoteData, RestoreTarget, SyncAlternate }
 
 @derive(Copy, Eq)
 pub enum BrowseMode { SyncPath, Folder, ExcludeFolder, ExcludeFile }
@@ -11,9 +11,9 @@ pub enum BrowseMode { SyncPath, Folder, ExcludeFolder, ExcludeFile }
 pub enum SettingsSection {
     Machine
     Automation
-    Sources
+    LocalData
     Exclusions
-    Destination
+    RemoteData
     Vault
     Recovery
 }
@@ -23,9 +23,9 @@ pub enum Msg {
     NavSettings(SettingsSection),
     WizNext,
     WizBack,
-    SourceInput(str),
-    SourceAdd,
-    SourceRemove(u64),
+    LocalDataInput(str),
+    LocalDataAdd,
+    LocalDataRemove(u64),
     ExclInput(str),
     ExclKind(u64),
     ExclAdd,
@@ -43,12 +43,11 @@ pub enum Msg {
     SyncRetentionApply,
     SyncPrimaryInput(str),
     SyncPrimaryApply,
-    DestKind(u64),
-    DestField(u64, str),
+    RemoteDataKind(u64),
+    RemoteDataField(u64, str),
     CredField(u64, ui.FieldChange),
     PassInput(ui.FieldChange),
     FinishSetup,
-    TestDest,
     BackupNow,
     TrayBackupNow,
     BackupTick,
@@ -57,13 +56,14 @@ pub enum Msg {
     RefreshSnapshots,
     StartupRefresh,
     StartupRefreshTick,
+    OperationTick,
     SyncNow,
     BrowseOpenSync,
     BrowseOpenFolder(FolderTarget),
     BrowseOpenExclusion,
     BrowseClose,
     BrowseRoot,
-    BrowseSource(u64),
+    BrowseLocalData(u64),
     BrowseDir(str),
     BrowseUp,
     BrowsePick(str),
@@ -75,6 +75,7 @@ pub enum Msg {
     SyncUnpromote(u64),
     RefreshSyncRows,
     SyncFilter(str),
+    SyncHistoryPage(u64),
     PickMachine(u64),
     PickSnapshot(str),
     TargetInput(str),
@@ -85,8 +86,8 @@ pub enum Msg {
     TrustMachine(str),
     NameInput(str),
     SaveName,
-    SaveDestination,
-    TestDestination,
+    SaveRemoteData,
+    TestRemoteData,
     SetPassphrase,
     ClearPassphrase,
     ExportKit,
@@ -118,6 +119,10 @@ pub enum Msg {
     HideToTray,
     ShowFromTray,
     QuitApp,
+    WindowDrag,
+    WindowResize(u64),
+    WindowMinimize,
+    WindowToggleMaximize,
 }
 
 @derive(Copy, Eq)
@@ -201,6 +206,10 @@ pub struct IconSet {
     pub home: Icon = Icon {}
     pub window_minus: Icon = Icon {}
     pub power: Icon = Icon {}
+    pub win_minimize: Icon = Icon {}
+    pub win_maximize: Icon = Icon {}
+    pub win_restore: Icon = Icon {}
+    pub win_close: Icon = Icon {}
 }
 
 @derive(Eq)
@@ -300,11 +309,11 @@ pub struct App {
     pub font_ok: bool = false
     pub icons: IconSet = IconSet {}
     // inputs
-    pub src_input: str = ""
+    pub local_input: str = ""
     pub excl_kind: u64 = 0
     pub excl_input: str = ""
     pub excl_sort: u64 = 0
-    pub dest_kind_ix: u64 = 0
+    pub remote_kind_ix: u64 = 0
     pub f_endpoint: str = ""
     pub f_bucket: str = ""
     pub f_region: str = "us-east-1"
@@ -348,6 +357,10 @@ pub struct App {
     pub daemon_status: donor.daemon.DaemonStatus = donor.daemon.DaemonStatus {}
     pub daemon_live: bool = false
     pub service_active: str = ""
+    /// Mutating operation currently holding `.op.lock`, refreshed every second.
+    pub active_operation: Option<donor.dispatch.OperationStatus> = .None
+    pub active_operation_age_ms: u64 = 0
+    pub operation_tick_armed: bool = false
     pub f_sched_interval: str = "5"
     pub f_nightly_time: str = "02:00"
     pub f_sync_delay: str = "30"
@@ -370,17 +383,20 @@ pub struct App {
     pub sync_matches_query: str = ""
     /// Last filesystem scan backing `sync_rows`; toggling policies rebuilds from this cache.
     pub sync_scan_files: Vec<donor.scan.ScannedFile> = []
-    /// True while `sync_scan_files` matches the current sources and exclusions.
+    /// True while `sync_scan_files` matches the current Local Data and exclusions.
     pub sync_scan_fresh: bool = false
     pub sync_conflict_keys: Vec<str> = []
     pub sync_conflicts_fresh: bool = false
     pub sync_rows_fresh: bool = false
+    /// Rolling sync history (`sync-history.json`), loaded newest first.
+    pub sync_history: Vec<donor.state.SyncHistoryEntry> = []
+    pub sync_history_page: u64 = 0
     pub backup_report: Option<donor.backup.BackupReport> = .None
     pub backup_live: BackupLive = BackupLive {}
     pub pending_bytes: u64 = 0
-    /// Source bytes covered by the last completed snapshot (source size minus pending bytes).
+    /// Local data bytes covered by the last completed snapshot (local data size minus pending bytes).
     pub protected_bytes: u64 = 0
-    /// Destination bytes used (reported diagnostics; not the protected source total).
+    /// Remote data bytes used (reported diagnostics; not the protected local data total).
     pub cloud_bytes: u64 = 0
     /// Persistent failure message from the most recent backup run, cleared on the next run.
     pub backup_error: str = ""
@@ -392,6 +408,10 @@ pub struct App {
     pub startup_refreshing: bool = false
     /// True while the window is hidden in the system tray.
     pub hidden_to_tray: bool = false
+    /// True when the host has no server-side window decorations (GNOME Wayland), so the app draws a titlebar.
+    pub csd: bool = false
+    /// Last maximized state toggled from the client-side titlebar.
+    pub maximized: bool = false
     /// True while a `FluidTick` is queued to keep the backup tank waves moving.
     pub fluid_tick_armed: bool = false
     /// Smoothed tank levels rendered by the Backup page.
@@ -411,11 +431,11 @@ pub struct App {
     pub restore_overwrite: bool = true
     pub restore_with_root: bool = false
     pub conflict_count: u64 = 0
-    // In-app file browser: sync paths over configured sources, or an absolute folder picker.
+    // In-app file browser: sync paths over configured Local Data, or an absolute folder picker.
     pub browser_open: bool = false
     pub browser_mode: BrowseMode = BrowseMode.SyncPath
-    pub browser_folder_target: FolderTarget = FolderTarget.Source
-    pub browser_source: str = ""
+    pub browser_folder_target: FolderTarget = FolderTarget.LocalData
+    pub browser_local_data: str = ""
     pub browser_rel: str = ""
     pub browser_dir: str = ""
     pub browser_home: str = ""
@@ -443,7 +463,7 @@ pub struct Runtime {
 
 // ── small helpers ────────────────────────────────────────────────────────────
 
-fn kind_of_ix(ix: u64) -> donor.model.DestinationKind {
+fn kind_of_ix(ix: u64) -> donor.model.RemoteDataKind {
     match ix {
         1 => .CloudflareR2,
         2 => .AwsIam,
@@ -453,7 +473,7 @@ fn kind_of_ix(ix: u64) -> donor.model.DestinationKind {
     }
 }
 
-fn ix_of_kind(k: donor.model.DestinationKind) -> u64 {
+fn ix_of_kind(k: donor.model.RemoteDataKind) -> u64 {
     match k {
         .S3Compatible => 0,
         .CloudflareR2 => 1,
@@ -489,33 +509,35 @@ pub fn sync_direction_ix(d: donor.model.SyncDirection) -> u64 {
 
 // Canonical wizard step ids. Conditional steps are skipped based on the machine's purpose.
 pub const WIZ_PURPOSE: u64 = 0u64
-pub const WIZ_SOURCES: u64 = 1u64
+pub const WIZ_LOCAL_DATA: u64 = 1u64
+pub const WIZ_LOCAL: u64 = WIZ_LOCAL_DATA
 pub const WIZ_EXCLUSIONS: u64 = 2u64
 pub const WIZ_PREVIEW: u64 = 3u64
-pub const WIZ_DESTINATION: u64 = 4u64
+pub const WIZ_REMOTE_DATA: u64 = 4u64
+pub const WIZ_REMOTE: u64 = WIZ_REMOTE_DATA
 
 pub fn wizard_step_label(step: u64) -> str {
     match step {
         WIZ_PURPOSE => "Purpose",
-        WIZ_SOURCES => "Sources",
+        WIZ_LOCAL_DATA => "Local Data",
         WIZ_EXCLUSIONS => "Exclusions",
         WIZ_PREVIEW => "Preview",
-        _ => "Destination",
+        _ => "Remote Data",
     }
 }
 
 /// Steps shown for this machine, after its purpose decides which setup gates apply.
-/// Backup and sync-with-backup configure sources, exclusions and preview. Sync-only, and
+/// Backup and sync-with-backup configure Local Data, exclusions and preview. Sync-only, and
 /// receive-only restore, only configure where the data/snapshots are stored.
 pub fn wizard_steps(cfg: donor.model.MachineConfig) -> Vec<u64> {
     let out: Vec<u64> = Vec.with_capacity(5u64)
     out.push(WIZ_PURPOSE)
     if donor.model.does_backups(cfg) {
-        out.push(WIZ_SOURCES)
+        out.push(WIZ_LOCAL_DATA)
         out.push(WIZ_EXCLUSIONS)
         out.push(WIZ_PREVIEW)
     }
-    out.push(WIZ_DESTINATION)
+    out.push(WIZ_REMOTE_DATA)
     out
 }
 
@@ -605,10 +627,27 @@ pub fn refresh_daemon_view(mut app: App) needs { std.sys.Env, std.sys.Fs, std.sy
     app.service_active = if installed { donor.service.active_state() } else { "not installed".clone() }
 }
 
-fn dest_from_fields(app: App) -> donor.model.Destination {
-    donor.model.Destination {
+/// Reloads the active-operation marker and its age for live UI status and button gating.
+pub fn refresh_operation_status(mut app: App) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let op = donor.dispatch.load_operation(app.data_dir.clone())
+    if op is .Some(active) {
+        let now = std.sys.Clock.wall().ns
+        let age = if active.started_at > 0i64 && now > active.started_at {
+            ((now - active.started_at) / 1_000_000i64).to_u64()
+        } else {
+            0u64
+        }
+        app.active_operation_age_ms = age
+    } else {
+        app.active_operation_age_ms = 0u64
+    }
+    app.active_operation = op
+}
+
+fn remote_from_fields(app: App) -> donor.model.RemoteData {
+    donor.model.RemoteData {
         name: "default"
-        kind: kind_of_ix(app.dest_kind_ix)
+        kind: kind_of_ix(app.remote_kind_ix)
         bucket: app.f_bucket.trim().clone()
         aws_region: if app.f_region.trim().is_empty() { "us-east-1" } else { app.f_region.trim().clone() }
         endpoint: app.f_endpoint.trim().clone()
@@ -621,9 +660,9 @@ fn dest_from_fields(app: App) -> donor.model.Destination {
     }
 }
 
-fn load_dest_fields(mut app: App) {
-    let d = app.cfg.destination
-    app.dest_kind_ix = ix_of_kind(d.kind)
+fn load_remote_fields(mut app: App) {
+    let d = app.cfg.remote_data
+    app.remote_kind_ix = ix_of_kind(d.kind)
     app.f_endpoint = d.endpoint.clone()
     app.f_bucket = d.bucket.clone()
     app.f_region = if d.aws_region.is_empty() { "us-east-1" } else { d.aws_region.clone() }
@@ -861,6 +900,18 @@ pub fn arm_notice_timer(mut app: App, mut cmds: ui.Cmds<Msg>) {
     cmds.after(std.time.millis(NOTICE_TOAST_DELAY_MS), Msg.NoticeTimeout(app.notice_seq))
 }
 
+/// How often the UI re-reads the shared operation marker while the window is open.
+pub const OPERATION_TICK_MS: i64 = 1_000i64
+
+/// Keeps one `OperationTick` queued so background daemon and CLI runs show live status.
+pub fn arm_operation_tick(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    if app.operation_tick_armed {
+        return
+    }
+    app.operation_tick_armed = true
+    cmds.after(std.time.millis(OPERATION_TICK_MS), Msg.OperationTick)
+}
+
 /// How often the Backup page repaints its fluid tanks while they are animating.
 pub const FLUID_TICK_MS: i64 = 50i64
 
@@ -914,15 +965,15 @@ fn persist(mut app: App) -> bool needs { std.sys.Host } {
     true
 }
 
-/// While onboarding, keep the non-secret destination draft on disk as it is edited.
-fn save_dest_draft(mut app: App) needs { std.sys.Host } {
+/// While onboarding, keep the non-secret Remote Data draft on disk as it is edited.
+fn save_remote_draft(mut app: App) needs { std.sys.Host } {
     if !app.cfg.onboarded {
-        app.cfg.destination = dest_from_fields(app)
+        app.cfg.remote_data = remote_from_fields(app)
         let _ = persist(mut app)
     }
 }
 
-/// Recomputes the wizard preview from the current sources and exclusion rules.
+/// Recomputes the wizard preview from the current local data and exclusion rules.
 fn compute_preview(mut app: App) needs { std.sys.Fs } {
     let res = donor.scan.scan(app.cfg, app.data_dir, 14)
     let data = PreviewData {
@@ -943,8 +994,8 @@ fn compute_preview(mut app: App) needs { std.sys.Fs } {
     app.has_preview = true
 }
 
-fn creds_from_fields(app: App) -> donor.model.DestinationCreds {
-    donor.model.DestinationCreds {
+fn creds_from_fields(app: App) -> donor.model.RemoteDataCreds {
+    donor.model.RemoteDataCreds {
         name: "default"
         access_key_id: app.f_access.trim().clone()
         secret_access_key: app.f_secret.clone()
@@ -956,9 +1007,9 @@ fn has_enterable_creds(app: App) -> bool {
     !app.f_access.trim().is_empty() && !app.f_secret.is_empty()
 }
 
-/// Validates the destination editor fields and returns "" or an error message.
-fn validate_dest(app: App) -> str {
-    let kind = kind_of_ix(app.dest_kind_ix)
+/// Validates the Remote Data editor fields and returns "" or an error message.
+fn validate_remote(app: App) -> str {
+    let kind = kind_of_ix(app.remote_kind_ix)
     match kind {
         .LocalFolder => {
             if app.f_prefix.trim().is_empty() && app.f_endpoint.trim().is_empty() {
@@ -1014,9 +1065,9 @@ fn validate_dest(app: App) -> str {
     }
 }
 
-/// Saves the destination fields into the config and vault (initializing the vault on first run).
-fn commit_destination(mut app: App) -> bool needs { std.os.Libc, std.sys.Host } {
-    app.cfg.destination = dest_from_fields(app)
+/// Saves the Remote Data fields into the config and vault (initializing the vault on first run).
+fn commit_remote_data(mut app: App) -> bool needs { std.os.Libc, std.sys.Host } {
+    app.cfg.remote_data = remote_from_fields(app)
     let creds = creds_from_fields(app)
     if !app.has_vault {
         let secrets = donor.model.VaultSecrets { creds: [creds.clone()] }
@@ -1040,7 +1091,7 @@ fn commit_destination(mut app: App) -> bool needs { std.os.Libc, std.sys.Host } 
     persist(mut app)
 }
 
-// ── data refresh from the destination ────────────────────────────────────────
+// ── data refresh from remote data ─────────────────────────────────────────────
 
 fn apply_snapshots(mut app: App, move entries: Vec<donor.dispatch.MachineEntry>) {
     app.snapshots = entries
@@ -1074,7 +1125,7 @@ fn refresh_snapshots(mut app: App) needs { std.os.Libc, std.sys.Host, std.tasks.
     apply_snapshots(mut app, entries)
 }
 
-/// Recomputes the backup dashboard's pending (local) and cloud (destination) data sizes.
+/// Recomputes the backup dashboard's pending (local) and cloud (remote data) data sizes.
 /// The local tree walk is cached for the Sync page so switching pages does not scan twice.
 fn refresh_backup_sizes(mut app: App) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     if !donor.model.does_backups(app.cfg) {
@@ -1097,8 +1148,8 @@ fn refresh_backup_sizes(mut app: App) needs { std.os.Libc, std.sys.Host, std.sys
     app.backup_sizes_fresh = true
     app.startup_refreshing = false
     app.dashboard_epoch += 1
-    // Keep `cloud_bytes` as a legacy diagnostic field only; dashboard totals are source bytes and
-    // never require listing every chunk in the destination (minutes on large buckets).
+    // Keep `cloud_bytes` as a legacy diagnostic field only; dashboard totals are local data bytes and
+    // never require listing every chunk in Remote Data (minutes on large buckets).
     let cached = donor.refreshjob.StartupRefreshResult {
         snapshots_ok: true
         snapshots: app.snapshots.clone()
@@ -1112,7 +1163,7 @@ fn refresh_backup_sizes(mut app: App) needs { std.os.Libc, std.sys.Host, std.sys
     let _ = donor.refreshjob.save_cache(app.data_dir.clone(), app.cfg.clone(), cached)
 }
 
-/// Invalidates cached backup totals after sources, exclusions or destination change.
+/// Invalidates cached backup totals after local data, exclusions or Remote Data change.
 fn invalidate_backup_sizes(mut app: App) {
     app.backup_sizes_fresh = false
     app.dashboard_epoch += 1
@@ -1137,14 +1188,14 @@ pub fn browser_entry_matches(e: BrowseEntry, query: str) -> bool {
     std.text.lower(e.name).contains(query)
 }
 
-pub fn browser_source_rooted(app: App) -> bool {
+pub fn browser_local_data_rooted(app: App) -> bool {
     app.browser_mode != .Folder
 }
 
 pub fn browser_visible_count(app: App, query: str) -> u64 {
     let count = 0u64
-    if browser_source_rooted(app) && app.browser_source.is_empty() {
-        for s in app.cfg.sources {
+    if browser_local_data_rooted(app) && app.browser_local_data.is_empty() {
+        for s in app.cfg.local_data {
             if browser_name_matches(s.label, query) { count += 1u64 }
         }
         return count
@@ -1156,9 +1207,9 @@ pub fn browser_visible_count(app: App, query: str) -> u64 {
 }
 
 pub fn browser_target_key(app: App) -> str {
-    if app.browser_mode != .SyncPath || app.browser_source.is_empty() { return "" }
+    if app.browser_mode != .SyncPath || app.browser_local_data.is_empty() { return "" }
     let rel = if app.browser_selected.is_empty() { app.browser_rel.clone() } else { app.browser_selected.clone() }
-    if rel.is_empty() { "${app.browser_source}/." } else { "${app.browser_source}/$rel" }
+    if rel.is_empty() { "${app.browser_local_data}/." } else { "${app.browser_local_data}/$rel" }
 }
 
 fn trim_dir_slash(p: str) -> str {
@@ -1199,8 +1250,8 @@ pub fn browser_crumbs(app: App) -> Vec<BrowseCrumb> {
         }
         return out
     }
-    if app.browser_source.is_empty() { return out }
-    out.push(BrowseCrumb { label: app.browser_source.clone(), rel: "" })
+    if app.browser_local_data.is_empty() { return out }
+    out.push(BrowseCrumb { label: app.browser_local_data.clone(), rel: "" })
     let rel = app.browser_rel.clone()
     let acc = ""
     let start = 0u64
@@ -1226,8 +1277,8 @@ fn rel_parent(rel: str) -> str {
     rel[0..cut.to_u64()].clone()
 }
 
-fn source_path(app: App, label: str) -> str {
-    for s in app.cfg.sources {
+fn local_data_path(app: App, label: str) -> str {
+    for s in app.cfg.local_data {
         if s.label == label { return std.path.normalize(s.path) }
     }
     ""
@@ -1237,10 +1288,10 @@ fn sync_browser_reload(mut app: App) needs { std.sys.Fs } {
     let entries: Vec<BrowseEntry> = []
     app.browser_entries = entries
     app.browser_error = ""
-    if app.browser_source.is_empty() { return }
-    let root = source_path(app, app.browser_source.clone())
+    if app.browser_local_data.is_empty() { return }
+    let root = local_data_path(app, app.browser_local_data.clone())
     if root.is_empty() {
-        app.browser_error = "That source folder is no longer configured."
+        app.browser_error = "That Local Data folder is no longer configured."
         return
     }
     let abs_dir = if app.browser_rel.is_empty() { root } else { std.path.join(root, app.browser_rel.clone()) }
@@ -1300,8 +1351,8 @@ fn expand_folder_input(raw: str) -> str needs { std.sys.Env } {
 
 fn folder_start_dir(app: App, target: FolderTarget) -> str needs { std.sys.Env, std.sys.Fs } {
     let raw = match target {
-        .Source => app.src_input.trim().clone(),
-        .Destination => app.f_prefix.trim().clone(),
+        .LocalData => app.local_input.trim().clone(),
+        .RemoteData => app.f_prefix.trim().clone(),
         .RestoreTarget => app.f_target.trim().clone(),
         .SyncAlternate => app.f_sync_alt.trim().clone(),
     }
@@ -1347,7 +1398,7 @@ fn folder_browser_reload(mut app: App) needs { std.sys.Fs } {
 fn open_sync_browser(mut app: App) {
     app.browser_open = true
     app.browser_mode = .SyncPath
-    app.browser_source = ""
+    app.browser_local_data = ""
     app.browser_rel = ""
     app.browser_dir = ""
     app.browser_home = ""
@@ -1361,7 +1412,7 @@ fn open_folder_browser(mut app: App, target: FolderTarget) needs { std.sys.Env, 
     app.browser_open = true
     app.browser_mode = .Folder
     app.browser_folder_target = target
-    app.browser_source = ""
+    app.browser_local_data = ""
     app.browser_rel = ""
     app.browser_home = donor.util.home_dir()
     app.browser_dir = folder_start_dir(app, target)
@@ -1374,7 +1425,7 @@ fn open_folder_browser(mut app: App, target: FolderTarget) needs { std.sys.Env, 
 fn open_exclusion_browser(mut app: App) {
     app.browser_open = true
     app.browser_mode = if app.excl_kind == 1 { .ExcludeFile } else { .ExcludeFolder }
-    app.browser_source = ""
+    app.browser_local_data = ""
     app.browser_rel = ""
     app.browser_dir = ""
     app.browser_home = ""
@@ -1387,7 +1438,7 @@ fn open_exclusion_browser(mut app: App) {
 fn close_browser(mut app: App) {
     app.browser_open = false
     app.browser_mode = .SyncPath
-    app.browser_source = ""
+    app.browser_local_data = ""
     app.browser_rel = ""
     app.browser_dir = ""
     app.browser_home = ""
@@ -1398,7 +1449,7 @@ fn close_browser(mut app: App) {
 }
 
 fn sync_browser_root(mut app: App) {
-    app.browser_source = ""
+    app.browser_local_data = ""
     app.browser_rel = ""
     app.browser_selected = ""
     app.browser_filter = ""
@@ -1520,7 +1571,7 @@ fn rebuild_sync_rows(mut app: App) {
     }
     if donor.model.sync_direction(app.cfg) == .ReceiveOnly {
         // Receiver catalog: show everything the primary publisher advertises. Enabling a row
-        // subscribes to it; no local source tree is scanned or browsed.
+        // subscribes to it; no Local Data tree is scanned or browsed.
         for k in app.sync_catalog_keys {
             if app.cfg.sync.enabled.contains(k.clone()) {
                 continue
@@ -1654,6 +1705,27 @@ fn invalidate_sync_rows(mut app: App) {
     app.sync_catalog_fresh = false
 }
 
+pub const SYNC_HISTORY_PAGE_SIZE: u64 = 6u64
+
+/// Number of history pages; an empty history still renders one (empty) page.
+pub fn sync_history_page_count(total: u64) -> u64 {
+    if total == 0u64 {
+        1u64
+    } else {
+        (total + SYNC_HISTORY_PAGE_SIZE - 1u64) / SYNC_HISTORY_PAGE_SIZE
+    }
+}
+
+/// Reloads the rolling sync history from disk and clamps the selected page.
+pub fn refresh_sync_history(mut app: App) needs { std.sys.Fs } {
+    let hist = donor.state.load_sync_history(app.data_dir.clone())
+    app.sync_history = hist.entries
+    let pages = sync_history_page_count(app.sync_history.len())
+    if app.sync_history_page >= pages {
+        app.sync_history_page = pages - 1u64
+    }
+}
+
 // ── message handling ─────────────────────────────────────────────────────────
 
 fn set_recovery_field(mut app: App, ix: u64, value: str) {
@@ -1723,7 +1795,7 @@ fn enter_settings(mut app: App, section: SettingsSection) needs { std.os.Libc, s
     app.page = .Settings
     app.page_ix = 3u64
     app.settings_section = section
-    load_dest_fields(mut app)
+    load_remote_fields(mut app)
     load_sched_fields(mut app)
     app.f_name = app.cfg.name.clone()
     refresh_vault_flags(mut app)
@@ -1746,7 +1818,7 @@ fn apply_backup_outcome(mut app: App, outcome: donor.dispatch.BackupOutcome) nee
     refresh_backup_sizes(mut app)
 }
 
-pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     match message {
         .Nav(ix) => {
             clear_notice(mut app)
@@ -1763,6 +1835,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 1 => {
                     app.page = .Sync
                     ensure_sync_rows(mut app)
+                    refresh_sync_history(mut app)
                     refresh_snapshots(mut app)
                 }
                 2 => {
@@ -1793,9 +1866,9 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 let _ = persist(mut app)
             }
         }
-        .SourceInput(s) => app.src_input = s.clone(),
-        .SourceAdd => {
-            let path = app.src_input.trim().clone()
+        .LocalDataInput(s) => app.local_input = s.clone(),
+        .LocalDataAdd => {
+            let path = app.local_input.trim().clone()
             if path.is_empty() {
                 set_notice(mut app, 2, "Enter a folder path to add")
                 return
@@ -1813,21 +1886,21 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 set_notice(mut app, 2, "Folder does not exist: $path")
                 return
             }
-            if donor.config.add_source(mut app.cfg, expanded) is .Some(_) {
-                app.src_input = ""
+            if donor.config.add_local_data(mut app.cfg, expanded) is .Some(_) {
+                app.local_input = ""
                 app.has_preview = false
                 invalidate_backup_sizes(mut app)
                 invalidate_sync_rows(mut app)
                 let _ = persist(mut app)
-                set_notice(mut app, 1, "Source added: $path")
+                set_notice(mut app, 1, "Local Data folder added: $path")
             } else {
-                set_notice(mut app, 2, "That folder is already a source")
+                set_notice(mut app, 2, "That folder is already in Local Data")
             }
         }
-        .SourceRemove(i) => {
-            if i < app.cfg.sources.len() {
-                let label = app.cfg.sources[i].label.clone()
-                donor.config.remove_source(mut app.cfg, label)
+        .LocalDataRemove(i) => {
+            if i < app.cfg.local_data.len() {
+                let label = app.cfg.local_data[i].label.clone()
+                donor.config.remove_local_data(mut app.cfg, label)
                 app.has_preview = false
                 invalidate_backup_sizes(mut app)
                 invalidate_sync_rows(mut app)
@@ -1967,13 +2040,13 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             app.cfg.sync.primary_machine_id = app.f_sync_primary.trim().clone()
             invalidate_sync_rows(mut app)
             let _ = persist(mut app)
-            set_notice(mut app, 1, if app.cfg.sync.primary_machine_id.is_empty() { "Primary sync source: auto-select" } else { "Primary sync source: ${app.cfg.sync.primary_machine_id}" })
+            set_notice(mut app, 1, if app.cfg.sync.primary_machine_id.is_empty() { "Primary publisher: auto-select" } else { "Primary publisher: ${app.cfg.sync.primary_machine_id}" })
         }
-        .DestKind(ix) => {
-            app.dest_kind_ix = ix
-            save_dest_draft(mut app)
+        .RemoteDataKind(ix) => {
+            app.remote_kind_ix = ix
+            save_remote_draft(mut app)
         }
-        .DestField(id, s) => {
+        .RemoteDataField(id, s) => {
             match id {
                 0 => app.f_endpoint = s.clone(),
                 1 => app.f_bucket = s.clone(),
@@ -1983,7 +2056,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 5 => app.f_external = s.clone(),
                 _ => app.f_prefix = s.clone(),
             }
-            save_dest_draft(mut app)
+            save_remote_draft(mut app)
         }
         .CredField(id, change) => {
             if id == 0u64 {
@@ -1995,17 +2068,17 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         .PassInput(change) => {
             app.f_pass = secret_apply_change(app.f_pass.clone(), mut app.sec_pass, move change)
         }
-        .TestDest => {
-            let problem = validate_dest(app)
+        .TestRemoteData => {
+            let problem = validate_remote(app)
             if !problem.is_empty() {
                 set_notice(mut app, 2, problem)
                 return
             }
-            let ok_save = commit_destination(mut app)
+            let ok_save = commit_remote_data(mut app)
             if !ok_save {
                 return
             }
-            let (ok, msg) = donor.dispatch.check_destination(app.data_dir, app.cfg)
+            let (ok, msg) = donor.dispatch.check_remote_data(app.data_dir, app.cfg)
             if ok {
                 set_notice(mut app, 1, "Connection test passed: $msg")
             } else {
@@ -2013,10 +2086,10 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             }
         }
         .FinishSetup => {
-            if donor.model.does_backups(app.cfg) && app.cfg.sources.len() == 0 {
-                app.wizard_step = WIZ_SOURCES
+            if donor.model.does_backups(app.cfg) && app.cfg.local_data.len() == 0 {
+                app.wizard_step = WIZ_LOCAL_DATA
                 let _ = persist(mut app)
-                set_notice(mut app, 2, "Add at least one source folder")
+                set_notice(mut app, 2, "Add at least one folder to Local Data")
                 return
             }
             let sync_only = app.cfg.mode == .Sync && !app.cfg.backup_source
@@ -2040,7 +2113,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 app.cfg.sync.alternate_path = alt.clone()
                 app.f_sync_alt = alt.clone()
             }
-            let problem = validate_dest(app)
+            let problem = validate_remote(app)
             if !problem.is_empty() {
                 set_notice(mut app, 2, problem)
                 return
@@ -2049,7 +2122,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 set_notice(mut app, 2, "Passphrase must be 8+ characters (or empty)")
                 return
             }
-            if !commit_destination(mut app) {
+            if !commit_remote_data(mut app) {
                 return
             }
             if !app.f_pass.is_empty() {
@@ -2058,9 +2131,9 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 }
                 refresh_vault_flags(mut app)
             }
-            let (ok, msg) = donor.dispatch.check_destination(app.data_dir, app.cfg)
+            let (ok, msg) = donor.dispatch.check_remote_data(app.data_dir, app.cfg)
             if !ok {
-                set_notice(mut app, 2, "Destination unreachable: $msg")
+                set_notice(mut app, 2, "Remote Data unreachable: $msg")
                 return
             }
             app.cfg.onboarded = true
@@ -2106,6 +2179,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         .BackupTick => {}
         .BackupRetry(_) => {}
         .FluidTick => {}
+        .OperationTick => {}
         .RefreshSnapshots => {
             refresh_snapshots(mut app)
             if app.page == .Backup {
@@ -2123,6 +2197,9 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         .StartupRefreshTick => {}
         .SyncNow => {
             let (ok, rep, msg) = donor.dispatch.sync(app.data_dir, app.cfg, app.ident)
+            refresh_operation_status(mut app)
+            refresh_sync_history(mut app)
+            app.sync_history_page = 0u64
             if !ok {
                 set_notice(mut app, 2, msg)
                 return
@@ -2141,11 +2218,11 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         .BrowseOpenExclusion => open_exclusion_browser(mut app),
         .BrowseClose => close_browser(mut app),
         .BrowseRoot => {
-            if browser_source_rooted(app) { sync_browser_root(mut app) }
+            if browser_local_data_rooted(app) { sync_browser_root(mut app) }
         }
-        .BrowseSource(i) => {
-            if browser_source_rooted(app) && i < app.cfg.sources.len() {
-                app.browser_source = app.cfg.sources[i].label.clone()
+        .BrowseLocalData(i) => {
+            if browser_local_data_rooted(app) && i < app.cfg.local_data.len() {
+                app.browser_local_data = app.cfg.local_data[i].label.clone()
                 app.browser_rel = ""
                 app.browser_selected = ""
                 app.browser_filter = ""
@@ -2154,7 +2231,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             }
         }
         .BrowseDir(target) => {
-            if browser_source_rooted(app) {
+            if browser_local_data_rooted(app) {
                 app.browser_rel = target.clone()
                 app.browser_selected = ""
                 app.browser_filter = ""
@@ -2168,8 +2245,8 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             }
         }
         .BrowseUp => {
-            if browser_source_rooted(app) {
-                if app.browser_source.is_empty() { return }
+            if browser_local_data_rooted(app) {
+                if app.browser_local_data.is_empty() { return }
                 if app.browser_rel.is_empty() {
                     sync_browser_root(mut app)
                 } else {
@@ -2230,13 +2307,13 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 let target = app.browser_folder_target
                 close_browser(mut app)
                 match target {
-                    .Source => {
-                        app.src_input = chosen
-                        handle(mut app, .SourceAdd)
+                    .LocalData => {
+                        app.local_input = chosen
+                        handle(mut app, .LocalDataAdd)
                     }
-                    .Destination => {
+                    .RemoteData => {
                         app.f_prefix = chosen
-                        save_dest_draft(mut app)
+                        save_remote_draft(mut app)
                     }
                     .RestoreTarget => app.f_target = chosen,
                     .SyncAlternate => {
@@ -2296,10 +2373,19 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 refresh_sync_rows_for_policy(mut app)
             }
         }
-        .RefreshSyncRows => refresh_sync_rows(mut app),
+        .RefreshSyncRows => {
+            refresh_sync_rows(mut app)
+            refresh_sync_history(mut app)
+        },
         .SyncFilter(s) => {
             app.sync_filter = s.clone()
             refresh_sync_matches(mut app)
+        },
+        .SyncHistoryPage(p) => {
+            let pages = sync_history_page_count(app.sync_history.len())
+            if p < pages {
+                app.sync_history_page = p
+            }
         },
         .PickMachine(i) => {
             if i < app.snapshots.len() {
@@ -2374,37 +2460,21 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             let _ = persist(mut app)
             set_notice(mut app, 1, "Machine name updated")
         }
-        .SaveDestination => {
-            let problem = validate_dest(app)
+        .SaveRemoteData => {
+            let problem = validate_remote(app)
             if !problem.is_empty() {
                 set_notice(mut app, 2, problem)
                 return
             }
-            if !commit_destination(mut app) {
+            if !commit_remote_data(mut app) {
                 return
             }
             app.f_secret = ""
             clear_secret_field(mut app.sec_secret)
             hide_secret_field(app.f_access.clone(), mut app.sec_access)
-            set_notice(mut app, 1, "Destination saved · credentials sealed in vault")
+            set_notice(mut app, 1, "Remote Data saved · credentials sealed in vault")
             refresh_snapshots(mut app)
             refresh_backup_sizes(mut app)
-        }
-        .TestDestination => {
-            let problem = validate_dest(app)
-            if !problem.is_empty() {
-                set_notice(mut app, 2, problem)
-                return
-            }
-            if !commit_destination(mut app) {
-                return
-            }
-            let (ok, msg) = donor.dispatch.check_destination(app.data_dir, app.cfg)
-            if ok {
-                set_notice(mut app, 1, "Connection test passed: $msg")
-            } else {
-                set_notice(mut app, 2, "Connection test failed: $msg")
-            }
         }
         .SetPassphrase => {
             if app.f_pass.len() < 8 {
@@ -2669,6 +2739,10 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         .HideToTray => app.hidden_to_tray = true,
         .ShowFromTray => app.hidden_to_tray = false,
         .QuitApp => {}
+        .WindowDrag => {}
+        .WindowResize(_) => {}
+        .WindowMinimize => {}
+        .WindowToggleMaximize => {}
     }
 }
 
@@ -2766,8 +2840,8 @@ pub fn backup_progress_fraction(live: BackupLive) -> f32 {
 }
 
 /// Bytes covered so far during a live backup: protected gains what pending loses, keeping the
-/// two tanks' source-byte total constant while the worker runs. The baseline `protected_bytes`
-/// is source data covered by the last completed snapshot (never destination object bytes, which
+/// two tanks' local-data total constant while the worker runs. The baseline `protected_bytes`
+/// is local data covered by the last completed snapshot (never remote object bytes, which
 /// include deduplicated/compressed chunks and unreferenced uploads from failed runs).
 pub fn live_data_bytes(protected_bytes: u64, pending_bytes: u64, live: BackupLive) -> (u64, u64) {
     if !live.running || pending_bytes == 0u64 {
@@ -2965,7 +3039,7 @@ fn worker_alive(pid: u32) -> bool needs { std.sys.Process, std.sys.Fs } {
     !(state == 'Z' || state == 'X')
 }
 
-/// Transient destination failures worth retrying automatically without user action.
+/// Transient Remote Data failures worth retrying automatically without user action.
 fn backup_failure_is_transient(message: str) -> bool {
     message.contains("network error") || message.contains("server error") || message.contains("unexpected response")
 }
@@ -3036,7 +3110,7 @@ fn poll_backup_job(mut rt: Runtime, mut cmds: ui.Cmds<Msg>) -> bool needs {
 }
 
 pub fn runtime_handle(mut rt: Runtime, move message: Msg, mut cmds: ui.Cmds<Msg>) needs {
-    std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Process,
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
     std.tasks.Tasks, http.HostLookup, tls.Tls
 } {
     match move message {
@@ -3135,6 +3209,10 @@ pub fn runtime_handle(mut rt: Runtime, move message: Msg, mut cmds: ui.Cmds<Msg>
                 cmds.after(std.time.millis(STARTUP_REFRESH_POLL_MS), Msg.StartupRefreshTick)
             }
         },
+        .OperationTick => {
+            rt.app.operation_tick_armed = false
+            refresh_operation_status(mut rt.app)
+        },
         .FinishSetup => {
             let was_onboarded = rt.app.cfg.onboarded
             handle(mut rt.app, .FinishSetup)
@@ -3159,7 +3237,7 @@ pub fn finish_runtime(mut rt: Runtime) needs { std.sys.Fs } {
     }
 }
 
-pub fn init_runtime() -> Runtime needs { std.os.Libc, std.sys.Host, std.sys.Process } {
+pub fn init_runtime() -> Runtime needs { std.os.Libc, std.sys.Host, std.sys.Clock, std.sys.Process } {
     Runtime { app: init_app() }
 }
 
@@ -3263,6 +3341,10 @@ pub fn upload_icons(mut sh: ui.Window) -> IconSet needs { ui.WindowHost } {
         home: up_icon(mut sh, blood_icons.art.HOUSE, ink)
         window_minus: up_icon(mut sh, blood_icons.art.APP_WINDOW_MINUS, ink)
         power: up_icon(mut sh, blood_icons.art.CIRCLE_POWER, ink)
+        win_minimize: up_icon_px(mut sh, blood_icons.art.MINUS, ink, 96)
+        win_maximize: up_icon_px(mut sh, blood_icons.art.SQUARE, ink, 96)
+        win_restore: up_icon_px(mut sh, blood_icons.art.COPY, ink, 96)
+        win_close: up_icon_px(mut sh, blood_icons.art.X, ink, 96)
     }
 }
 
@@ -3291,12 +3373,12 @@ pub fn ensure_font(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
     ""
 }
 
-pub fn init_app() -> App needs { std.os.Libc, std.sys.Host, std.sys.Process } {
+pub fn init_app() -> App needs { std.os.Libc, std.sys.Host, std.sys.Clock, std.sys.Process } {
     let dir = donor.util.data_dir()
     init_app_at(dir)
 }
 
-pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.Process } {
+pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.Clock, std.sys.Process } {
     std.sys.Fs.make_dir_all(dir.clone()) catch { _ => {} }
     let default_name = donor.util.host_name()
     let ident = donor.identity.load_or_create(dir.clone(), default_name.clone()) catch {
@@ -3314,11 +3396,13 @@ pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.P
         donor.config.save(dir.clone(), cfg0) catch { _ => {} }
     }
     let app = App { data_dir: dir.clone(), cfg: cfg0, ident }
-    load_dest_fields(mut app)
+    load_remote_fields(mut app)
     load_sched_fields(mut app)
     app.f_name = app.cfg.name.clone()
     refresh_vault_flags(mut app)
     refresh_daemon_view_fast(mut app)
+    refresh_operation_status(mut app)
+    refresh_sync_history(mut app)
     if app.cfg.onboarded {
         if donor.model.does_backups(app.cfg) {
             app.page = .Backup
@@ -3336,19 +3420,19 @@ pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.P
         }
     } else {
         app.page = .Wizard
-        // On a first run, start the wizard with the home directory as a suggested source.
+        // On a first run, start the wizard with the home directory as suggested Local Data.
         if first_run {
             let home = donor.util.home_dir()
             if home != "/" {
-                let _ = donor.config.add_source(mut app.cfg, home)
+                let _ = donor.config.add_local_data(mut app.cfg, home)
             }
         }
         let saved_step = app.cfg.wizard_step
         if wizard_step_index(app.cfg, saved_step) is .Some(_) {
             app.wizard_step = saved_step
         } else if saved_step > WIZ_PURPOSE {
-            // A saved step from the old backup-first wizard maps to the destination gate.
-            app.wizard_step = WIZ_DESTINATION
+            // A saved step from the old backup-first wizard maps to the Remote Data gate.
+            app.wizard_step = WIZ_REMOTE_DATA
         } else {
             app.wizard_step = WIZ_PURPOSE
         }
@@ -3359,7 +3443,7 @@ pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.P
     app
 }
 
-/// Startup refresh of destination data for an already configured machine.
+/// Startup refresh of Remote Data for an already configured machine.
 pub fn first_refresh(mut app: App) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     refresh_snapshots(mut app)
     if donor.model.does_backups(app.cfg) {

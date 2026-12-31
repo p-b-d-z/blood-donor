@@ -18,8 +18,8 @@ priv fn base_cfg(ident: donor.model.Identity, src: str, bucket: str) -> donor.mo
         mode: .Backup
         onboarded: true
     }
-    let _ = donor.config.add_source(mut cfg, src)
-    cfg.destination = donor.model.Destination { name: "bucket", kind: .LocalFolder, prefix: bucket.clone() }
+    let _ = donor.config.add_local_data(mut cfg, src)
+    cfg.remote_data = donor.model.RemoteData { name: "bucket", kind: .LocalFolder, prefix: bucket.clone() }
     cfg.backup = donor.model.BackupOptions {
         chunking: .FastCdc
         cdc_min: 4096
@@ -265,7 +265,7 @@ test "daemon tick delayed sync waits for the settle window; immediate syncs on n
         let ident = donor.identity.create(data, "sync-machine")?
         let cfg = base_cfg(ident, src, bucket)
         cfg.schedule.backup = donor.model.BackupSchedule { mode: .Manual }
-        let root = cfg.sources[0].label.clone()
+        let root = cfg.local_data[0].label.clone()
         cfg.sync.enabled = ["$root/."]
         cfg.schedule.sync = donor.model.SyncSchedule { frequency: .Delayed, poll_secs: 1, delay_secs: 10 }
         let rt = donor.daemon.DaemonRuntime {}

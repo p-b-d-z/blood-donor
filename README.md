@@ -19,32 +19,41 @@ from the [Blood Icons](https://bloodcode.dev/icons/) set. The same engines power
 ## Features
 
 - **First-run wizard** starts with the machine's purpose (Backup, Sync or Restore). Backup and
-  sync-with-backup then walk sources -> exclusions -> preview -> destination; sync-only and
-  restore skip the backup source/exclusion/preview gates and only ask where data/snapshots go.
+  sync-with-backup then walk Local Data -> Exclusions -> Preview -> Remote Data; sync-only and
+  restore skip the Local Data/exclusion/preview gates and only ask where data/snapshots go.
 - **Preview before the first backup**: files/size included, items/size excluded, and a clickable
   ncdu-style folder-size breakdown with a pie chart of the top folders; clicking a folder, bar,
   slice, or legend row drills into that path.
 - **Exclusions** by folder (whole subtree), file (name or glob) or extension, with suggested
   presets and per-rule on/off switches.
-- **Destinations**: S3-compatible (endpoint + bucket + key pair), Cloudflare R2 (account ID +
+- **Remote Data**: S3-compatible (endpoint + bucket + key pair), Cloudflare R2 (account ID +
   key pair), AWS S3 with IAM keys (or `AWS_*` env vars), AWS S3 assuming a role through STS, and
-  a local folder.
+  a local folder. Local Data is what this machine backs up and syncs; Remote Data is the shared
+  store it talks to.
 - **Post-quantum credential vault**: a random master key encrypted with ChaCha20-Poly1305 wraps
-  the destination credentials; that master key is wrapped by **ML-KEM-768** (FIPS 203) to this
+  the Remote Data credentials; that master key is wrapped by **ML-KEM-768** (FIPS 203) to this
   machine's device key, and optionally by an **Argon2id** passphrase envelope for recovery kits.
   Secrets never appear in `config.json`.
 - **Fast, incremental, deduplicated backups**: content-defined (FastCDC) or fixed chunking,
-  BLAKE3 content ids, zstd compression, a size+mtime scan cache, destination chunk cache and
+  BLAKE3 content ids, zstd compression, a size+mtime scan cache, Remote Data chunk cache and
   batched uploads. Defaults were chosen from benchmarks (see [docs/benchmarks.md](docs/benchmarks.md)).
 - **Signed manifests and snapshots** (Ed25519), a machine ID generated at first run, and pinned
-  peer keys. Any machine with destination access and a pinned key can restore any snapshot.
+  peer keys. Any machine with Remote Data access and a pinned key can restore any snapshot.
 - **Path-scoped, three-way sync** for one or more machines: enable sync per folder or per file.
   Concurrent edits never overwrite each other — the local file stays and the remote version is
   saved as `<name>.conflict-<machine>-<hash>`. Deletions move to Donor's trash.
+- **Rolling sync history** on the Sync page: paginated newest-first list of files that were added
+  or changed by sync, with the file name, pushed/pulled/conflict action, timestamp and size
+  (latest 100 changes kept in `sync-history.json`).
+- **Live operation status**: while a backup, sync, promote or restore runs (manual or daemon),
+  `operation-status.json` records what is running, whether it came from the background daemon,
+  its pid and start time. The Sync and Automation pages show a progress banner and disable
+  conflicting actions; refused runs name the active operation and elapsed time instead of a raw
+  lock error.
 - **"Make active"** (`promote`): publish the current local content of a folder or file
   as the dataset every other machine adopts on its next sync, keeping any differing local work
   as a conflict copy.
-- **Three machine modes**: Backup, Sync (with an optional "also a backup source" switch) and
+- **Three machine modes**: Backup, Sync (with an optional "also publish backups" switch) and
   Restore (receive-only: pulls synced data and restores, never uploads or publishes).
 - **Hands-off daemon**: a `systemd --user` service (`donor.service`) runs scheduled backups
   (manual/continuous/every-N-minutes/hourly/nightly) and automatic sync (manual/immediate/delayed
@@ -176,8 +185,11 @@ generated hicolor PNG/SVG icon set and a `blood-donor.desktop` launcher under `~
 `donor-cli`) when `gio` is available. The running window sets X11 `_NET_WM_ICON` from the same
 embedded icon, and a StatusNotifierItem tray icon (live status line, Show Blood Donor, Backup,
 Sync, Restore, Settings and Quit) is registered on the session bus. Closing the window hides it
-to the tray; the sidebar has Hide to tray and Quit actions. A bare ELF binary has no portable embedded file-manager icon, so the launcher and
-icon-theme files are what desktop panels and file managers use.
+to the tray; the sidebar has Hide to tray and Quit actions. On Wayland, where GNOME does not
+provide server-side window decorations, the app draws its own client-side titlebar with drag,
+minimize, maximize/restore and close controls. A bare ELF binary has no portable embedded
+file-manager icon, so the launcher and icon-theme files are what desktop panels and file managers
+use.
 
 ## Use
 
@@ -187,33 +199,33 @@ icon-theme files are what desktop panels and file managers use.
 dist/donor
 ```
 
-First run opens the wizard with **Purpose -> (conditional setup) -> Destination**. The purpose step
-comes first and chooses **Backup**, **Sync** (with an optional "also a backup source" switch) or
+First run opens the wizard with **Purpose -> (conditional setup) -> Remote Data**. The purpose step
+comes first and chooses **Backup**, **Sync** (with an optional "also publish backups" switch) or
 **Restore**:
 
-- **Backup** and **Sync + backup source**: **Sources -> Exclusions -> Preview -> Destination**, where
+- **Backup** and **Sync + backups**: **Local Data -> Exclusions -> Preview -> Remote Data**, where
   the last step asks *Where should snapshots live?*
-- **Sync only**: skips sources, exclusions and preview. Its destination step asks *Where should the
-  data go?* (original location or alternate location) and *Where are the snapshots stored?*
+- **Sync only**: skips Local Data, exclusions and preview. Its Remote Data step asks *Where should
+  the data go?* (original location or alternate location) and *Where are the snapshots stored?*
 - **Restore**: skips backup setup and asks *Where are the snapshots stored?*
 
 Progress is saved as each step is edited, so closing and reopening resumes at the same step;
 credentials and passphrases are never written to `config.json`. Finishing creates the machine
 identity, seals credentials in the vault and opens the main window with up to four pages:
 
-- **Backup** (only for backup sources) — run a backup now (closing the app leaves it running and
+- **Backup** (only for machines that publish backups) — run a backup now (closing the app leaves it running and
   reopens back into it, or auto-resumes an interrupted run), see the most recent report, cached
   protected/pending data sizes and snapshot history.
-- **Sync** — backup sources browse their source folders to enable sync per folder or file; sync-only
-  clients see the catalog advertised by the primary backup source and click **Enable sync** on
+- **Sync** — publishing machines browse their Local Data folders to enable sync per folder or file;
+  sync-only clients see the catalog advertised by the primary publisher and click **Enable sync** on
   each advertised path they want. Run a sync, see the report, and use **Make active** /
   **Clear active** per path on publishing machines.
 - **Restore** — pick a machine (pin an untrusted key after comparing its fingerprint), pick a
   snapshot, browse to a target folder, choose options, and restore.
-- **Settings** — machine mode and sync direction/placement/retention/primary source
+- **Settings** — machine mode and sync direction/placement/retention/primary publisher
   controls, automation card for the daemon (service status/install/start/stop, backup schedule,
-  sync frequency/timing, last/next run), sources, exclusions, destination editor with
-  *Save destination* / *Test connection*, recovery passphrase (set/clear), **Export recovery
+  sync frequency/timing, last/next run), Local Data, exclusions, Remote Data editor with
+  *Save Remote Data* / *Test connection*, recovery passphrase (set/clear), **Export recovery
   kit** and **Import recovery kit** (camera QR, code paste or manual fields), plus pinned keys.
 
 ### Headless CLI (`donor-cli`)
@@ -221,9 +233,9 @@ identity, seals credentials in the vault and opens the main window with up to fo
 ```sh
 # First-run setup without the UI (credentials come from env and go into the vault)
 DONOR_ACCESS_KEY=... DONOR_SECRET_KEY=... \
-  donor-cli init --name laptop --source "$HOME" \
+  donor-cli init --name laptop --local-data "$HOME" \
     --exclude folder:.cache --exclude 'file:*.log' --exclude ext:iso \
-    --dest-kind r2 --account-id <account> --bucket <bucket> --prefix laptop
+    --remote-kind r2 --account-id <account> --bucket <bucket> --prefix laptop
 
 donor-cli status
 donor-cli backup
@@ -239,7 +251,7 @@ donor-cli unpromote home/Documents
 donor-cli passphrase set --passphrase '...'
 donor-cli kit export kit.pdf --passphrase '...'
 donor-cli kit import kit.pdf --passphrase '...'
-donor-cli check-destination
+donor-cli check-remote-data
 
 # Automation daemon and schedules
 donor-cli schedule                       # current cadence, daemon state, last/next runs
@@ -263,7 +275,7 @@ lists every flag.
 `DONOR_HOME` overrides the data directory (default `~/.local/share/blood-donor`), which is handy
 for tests and portable installs. `DONOR_FONT` overrides the font path.
 
-`--dest-kind` accepts `s3` (S3-compatible), `r2`, `aws` (IAM), `aws-role` (STS AssumeRole) and
+`--remote-kind` accepts `s3` (S3-compatible), `r2`, `aws` (IAM), `aws-role` (STS AssumeRole) and
 `dir` (local folder). For `aws-role` pass `--role-arn` and optionally `--external-id`; the base
 key pair is the vault key pair or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`. For AWS IAM the
 key pair may also come from those environment variables.
@@ -284,7 +296,7 @@ scan the PDF QR code with the system camera (uses `ffmpeg`; default `/dev/video0
 `donor-cli kit import FILE --passphrase P`, which accepts the PDF, its JSON attachment, a legacy
 JSON kit, or a file containing a `BDK1:` recovery code. B unwraps the master key, generates a
 **new local ML-KEM-768 device key**, re-wraps the master key to it, stores the same credentials,
-and pins A's signing key. Configure B's sources and destination (same bucket/folder), enable the
+and pins A's signing key. Configure B's Local Data and Remote Data (same bucket/folder), enable the
 same sync paths, and sync. A still needs to pin B's key (`donor-cli trust ...` or the **Trust
 key** button on the Restore page) before it accepts B's manifest or B's sync changes.
 
@@ -317,7 +329,8 @@ Logs go to journald (`journalctl --user -u donor.service`).
   mode/symlink-target only (exclusions respected), never file contents.
 - **Reliability**: one daemon per data dir via `flock` on `.daemon.lock`; every mutating
   operation (backup, sync, promote, restore, manual or daemon) takes a shared `.op.lock`, so
-  state is never written concurrently. Failed backups/syncs back off 30s → 60s → … → 1h.
+  state is never written concurrently; the holder publishes `operation-status.json` for live
+  status and human-readable busy errors. Failed backups/syncs back off 30s → 60s → … → 1h.
   `SIGTERM`/`SIGINT` stop cleanly and mark the service stopped.
 - **Status**: `<data_dir>/daemon-status.json` records pid/running, last/next backup and sync,
   failures/retries, last snapshot, sync push/pull/conflict counts and pending settle state. The
@@ -327,13 +340,13 @@ Logs go to journald (`journalctl --user -u donor.service`).
 
 ## How sync behaves
 
-- Sync is **off by default**. Only paths you enable (`root_label/path`, or `root_label/.` for a
-  whole source) participate; backups still cover everything not excluded.
+- Sync is **off by default**. Only paths you enable (`root_label/path`, or `root_label/.` for all
+  Local Data under a label) participate; backups still cover everything not excluded.
 - **Sync direction is machine-wide**: `TwoWay` publishes and pulls, `SendOnly` publishes only, and
   `ReceiveOnly` applies only from the primary publisher. Sync-only clients and Restore mode are
   always `ReceiveOnly`, so adding the app to an old machine cannot publish old data first.
-- A backup source publishes a signed catalog of its enabled sync paths and source mappings in its
-  manifest. Sync-only clients list that advertised catalog and must click **Enable sync** per path
+- A publishing machine publishes a signed catalog of its enabled sync paths and Local Data
+  mappings in its manifest. Sync-only clients list that advertised catalog and must click **Enable sync** per path
   to subscribe. Incoming data uses **original paths** by default or an **alternate folder**
   (`<alternate>/<root>/<path>`).
 - Receive-only replication is authoritative: replaced or deleted local files are moved under
@@ -441,6 +454,7 @@ assets/           Blood Mono, Blood Icons licences and generated icons/hicolor a
 docs/             architecture.md, benchmarks.md, raw benchmark outputs
 scripts/          build.sh, install.sh, install-desktop.sh, mock_s3.py, e2e-mock-s3.sh
 vendor/           bloodpdf (PDF), bqr (QR encode), barcode (QR decode) — MIT, vendored/patched for Blood 0.0.28
+vendor/patched/   Blood pkg/ui workspace members (ui, ui.app, ui.tokens, …) — MIT, patched from Blood 0.0.28
 screenshots/      Captured from the native app under Xephyr
 ```
 
@@ -456,7 +470,7 @@ log, object listing and screenshots are in [docs/r2-live-test.md](docs/r2-live-t
 
 `scripts/mock_s3.py` is a small S3 + STS server that verifies AWS SigV4 signatures on every
 request. `scripts/e2e-mock-s3.sh dist/donor-cli` starts it and runs init, backup, listing and
-restore for S3-compatible, Cloudflare R2, AWS IAM and AWS assumed-role (STS) destinations.
+restore for S3-compatible, Cloudflare R2, AWS IAM and AWS assumed-role (STS) Remote Data kinds.
 `http.Client` is told to allow loopback cleartext only because the endpoint is `http://127.0.0.1`.
 
 ## Third-party and licences
@@ -467,6 +481,7 @@ restore for S3-compatible, Cloudflare R2, AWS IAM and AWS assumed-role (STS) des
   (`assets/LICENSE-Blood-Icons.txt`, `assets/NOTICE-Blood-Icons.txt`).
 - `ml_kem` (wavey-ai/ml-kem-blood v0.2.0) — MIT.
 - `aws` (adonm/blood-aws v0.2.3) — Apache-2.0.
+- Blood `pkg/ui` (v0.0.28, commit `c3b7430`) — MIT, patched copies in `vendor/patched/`.
 - [bloodpdf](https://github.com/ilyasakin/bloodpdf) — MIT (`vendor/bloodpdf/LICENSE`).
 - [bqr](https://github.com/B-Kingston/bqr) — MIT (`vendor/bqr/LICENSE`, `vendor/bqr/THIRD_PARTY_NOTICES`).
 - [barcode-detector](https://github.com/jacksierkstra/barcode-detector) — MIT (`vendor/barcode/LICENSE`).

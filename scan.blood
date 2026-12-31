@@ -1,4 +1,4 @@
-/// Walks backup sources, applies exclusion rules, and reports exactly what is included and what
+/// Walks local data folders, applies exclusion rules, and reports exactly what is included and what
 /// an exclusion removed. Used both by the first-run preview and by backups/sync.
 namespace donor.scan
 
@@ -45,7 +45,7 @@ pub struct FolderEntry {
     pub files: u64 = 0
 }
 
-/// Immediate children and direct-file totals for one folder (`path == ""` is the all-sources view).
+/// Immediate children and direct-file totals for one folder (`path == ""` is the all-local-data view).
 @derive(Eq, Show)
 pub struct FolderListing {
     pub path: str = ""
@@ -98,12 +98,12 @@ fn hit_rule(mut res: ScanResult, rule_idx: u64, count: u64, bytes: u64) {
     res.stats.by_rule[rule_idx].bytes += bytes
 }
 
-/// Scans every configured source. Excluded folders are never descended into. `internal_dir`
+/// Scans every configured local data folder. Excluded folders are never descended into. `internal_dir`
 /// (Donor's own data directory) is always skipped without being reported as a user exclusion.
 pub fn scan(cfg: donor.model.MachineConfig, internal_dir: str, sample_limit: u64) -> ScanResult needs { std.sys.Fs } {
     let res = ScanResult {}
     let rules = cfg.exclusions
-    for src in cfg.sources {
+    for src in cfg.local_data {
         let base = std.path.normalize(src.path)
         let st = std.sys.Fs.lstat(base) catch {
             std.sys.IoError { .. } => {
@@ -338,7 +338,7 @@ fn sync_walk(
 /// periodic pull/reconcile sync.
 pub fn sync_fingerprint(cfg: donor.model.MachineConfig, internal_dir: str) -> str needs { std.sys.Fs } {
     let lines: Vec<str> = []
-    for src in cfg.sources {
+    for src in cfg.local_data {
         let base = std.path.normalize(src.path)
         if !dir_relevant(cfg, src.label, "") {
             continue
@@ -392,7 +392,7 @@ fn collect_sync_dirs(
 /// plus relevant ancestors and descendants, respecting exclusions and the internal data-dir skip.
 pub fn sync_dirs(cfg: donor.model.MachineConfig, internal_dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    for src in cfg.sources {
+    for src in cfg.local_data {
         let base = std.path.normalize(src.path)
         if !dir_relevant(cfg, src.label, "") {
             continue
@@ -445,7 +445,7 @@ fn sort_folder_entries(mut items: Vec<FolderEntry>) {
     })
 }
 
-/// Full drill-down folder index: one listing per included directory plus the all-sources `""`
+/// Full drill-down folder index: one listing per included directory plus the all-local-data `""`
 /// listing, sorted by path for binary-search lookup in the UI.
 pub fn folder_listings(res: ScanResult) -> Vec<FolderListing> {
     let dirs: Map<str, DirAccum> = Map.new()
@@ -523,7 +523,7 @@ pub fn folder_listings(res: ScanResult) -> Vec<FolderListing> {
     listings
 }
 
-/// Included file bytes grouped by each source's top-level folder (or root files), largest first.
+/// Included file bytes grouped by each local data folder's top-level folder (or root files), largest first.
 pub fn folder_sizes(res: ScanResult) -> Vec<FolderSize> {
     let out: Vec<FolderSize> = []
     for f in res.files {

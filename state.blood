@@ -1,5 +1,5 @@
 /// Per-machine local state: the file scan cache, sync baselines and last-run markers
-/// (`<data_dir>/state.json`), plus per-destination chunk caches (`<data_dir>/cache/`).
+/// (`<data_dir>/state.json`), plus per-remote-data chunk caches (`<data_dir>/cache/`).
 namespace donor.state
 
 @derive(Eq, Show, std.Json)
@@ -214,7 +214,7 @@ pub fn clear_conflict(mut st: MachineState, key: str) {
     st.conflicts = kept
 }
 
-/// Drops scan-cache entries for a removed source label.
+/// Drops scan-cache entries for a removed local data label.
 pub fn drop_root_cache(mut st: MachineState, root: str) {
     let kept = Vec.with_capacity<CachedFile>(st.files.len())
     for f in st.files {
@@ -225,36 +225,36 @@ pub fn drop_root_cache(mut st: MachineState, root: str) {
     st.files = kept
 }
 
-// ── Per-destination chunk cache ──────────────────────────────────────────────
+// ── Per-remote-data chunk cache ──────────────────────────────────────────────
 
 @derive(Eq, Show, std.Json)
 pub struct ChunkCache {
     pub version: u64 = 1
-    pub destination_id: str = ""
-    /// Object keys known to exist in the destination.
+    pub remote_data_id: str = ""
+    /// Object keys known to exist in remote data.
     pub keys: Vec<str> = []
-    /// True once a full run finished against this destination; while false, unseen chunks are
+    /// True once a full run finished against this remote data store; while false, unseen chunks are
     /// probed with HEAD before being uploaded.
     pub complete: bool = false
     pub updated_at: i64 = 0
 }
 
-/// `<data_dir>/cache/<destination_id>.json`.
-pub fn chunk_cache_path(dir: str, destination_id: str) -> str {
-    std.path.join(std.path.join(dir, "cache"), "$destination_id.json")
+/// `<data_dir>/cache/<remote_data_id>.json`.
+pub fn chunk_cache_path(dir: str, remote_data_id: str) -> str {
+    std.path.join(std.path.join(dir, "cache"), "$remote_data_id.json")
 }
 
-/// Loads the set of chunk object keys already known to exist in a destination.
-pub fn load_chunk_cache(dir: str, destination_id: str) -> ChunkCache needs { std.sys.Fs } {
-    let empty = ChunkCache { destination_id: destination_id.clone() }
-    let path = chunk_cache_path(dir, destination_id)
+/// Loads the set of chunk object keys already known to exist in remote data.
+pub fn load_chunk_cache(dir: str, remote_data_id: str) -> ChunkCache needs { std.sys.Fs } {
+    let empty = ChunkCache { remote_data_id: remote_data_id.clone() }
+    let path = chunk_cache_path(dir, remote_data_id)
     let present = std.sys.Fs.exists(path) catch { _ => return empty }
     if !present {
         return empty
     }
     let text = std.sys.Fs.read_text(path) catch { _ => return empty }
     let c = std.json.decode<ChunkCache>(text) ?? return empty
-    if c.destination_id != destination_id {
+    if c.remote_data_id != remote_data_id {
         return empty
     }
     c
@@ -262,7 +262,7 @@ pub fn load_chunk_cache(dir: str, destination_id: str) -> ChunkCache needs { std
 
 /// Saves a chunk cache.
 pub fn save_chunk_cache(dir: str, cache: ChunkCache) -> bool needs { std.sys.Fs } {
-    let path = chunk_cache_path(dir, cache.destination_id)
+    let path = chunk_cache_path(dir, cache.remote_data_id)
     let parent = std.path.parent(path) ?? ""
     if !parent.is_empty() {
         std.sys.Fs.make_dir_all(parent) catch { _ => return false }
@@ -270,4 +270,113 @@ pub fn save_chunk_cache(dir: str, cache: ChunkCache) -> bool needs { std.sys.Fs 
     let text = std.json.encode(cache)
     std.sys.Fs.write_atomic(path, text) catch { _ => return false }
     true
+}
+
+// ── Rolling sync history ─────────────────────────────────────────────────────
+
+/// How many file-level sync events are kept in the rolling history file.
+pub const SYNC_HISTORY_LIMIT: u64 = 100u64
+pub const SYNC_HISTORY_VERSION: u64 = 2u64
+
+/// What sync did to one file.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SyncHistoryAction {
+    Pushed
+    Pulled
+    Conflict
+}
+
+/// One recorded file change from a sync run, newest entries first in the file.
+@derive(Eq, Show, std.Json)
+pub struct SyncHistoryEntry {
+    /// Wall-clock nanoseconds when the change happened.
+    pub at: i64 = 0
+    /// Sync key (`<root>/<relative/path>`).
+    pub key: str = ""
+    pub action: SyncHistoryAction = SyncHistoryAction.Pushed
+    /// File size in bytes (0 for deletions and empty files).
+    pub bytes: u64 = 0
+}
+
+/// `<data_dir>/sync-history.json`, a bounded rolling log of synced file changes, newest first.
+@derive(Eq, Show, std.Json)
+pub struct SyncHistory {
+    pub version: u64 = SYNC_HISTORY_VERSION
+    pub entries: Vec<SyncHistoryEntry> = []
+}
+
+pub fn sync_history_path(dir: str) -> str {
+    std.path.join(dir, "sync-history.json")
+}
+
+/// Sorts entries newest first (stable for equal timestamps) and keeps at most the rolling limit.
+fn normalize_sync_history(move entries: Vec<SyncHistoryEntry>) -> Vec<SyncHistoryEntry> {
+    let out = entries
+    if out.len() > 1u64 {
+        let i = 1u64
+        while i < out.len() {
+            let j = i
+            while j > 0u64 && out[j].at > out[j - 1u64].at {
+                let tmp = out[j - 1u64].clone()
+                out[j - 1u64] = out[j].clone()
+                out[j] = tmp
+                j -= 1u64
+            }
+            i += 1u64
+        }
+    }
+    if out.len() > SYNC_HISTORY_LIMIT {
+        let trimmed: Vec<SyncHistoryEntry> = Vec.with_capacity(SYNC_HISTORY_LIMIT)
+        for i in 0..SYNC_HISTORY_LIMIT {
+            trimmed.push(out[i].clone())
+        }
+        return trimmed
+    }
+    out
+}
+
+/// Loads the rolling sync history; missing, malformed or old-version files start empty.
+pub fn load_sync_history(dir: str) -> SyncHistory needs { std.sys.Fs } {
+    let empty = SyncHistory {}
+    let path = sync_history_path(dir)
+    let present = std.sys.Fs.exists(path) catch { _ => return empty }
+    if !present {
+        return empty
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => return empty }
+    let h = std.json.decode<SyncHistory>(text) ?? return empty
+    if h.version != SYNC_HISTORY_VERSION {
+        return empty
+    }
+    SyncHistory { version: SYNC_HISTORY_VERSION, entries: normalize_sync_history(move h.entries) }
+}
+
+/// Saves sync history atomically.
+pub fn save_sync_history(dir: str, hist: SyncHistory) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { _ => return false }
+    let text = std.json.encode(hist)
+    std.sys.Fs.write_atomic(sync_history_path(dir), text) catch { _ => return false }
+    true
+}
+
+/// Prepends a batch of file changes from one run, sorts newest first and trims to the rolling limit.
+pub fn append_sync_history_batch(dir: str, entries: Vec<SyncHistoryEntry>) -> SyncHistory needs { std.sys.Fs } {
+    let prev = load_sync_history(dir.clone())
+    let all: Vec<SyncHistoryEntry> = Vec.with_capacity(entries.len() + prev.entries.len())
+    for i in 0..entries.len() {
+        all.push(entries[i].clone())
+    }
+    for e in prev.entries {
+        all.push(e.clone())
+    }
+    let hist = SyncHistory { version: SYNC_HISTORY_VERSION, entries: normalize_sync_history(move all) }
+    let _ = save_sync_history(dir, hist.clone())
+    hist
+}
+
+/// Prepends one file change and trims to the rolling limit.
+pub fn append_sync_history(dir: str, move entry: SyncHistoryEntry) -> SyncHistory needs { std.sys.Fs } {
+    let one: Vec<SyncHistoryEntry> = Vec.new()
+    one.push(entry)
+    append_sync_history_batch(dir, one)
 }

@@ -1,6 +1,6 @@
 /// Post-quantum credential vault.
 ///
-/// A random 256-bit master key encrypts the destination credentials with ChaCha20-Poly1305. The
+/// A random 256-bit master key encrypts the remote data credentials with ChaCha20-Poly1305. The
 /// master key itself is wrapped by an ML-KEM-768 encapsulation (FIPS 203) to this machine's
 /// device key, and optionally by a passphrase-derived key (Argon2id) for recovery and for moving
 /// the workspace to another machine. The device decapsulation key lives in `device.key` (0600).
@@ -360,8 +360,8 @@ pub fn clear_passphrase(dir: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock
     save_doc(dir, doc)?
 }
 
-/// Stores one destination's credentials (replacing any with the same name).
-pub fn put_creds(dir: str, creds: donor.model.DestinationCreds) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
+/// Stores remote data credentials (replacing any with the same name).
+pub fn put_creds(dir: str, creds: donor.model.RemoteDataCreds) needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { VaultError } {
     let secrets = load_secrets(dir)?
     let i: u64 = 0
     let replaced = false
@@ -379,8 +379,8 @@ pub fn put_creds(dir: str, creds: donor.model.DestinationCreds) needs { std.os.L
     save_secrets(dir, secrets)?
 }
 
-/// Fetches one destination's credentials by profile name.
-pub fn get_creds(dir: str, name: str) -> Option<donor.model.DestinationCreds> needs { std.os.Libc, std.sys.Fs } {
+/// Fetches remote data credentials by profile name.
+pub fn get_creds(dir: str, name: str) -> Option<donor.model.RemoteDataCreds> needs { std.os.Libc, std.sys.Fs } {
     let secrets = load_secrets(dir) catch { _ => return .None }
     for c in secrets.creds {
         if c.name == name {

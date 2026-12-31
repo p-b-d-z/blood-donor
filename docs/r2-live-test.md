@@ -1,10 +1,10 @@
 # Live Cloudflare R2 test (UI under Xephyr + CLI)
 
-Date: 2026-12-30. Destination: Cloudflare R2, bucket `blood-donor`, key prefix `test-laptop`.
+Date: 2026-12-30. Remote Data: Cloudflare R2, bucket `blood-donor`, key prefix `test-laptop`.
 The credentials came from the user's share link and were entered through the app's wizard (sealed
 into the ML-KEM-768 vault). The Secret Access Key was never captured in any screenshot and no
 credential is stored in this repository; the Access Key ID (an identifier, not the secret) is
-visible in the destination and settings fields of two screenshots.
+visible in the Remote Data and settings fields of two screenshots.
 
 Screenshots are in `screenshots/r2/`.
 
@@ -20,13 +20,13 @@ Screenshots are in `screenshots/r2/`.
 Fresh data directory, HOME = a test home (~742 KB across 5 files: text documents, a 700 KB
 binary blob, pictures, caches, `node_modules`, `*.log`, `*.tmp`).
 
-1. Wizard: Sources -> Exclusions (added the 9 suggested presets) -> Preview
+1. Wizard: Local Data -> Exclusions (added the 9 suggested presets) -> Preview
    (`01-wizard-sources.png`, `02-preview.png`).
-2. Destination step: picked **Cloudflare R2**, entered Cloudflare account ID, bucket
+2. Remote Data step: picked **Cloudflare R2**, entered Cloudflare account ID, bucket
    `blood-donor`, prefix `test-laptop`, Access Key ID, Secret Access Key
    (`03-r2-destination-filled.png` was captured before the secret was typed).
 3. **Test connection** -> passed; **Finish setup** ->
-   *"Setup complete. destination is reachable. Your machine id is m_33c8b33992e2d0ff."*
+   *"Setup complete. remote data is reachable. Your machine id is m_33c8b33992e2d0ff."*
    (`04-setup-complete.png`).
 
 ## 3. Backup (UI)
@@ -41,7 +41,7 @@ binary blob, pictures, caches, `node_modules`, `*.log`, `*.tmp`).
   - `machines/m_33c8b33992e2d0ff/snapshots/s_20261230-033703_4c88acfa.json` (2,805 B)
 - Second (incremental) backup (`05b-backup-incremental.png`): snapshot
   `s_20261230-033752_64694548`, **0 new chunks, 0 B uploaded**, 5 cached files, **693 ms**.
-  The snapshot is listed from R2 in the "Snapshots in the destination" card.
+  The snapshot is listed from R2 in the "Snapshots in Remote Data" card.
 
 ## 4. Sync and promotion (UI)
 
@@ -59,7 +59,7 @@ binary blob, pictures, caches, `node_modules`, `*.log`, `*.tmp`).
 - UI (`08-restore-r2.png`): Restore page listed the two snapshots from R2; restored the first
   snapshot to `/tmp/opencode/r2-restore`:
   *"Restored 5 file(s), 2 folder(s), 0 symlink(s) (742.5 KB) in 1624 ms"*, 5 chunks verified.
-  SHA-256 of all 5 restored files matched the source files.
+  SHA-256 of all 5 restored files matched the local files.
 - CLI on the same state (`dist/donor-cli restore s_20261230-033703_4c88acfa --target ...`):
   5 files, 5 chunks, 742.5 KB, 970 ms, 5/5 SHA-256 match.
 
@@ -68,13 +68,13 @@ binary blob, pictures, caches, `node_modules`, `*.log`, `*.tmp`).
 ```
 $ donor-cli status
 machine      m_33c8b33992e2d0ff (machine)
-mode         backup · backup source
+mode         backup · publishes backups
 vault        present · data /tmp/opencode/r2-state
-destination  Cloudflare R2 blood-donor
+remote data  Cloudflare R2 blood-donor
 sync paths   1 enabled, 1 active everywhere   (r2-home/Documents [active everywhere])
 
-$ donor-cli check-destination
-ok: destination is reachable
+$ donor-cli check-remote-data
+ok: remote data is reachable
 
 $ donor-cli machines
 m_33c8b33992e2d0ff  machine  self  ebd2:b2de:ba8d  snapshots=2
@@ -99,7 +99,7 @@ sync done  (388 ms)
   `ffi: Ffi {}` solely for `fchmod`/`lstat`.
 - Verified after the fix: a fresh `init` produces `device.key`, `vault.json`, `machine.json` at
   600 (config stays 644, it holds no secrets); the existing test state was repaired to 600 on
-  the next CLI unlock; `check-destination` against R2 still returned ok.
+  the next CLI unlock; `check-remote-data` against R2 still returned ok.
 
 ## 8. Test data left in the bucket
 
@@ -111,13 +111,13 @@ updated manifest and `sync/active.json`. Delete the `test-laptop/` prefix in the
 
 | File | Shows |
 |---|---|
-| `screenshots/r2/01-wizard-sources.png` | Wizard step 1 (sources) |
+| `screenshots/r2/01-wizard-sources.png` | Wizard step 1 (Local Data) |
 | `screenshots/r2/02-preview.png` | Wizard preview: 5 files/2.2 KB included, 3 items excluded |
 | `screenshots/r2/03-r2-destination-filled.png` | Cloudflare R2 selected; account ID, bucket, prefix, access key ID typed (secret empty) |
-| `screenshots/r2/04-setup-complete.png` | "Setup complete. destination is reachable." on the Backup page |
+| `screenshots/r2/04-setup-complete.png` | "Setup complete. remote data is reachable." on the Backup page |
 | `screenshots/r2/05-backup-r2.png` | First backup: 5 new chunks, 684.8 KB, 3212 ms, snapshot listed from R2 |
 | `screenshots/r2/05b-backup-incremental.png` | Second backup: 0 new chunks, 693 ms, 5 cached files |
 | `screenshots/r2/06-sync-r2.png` | Sync now: pushed 3, 0 chunks uploaded, 774 ms |
 | `screenshots/r2/07-promote-r2.png` | "Make active everywhere" applied to `r2-home/Documents` |
 | `screenshots/r2/08-restore-r2.png` | Restore from R2: 5 files, 742.5 KB, 1624 ms, 5 chunks verified |
-| `screenshots/r2/09-settings-r2.png` | Settings: R2 destination, ML-KEM-768 vault, stored key hint |
+| `screenshots/r2/09-settings-r2.png` | Settings: R2 Remote Data, ML-KEM-768 vault, stored key hint |

@@ -35,7 +35,7 @@ What this shows:
 ## 2. End-to-end on real files and a directory store (`donor-cli bench`)
 
 32 MiB synthetic corpus: four 4 MiB text documents, four 4 MiB incompressible blobs, 48 small
-source files. Each variant used a fresh state directory and fresh bucket. "Shift" inserts two
+small files. Each variant used a fresh state directory and fresh bucket. "Shift" inserts two
 lines at the start of one 4 MiB text document and runs an incremental backup: it measures how
 much is re-uploaded when content moves.
 
@@ -56,13 +56,13 @@ What this shows:
 - Warm incremental backups are effectively free (0.4–0.5 ms): unchanged files are served from
   the size+mtime scan cache without reading or hashing them.
 - zstd stores 38% less data for this mix and costs ~2× CPU time; worthwhile for any remote
-  destination, so it is the default.
+  Remote Data store, so it is the default.
 - On shifted edits, fixed chunking re-uploads the whole affected chunk (~970 KB), while FastCDC
   re-uploads only the chunks whose boundaries actually moved. `cdc 256K/1M/4M` re-uploads
   **3× less** than fixed 4M and keeps 2× fewer chunks than `cdc 64K/256K/1M` (fewer PUTs on S3,
   where request latency dominates).
 - Disabling zstd is 2.2× faster cold (931 MB/s) and is the right choice for incompressible data
-  (media, archives) or a local destination.
+  (media, archives) or a local-folder Remote Data store.
 
 ### Chosen defaults
 

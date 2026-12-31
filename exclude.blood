@@ -1,4 +1,4 @@
-/// Exclusion rules for backup sources: a file, a whole folder, or an extension.
+/// Exclusion rules for local data: a file, a whole folder, or an extension.
 namespace donor.exclude
 
 @derive(Copy, Eq, Show, std.Json)
@@ -85,7 +85,7 @@ pub fn normalize_path_pattern(pattern: str) -> str {
     out.to_owned()
 }
 
-/// Whether folder `rel_dir` (relative to the source root, `""` for the root itself), whose final
+/// Whether folder `rel_dir` (relative to the local data root, `""` for the root itself), whose final
 /// component is `name`, matches the rule.
 pub fn folder_matches(r: Rule, rel_dir: str, name: str) -> bool {
     if r.kind != .Folder {
@@ -108,7 +108,7 @@ pub fn folder_matches(r: Rule, rel_dir: str, name: str) -> bool {
     glob_match(p, rel) || glob_match(p, name)
 }
 
-/// Whether file `rel_path` (relative to the source root) with final component `name` matches.
+/// Whether file `rel_path` (relative to the local data root) with final component `name` matches.
 pub fn file_matches(r: Rule, rel_path: str, name: str) -> bool {
     match r.kind {
         .Folder => false,

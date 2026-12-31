@@ -1,4 +1,4 @@
 Workspace {
-    members: [".", "vendor/*"]
+    members: [".", "vendor/*", "vendor/patched/*"]
     toolchain: "0.0.28"
 }

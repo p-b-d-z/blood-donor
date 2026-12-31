@@ -14,9 +14,9 @@ priv fn make_machine(root: str, name: str, bucket: str) -> Sim needs { std.os.Li
     std.sys.Fs.make_dir_all(home)?
     let ident = donor.identity.create(dir, name)?
     let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: name.clone(), mode: .Backup, onboarded: true }
-    let _ = donor.config.add_source(mut cfg, home)
+    let _ = donor.config.add_local_data(mut cfg, home)
     cfg.sync.enabled = ["home/."]
-    cfg.destination = donor.model.Destination { name: "bucket", kind: .LocalFolder, prefix: bucket.clone() }
+    cfg.remote_data = donor.model.RemoteData { name: "bucket", kind: .LocalFolder, prefix: bucket.clone() }
     cfg.backup = donor.model.BackupOptions { chunking: .FastCdc, cdc_min: 1024, cdc_avg: 4096, cdc_max: 16384, compression: .Zstd }
     Sim { dir, home, ident, cfg }
 }
@@ -439,7 +439,7 @@ test "publisher catalog and receiver subscriptions with alternate placement" {
         c.cfg.sync.direction = .TwoWay
         assert donor.model.sync_direction(c.cfg) == .ReceiveOnly && !donor.model.can_publish(c.cfg)
         c.cfg.sync.enabled = []
-        c.cfg.sources = []
+        c.cfg.local_data = []
         let alt = t.join("Incoming")?
         c.cfg.sync.placement = .Alternate
         c.cfg.sync.alternate_path = alt.clone()
@@ -558,5 +558,143 @@ test "promoting a folder covers every synced file inside it" {
             assert ra2.active_applied == 0 && ra2.conflicts == 0 && rb2.conflicts == 0
             assert read(b.home, "Documents/a.txt")? == "B edit a"
         }
+    }
+}
+
+test "sync history keeps newest file changes first and trims to the rolling limit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-history")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let total = donor.state.SYNC_HISTORY_LIMIT + 4u64
+        for i in 0..total {
+            let action = if i % 3u64 == 0u64 {
+                donor.state.SyncHistoryAction.Pushed
+            } else if i % 3u64 == 1u64 {
+                donor.state.SyncHistoryAction.Pulled
+            } else {
+                donor.state.SyncHistoryAction.Conflict
+            }
+            let entry = donor.state.SyncHistoryEntry {
+                at: (i + 1u64).to_i64() * 1_000_000_000i64
+                key: "home/file_$i.txt"
+                action
+                bytes: i * 10u64
+            }
+            let _ = donor.state.append_sync_history(dir, entry)
+        }
+        let hist = donor.state.load_sync_history(dir)
+        assert hist.entries.len() == donor.state.SYNC_HISTORY_LIMIT
+        assert hist.entries[0].key == "home/file_${total - 1u64}.txt"
+        assert hist.entries[0].bytes == (total - 1u64) * 10u64
+        assert hist.entries[0].at > hist.entries[1].at
+        assert hist.entries[hist.entries.len() - 1u64].key == "home/file_${total - donor.state.SYNC_HISTORY_LIMIT}.txt"
+        // Persisted entries stay newest first after reload.
+        let reloaded = donor.state.load_sync_history(dir)
+        assert reloaded.entries.len() == donor.state.SYNC_HISTORY_LIMIT
+        assert reloaded.entries[0].key == hist.entries[0].key
+    }
+}
+
+test "dispatch sync records only added or changed files in history" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-history-dispatch")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        write(a.home, "notes.txt", "history")?
+        let (ok, rep, msg) = donor.dispatch.sync(a.dir, a.cfg, a.ident)
+        assert ok && msg.is_empty() && rep.pushed >= 1u64
+        let h1 = donor.state.load_sync_history(a.dir)
+        assert h1.entries.len() == 1u64
+        assert h1.entries[0].key == "home/notes.txt" && h1.entries[0].action == .Pushed
+        assert h1.entries[0].bytes == 7u64 && h1.entries[0].at > 0i64
+
+        // A run with no file changes adds nothing to history.
+        let (ok_noop, rep_noop, _) = donor.dispatch.sync(a.dir, a.cfg, a.ident)
+        assert ok_noop && rep_noop.pushed == 0u64 && rep_noop.pulled == 0u64
+        assert donor.state.load_sync_history(a.dir).entries.len() == 1u64
+
+        // A failed attempt has no file changes and does not add a run entry.
+        let held = std.sys.Fs.try_lock_path(std.path.join(a.dir.clone(), "op"), .Exclusive) catch { _ => .None }
+        let .Some(op_lock) = held else {
+            assert false
+            return
+        }
+        let (ok2, _, msg2) = donor.dispatch.sync(a.dir, a.cfg, a.ident)
+        std.sys.Fs.Lock.release(move op_lock)
+        assert !ok2 && !msg2.is_empty()
+        assert msg2.contains("already running") && !msg2.contains("operation lock")
+        assert donor.state.load_sync_history(a.dir).entries.len() == 1u64
+
+        // A newly added file is the newest history row.
+        write(a.home, "second.txt", "more")?
+        let (ok3, _, _) = donor.dispatch.sync(a.dir, a.cfg, a.ident)
+        assert ok3
+        let h3 = donor.state.load_sync_history(a.dir)
+        assert h3.entries.len() == 2u64
+        assert h3.entries[0].key == "home/second.txt" && h3.entries[0].action == .Pushed
+        assert h3.entries[1].key == "home/notes.txt"
+
+        // Deleting a file is not shown as an added/changed file.
+        std.sys.Fs.remove(std.path.join(a.home.clone(), "second.txt"))?
+        let (ok_del, rep_del, _) = donor.dispatch.sync(a.dir, a.cfg, a.ident)
+        assert ok_del && rep_del.pushed >= 1u64
+        let h4 = donor.state.load_sync_history(a.dir)
+        assert h4.entries.len() == 2u64 && h4.entries[0].key == "home/second.txt"
+
+        // A peer pulling the file records the pulled file name on that machine.
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        let (ok_b, rep_b, _) = donor.dispatch.sync(b.dir, b.cfg, b.ident)
+        assert ok_b && rep_b.pulled >= 1u64
+        let hb = donor.state.load_sync_history(b.dir)
+        let saw_notes = false
+        for e in hb.entries {
+            if e.key == "home/notes.txt" && e.action == .Pulled {
+                saw_notes = true
+            }
+        }
+        assert saw_notes
+    }
+}
+
+test "dispatch lock failure names the running operation" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-lock-message")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let held = std.sys.Fs.try_lock_path(std.path.join(a.dir.clone(), "op"), .Exclusive) catch { _ => .None }
+        let .Some(op_lock) = held else {
+            assert false
+            return
+        }
+        let status = donor.dispatch.OperationStatus {
+            kind: "sync"
+            origin: "daemon"
+            pid: std.sys.Process.pid()
+            started_at: std.sys.Clock.wall().ns - 5_000_000_000i64
+        }
+        std.sys.Fs.write_atomic(donor.dispatch.operation_status_path(a.dir.clone()), std.json.encode(status)) catch { _ => assert false }
+        let (ok, _, msg) = donor.dispatch.sync(a.dir.clone(), a.cfg, a.ident)
+        std.sys.Fs.Lock.release(move op_lock)
+        assert !ok
+        assert msg.contains("sync failed: a background sync is already running")
+        assert msg.contains("running for")
+        assert !msg.contains("operation lock")
+        let loaded = donor.dispatch.load_operation(a.dir.clone())
+        assert loaded is .Some(op) && op.pid == std.sys.Process.pid()
+
+        // A marker whose process is gone is ignored, so a crash cannot block the UI forever.
+        let stale = donor.dispatch.OperationStatus {
+            kind: "backup"
+            origin: "daemon"
+            pid: 4_294_967_295u32
+            started_at: std.sys.Clock.wall().ns
+        }
+        std.sys.Fs.write_atomic(donor.dispatch.operation_status_path(a.dir.clone()), std.json.encode(stale)) catch { _ => assert false }
+        assert donor.dispatch.load_operation(a.dir.clone()) is .None
+        std.sys.Fs.remove(donor.dispatch.operation_status_path(a.dir.clone())) catch { _ => {} }
     }
 }

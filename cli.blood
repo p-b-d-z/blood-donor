@@ -46,6 +46,15 @@ fn has_flag(a: Args, name: str) -> bool {
     flag(a, name) is .Some(_)
 }
 
+fn flag_any(a: Args, names: [str]) -> Option<str> {
+    for name in names {
+        if flag(a, name) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
 fn flag_or_env(a: Args, name: str, env_name: str) -> Option<str> needs { std.sys.Env } {
     if flag(a, name) is .Some(v) {
         return .Some(v)
@@ -71,8 +80,8 @@ fn usage() needs { std.sys.Stdio } {
     outln("Usage: donor-cli <command> [options]")
     outln("")
     outln("  status                               show this machine's configuration")
-    outln("  init --name N --source DIR ...       first-run setup without the UI")
-    outln("       --dest-kind s3|r2|aws|aws-role|dir [--endpoint URL] [--bucket B]")
+    outln("  init --name N --local-data DIR ...   first-run setup without the UI")
+    outln("       --remote-kind s3|r2|aws|aws-role|dir [--endpoint URL] [--bucket B]")
     outln("       [--region R] [--prefix P] [--account-id A] [--role-arn ARN]")
     outln("       [--external-id X] [--path-style true|false] [--mode backup|sync|restore]")
     outln("       [--backup-schedule manual|continuous|every|hourly|nightly] [--backup-minutes N]")
@@ -95,14 +104,14 @@ fn usage() needs { std.sys.Stdio } {
     outln("  snapshots                            list machines and their snapshots")
     outln("  restore SNAPSHOT --target DIR        restore (needs --machine ID for peers)")
     outln("         [--machine ID] [--no-overwrite] [--with-root] [--only PATH]")
-    outln("  machines                             list machines in the destination")
+    outln("  machines                             list machines in remote data")
     outln("  trust MACHINE_ID PUBKEY_HEX          pin a peer's signing key")
     outln("  sync-enable KEY   sync-disable KEY   toggle sync for '<root>/<path>'")
     outln("  promote KEY       unpromote KEY      make local content the active set everywhere")
     outln("  passphrase set --passphrase P | clear")
     outln("  kit export FILE --passphrase P       write a recovery kit PDF")
     outln("  kit import FILE --passphrase P       join from a recovery PDF, JSON or BDK1 code file")
-    outln("  check-destination                    test credentials and reachability")
+    outln("  check-remote-data                    test remote data credentials and reachability")
     outln("  bench [CORPUS_DIR]                   end-to-end benchmark of backup options")
 }
 
@@ -139,13 +148,13 @@ fn cmd_status() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdi
     outln("mode         ${mode_label(cfg.mode)}${mode_flags(cfg)}")
     let vault_ok = donor.vault.exists(dir) catch { _ => false }
     outln("vault        ${if vault_ok { "present" } else { "missing" }} · data ${dir}")
-    outln("sources      ${cfg.sources.len()}")
-    for s in cfg.sources {
+    outln("local data   ${cfg.local_data.len()}")
+    for s in cfg.local_data {
         outln("             ${s.label} -> ${s.path}")
     }
     outln("exclusions   ${cfg.exclusions.len()} rule(s)")
-    outln("destination  ${donor.config.destination_summary(cfg.destination)}")
-    outln("             id ${donor.config.destination_id(cfg.destination)}")
+    outln("remote data  ${donor.config.remote_data_summary(cfg.remote_data)}")
+    outln("             id ${donor.config.remote_data_id(cfg.remote_data)}")
     outln("sync paths   ${cfg.sync.enabled.len()} enabled, ${cfg.sync.active.len()} active everywhere")
     for k in cfg.sync.enabled {
         outln("             ${k}${if cfg.sync.active.contains(k) { "  [active everywhere]" } else { "" }}")
@@ -171,7 +180,7 @@ fn mode_flags(cfg: donor.model.MachineConfig) -> str {
     if cfg.receive_only {
         " · never publishes"
     } else if cfg.backup_source {
-        " · backup source"
+        " · publishes backups"
     } else {
         " · sync only"
     }
@@ -257,18 +266,18 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
         }
     }
     let cfg = donor.config.default_config(ident.machine_id, name)
-    // Sources
-    let sources: Vec<str> = []
+    // Local data folders
+    let local_paths: Vec<str> = []
     for p in a.flags {
-        if p.0 == "source" {
-            sources.push(p.1.clone())
+        if p.0 == "local-data" || p.0 == "local" || p.0 == "source" {
+            local_paths.push(p.1.clone())
         }
     }
-    for src in sources {
-        let _ = donor.config.add_source(mut cfg, src)
+    for src in local_paths {
+        let _ = donor.config.add_local_data(mut cfg, src)
     }
-    if cfg.sources.len() == 0 {
-        let _ = donor.config.add_source(mut cfg, donor.util.home_dir())
+    if cfg.local_data.len() == 0 {
+        let _ = donor.config.add_local_data(mut cfg, donor.util.home_dir())
     }
     // Exclusions
     for p in a.flags {
@@ -299,17 +308,17 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
         err(bad)
         return 1
     }
-    // Destination
-    let kind_s = (flag(a, "dest-kind") ?? "dir").trim().clone()
+    // Remote data
+    let kind_s = (flag_any(a, ["remote-kind", "remote-data-kind", "dest-kind"]) ?? "dir").trim().clone()
     let kind = match kind_s {
-        "s3" => donor.model.DestinationKind.S3Compatible,
-        "r2" => donor.model.DestinationKind.CloudflareR2,
-        "aws" => donor.model.DestinationKind.AwsIam,
-        "aws-role" => donor.model.DestinationKind.AwsAssumeRole,
-        _ => donor.model.DestinationKind.LocalFolder,
+        "s3" => donor.model.RemoteDataKind.S3Compatible,
+        "r2" => donor.model.RemoteDataKind.CloudflareR2,
+        "aws" => donor.model.RemoteDataKind.AwsIam,
+        "aws-role" => donor.model.RemoteDataKind.AwsAssumeRole,
+        _ => donor.model.RemoteDataKind.LocalFolder,
     }
-    let dest = donor.model.Destination {
-        name: flag(a, "dest-name") ?? "default"
+    let remote = donor.model.RemoteData {
+        name: flag_any(a, ["remote-name", "remote-data-name", "dest-name"]) ?? "default"
         kind
         bucket: flag(a, "bucket") ?? ""
         aws_region: flag(a, "region") ?? "us-east-1"
@@ -320,7 +329,7 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
         external_id: flag(a, "external-id") ?? ""
         prefix: flag(a, "prefix") ?? ""
     }
-    cfg.destination = dest.clone()
+    cfg.remote_data = remote.clone()
     cfg.onboarded = true
     // Vault + credentials from the environment.
     let ak = std.sys.Env.var("DONOR_ACCESS_KEY") ?? ""
@@ -330,7 +339,7 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
         creds: if ak.is_empty() && sk.is_empty() {
             []
         } else {
-            [donor.model.DestinationCreds { name: dest.name.clone(), access_key_id: ak.clone(), secret_access_key: sk.clone(), session_token: st.clone() }]
+            [donor.model.RemoteDataCreds { name: remote.name.clone(), access_key_id: ak.clone(), secret_access_key: sk.clone(), session_token: st.clone() }]
         }
     }
     if donor.vault.exists(dir) catch { _ => false } {
@@ -362,7 +371,7 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
         return 1
     }
     outln("initialized ${ident.machine_id} (${name}) in ${dir}")
-    outln("sources: ${cfg.sources.len()} · destination: ${donor.config.destination_summary(cfg.destination)}")
+    outln("local data: ${cfg.local_data.len()} · remote data: ${donor.config.remote_data_summary(cfg.remote_data)}")
     outln("schedule: backups ${donor.schedule.backup_summary(cfg.schedule.backup)} · sync ${donor.schedule.sync_summary(cfg.schedule.sync)}")
     if has_flag(a, "service") {
         let exe = flag(a, "exe") ?? donor.service.resolve_cli_exe()
@@ -515,7 +524,7 @@ fn cmd_snapshots() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, htt
         return 1
     }
     if entries.len() == 0 {
-        outln("no machines with manifests in the destination yet")
+        outln("no machines with manifests in remote data yet")
         return 0
     }
     for e in entries {
@@ -623,7 +632,7 @@ fn cmd_sync_toggle(a: Args, enable: bool) -> u8 needs { std.os.Libc, std.sys.Env
     }
     let key = a.positional[1].clone()
     if (try key.find("/")).ok() is .None {
-        err("key must look like '<root_label>/<path>' (use '<root_label>/.' for the whole source)")
+        err("key must look like '<root_label>/<path>' (use '<root_label>/.' for the whole local data folder)")
         return 1
     }
     if enable {
@@ -779,7 +788,7 @@ fn cmd_kit(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
         }
         let _ = save_cfg(dir, cfg0)
         outln("recovery kit imported: keys pinned, vault re-keyed to this device")
-        outln("configure sources and destination in the app, then sync or restore")
+        outln("configure local data and remote data in the app, then sync or restore")
         return 0
     }
     err("unknown kit subcommand: $sub")
@@ -789,7 +798,7 @@ fn cmd_kit(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
 fn cmd_check() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     let _ = ident
-    let (ok, msg) = donor.dispatch.check_destination(dir, cfg)
+    let (ok, msg) = donor.dispatch.check_remote_data(dir, cfg)
     if ok {
         outln("ok: $msg")
         0
@@ -1022,7 +1031,7 @@ fn run(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Threads, std.ta
         "service" => cmd_service(a),
         "passphrase" => cmd_passphrase(a),
         "kit" => cmd_kit(a),
-        "check-destination" => cmd_check(),
+        "check-remote-data" | "check-remote" | "check-destination" => cmd_check(),
         "bench" => cmd_bench(a),
         "help" | "--help" | "-h" => {
             usage()

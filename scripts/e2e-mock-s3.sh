@@ -17,7 +17,7 @@ run_kind() {
   head -c 40000000 /dev/urandom > "$D/home/blob.bin"
   export DONOR_HOME="$D/state" DONOR_ACCESS_KEY=TESTACCESSKEY \
     DONOR_SECRET_KEY=TESTSECRETKEY0123456789abcdef DONOR_STS_ENDPOINT=http://127.0.0.1:19001
-  "$CLI" init --name "box-$KIND" --source "$D/home" --dest-kind "$KIND" \
+  "$CLI" init --name "box-$KIND" --local-data "$D/home" --remote-kind "$KIND" \
     --endpoint http://127.0.0.1:19000 --bucket test-bucket --region us-east-1 \
     --account-id acct123 --role-arn arn:aws:iam::123456789012:role/backup "$@" >/dev/null
   "$CLI" backup >/dev/null
@@ -30,4 +30,4 @@ run_kind s3
 run_kind r2
 run_kind aws
 run_kind aws-role
-echo "all destination kinds verified against SigV4-checking mock"
+echo "all remote data kinds verified against SigV4-checking mock"

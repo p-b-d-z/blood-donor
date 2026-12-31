@@ -125,11 +125,11 @@ pub fn run_backup_with_progress(
     progress_begin(progress, PROGRESS_SCAN, start_ns, 0u64, 0u64)
     let report = BackupReport {}
     let st = donor.state.load(dir, cfg.machine_id)
-    let dest_id = donor.config.destination_id(cfg.destination)
+    let dest_id = donor.config.remote_data_id(cfg.remote_data)
     let up = donor.upload.init(dir, dest_id)
 
     let root_paths: Map<str, str> = Map.new()
-    for s in cfg.sources {
+    for s in cfg.local_data {
         root_paths.insert(s.label.clone(), s.path.clone())
     }
 
@@ -157,7 +157,7 @@ pub fn run_backup_with_progress(
         progress_wait_if_paused(progress)
         let abs_root = root_paths.lookup(f.root) ?? ""
         if abs_root.is_empty() {
-            report.errors.push("${f.root}: source is not configured, skipped")
+            report.errors.push("${f.root}: local data folder is not configured, skipped")
             continue
         }
         match f.kind {
@@ -372,7 +372,7 @@ pub fn run_backup_with_progress(
         version: 2
         machine_id: cfg.machine_id.clone()
         info: info.clone()
-        sources: cfg.sources.clone()
+        local_data: cfg.local_data.clone()
         entries: []
         exclusions: cfg.exclusions.clone()
         segments
@@ -424,7 +424,7 @@ pub fn run_backup(
     run_backup_with_progress(dir, cfg, ident, reason, progress)?
 }
 
-/// Raw bytes in the configured sources that are new or changed since the last backup's scan
+/// Raw bytes in the configured local data that are new or changed since the last backup's scan
 /// cache (what a backup run would still have to read and account for). Never-backed-up files
 /// count in full.
 pub fn pending_bytes(cfg: donor.model.MachineConfig, dir: str) -> u64 needs { std.sys.Fs } {

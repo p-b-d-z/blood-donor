@@ -6,4 +6,10 @@ pub extern service HostIcons {
     fn poll() -> u64 = "donor_host_icons_poll"
     fn set_status(text: [u8]) -> () = "donor_host_icons_set_status"
     fn shutdown() -> () = "donor_host_icons_shutdown"
+    fn has_csd() -> u64 = "donor_host_icons_has_csd"
+    fn begin_move() -> u64 = "donor_host_icons_begin_move"
+    fn begin_resize(edge: u64) -> u64 = "donor_host_icons_begin_resize"
+    fn minimize() -> u64 = "donor_host_icons_minimize"
+    fn set_maximized(on: u64) -> u64 = "donor_host_icons_set_maximized"
+    fn is_maximized() -> u64 = "donor_host_icons_is_maximized"
 }

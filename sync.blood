@@ -5,7 +5,7 @@
 /// - `cfg.sync.direction` is machine-wide: TwoWay publishes and pulls with conflict copies,
 ///   SendOnly publishes without pulling, ReceiveOnly applies only the primary publisher's
 ///   advertised paths authoritatively and never publishes.
-/// - Publishers initialize a signed catalog of enabled policy keys and their source roots in
+/// - Publishers initialize a signed catalog of enabled policy keys and their local data roots in
 ///   their manifest; receivers list advertised keys and subscribe with `cfg.sync.enabled`.
 /// - Receive-only receivers move replaced/deleted local files into `<data_dir>/trash` and purge
 ///   timestamp folders older than `cfg.sync.retention_days`.
@@ -31,6 +31,8 @@ pub struct SyncReport {
     pub published_manifest: bool = false
     pub seq: u64 = 0
     pub elapsed_ms: u64 = 0
+    /// Added/changed files applied or published during this run, for the rolling history.
+    pub events: Vec<donor.state.SyncHistoryEntry> = []
 }
 
 struct LocalItem {
@@ -70,7 +72,7 @@ pub fn changed_from_base(deleted: bool, hash: str, base: donor.state.SyncBase) -
 
 fn root_paths_of(cfg: donor.model.MachineConfig) -> Map<str, str> {
     let m: Map<str, str> = Map.new()
-    for s in cfg.sources {
+    for s in cfg.local_data {
         m.insert(s.label.clone(), s.path.clone())
     }
     m
@@ -278,9 +280,9 @@ fn root_paths_with_primary(
         }
         return roots
     }
-    // Original placement: prefer this machine's matching source label, otherwise use the
+    // Original placement: prefer this machine's matching local data label, otherwise use the
     // publisher's original path advertised in its signed manifest.
-    for s in cfg.sources {
+    for s in cfg.local_data {
         roots.insert(s.label.clone(), s.path.clone())
     }
     for s in primary.sync_roots {
@@ -375,6 +377,12 @@ fn receive_only_sync(
         donor.state.clear_conflict(mut st, key)
         report.pulled += 1u64
         report.pulled_bytes += written
+        report.events.push(donor.state.SyncHistoryEntry {
+            at: now
+            key: key.clone()
+            action: .Pulled
+            bytes: written
+        })
     }
     purge_trash(dir.clone(), cfg.sync.retention_days, now)
     st.last_sync_at = now
@@ -394,7 +402,7 @@ fn str_lists_equal(a: [str], b: [str]) -> bool {
     true
 }
 
-fn source_lists_equal(a: [donor.model.SourceRef], b: [donor.model.SourceRef]) -> bool {
+fn local_data_lists_equal(a: [donor.model.LocalDataRef], b: [donor.model.LocalDataRef]) -> bool {
     if a.len() != b.len() {
         return false
     }
@@ -421,7 +429,7 @@ fn fetch_entry_bytes(e: donor.model.SyncEntry) -> Vec<u8> needs { donor.store.Bl
     data
 }
 
-/// Writes a remote entry's content into the source tree: file, symlink, or trash-move for a
+/// Writes a remote entry's content into the local data tree: file, symlink, or trash-move for a
 /// deletion. Returns the number of bytes written.
 fn apply_local(
     dir: str,
@@ -663,7 +671,7 @@ fn run_sync_inner(
     let publisher = donor.model.can_publish(cfg)
     let pull_allowed = do_pull && direction != .SendOnly
     let st = donor.state.load(dir, cfg.machine_id)
-    let dest_id = donor.config.destination_id(cfg.destination)
+    let dest_id = donor.config.remote_data_id(cfg.remote_data)
     let up = donor.upload.init(dir, dest_id)
     let roots = root_paths_of(cfg)
 
@@ -718,13 +726,29 @@ fn run_sync_inner(
                 // Keep any differing local file as a conflict copy before adopting the promoted one.
                 if !l_del {
                     if find_local(items, key) is .Some(li) {
-                        let _ = write_conflict_copy(roots, items[li].entry.clone(), d.from_machine)?
+                        let copy_key = write_conflict_copy(roots, items[li].entry.clone(), d.from_machine)?
+                        if !copy_key.is_empty() {
+                            report.events.push(donor.state.SyncHistoryEntry {
+                                at: now
+                                key: copy_key
+                                action: .Conflict
+                                bytes: 0
+                            })
+                        }
                         report.conflict_keys.push(key.clone())
                     }
                 }
                 let _ = apply_local(dir, cfg, roots, r.clone(), now)?
                 mark_local(mut items, r)
                 report.active_applied += 1
+                if !r.deleted {
+                    report.events.push(donor.state.SyncHistoryEntry {
+                        at: now
+                        key: key.clone()
+                        action: .Pulled
+                        bytes: r.size
+                    })
+                }
             }
             let nb = donor.state.SyncBase {
                 key: key.clone()
@@ -798,6 +822,14 @@ fn run_sync_inner(
             nb.pub_based_on_deleted = e.based_on_deleted
             donor.state.set_base(mut st, move nb)
             report.pushed += 1
+            if !cur_deleted {
+                report.events.push(donor.state.SyncHistoryEntry {
+                    at: now
+                    key: key.clone()
+                    action: .Pushed
+                    bytes: e.size
+                })
+            }
             body_changed = true
         }
         // Forget manifest entries for paths no longer enabled.
@@ -820,10 +852,10 @@ fn run_sync_inner(
         }
         st.bases = kept_bases
         let catalog_same = str_lists_equal(body.sync_catalog, cfg.sync.enabled)
-        let roots_same = source_lists_equal(body.sync_roots, cfg.sources)
+        let roots_same = local_data_lists_equal(body.sync_roots, cfg.local_data)
         if !catalog_same || !roots_same {
             body.sync_catalog = cfg.sync.enabled.clone()
-            body.sync_roots = cfg.sources.clone()
+            body.sync_roots = cfg.local_data.clone()
             body_changed = true
         }
     }
@@ -926,6 +958,12 @@ fn run_sync_inner(
                     } else {
                         report.pulled += 1
                         report.pulled_bytes += r.size
+                        report.events.push(donor.state.SyncHistoryEntry {
+                            at: now
+                            key: key.clone()
+                            action: .Pulled
+                            bytes: r.size
+                        })
                     }
                     let published_hash = base.local_hash.clone()
                     let published_deleted = base.local_deleted
@@ -1006,6 +1044,12 @@ fn run_sync_inner(
                     donor.state.clear_conflict(mut st, key)
                     report.conflicts += 1
                     report.conflict_keys.push(key.clone())
+                    report.events.push(donor.state.SyncHistoryEntry {
+                        at: now
+                        key: key.clone()
+                        action: .Conflict
+                        bytes: r.size
+                    })
                     continue
                 }
                 // 6. Both sides changed differently: keep local, store the remote version as a
@@ -1025,6 +1069,12 @@ fn run_sync_inner(
                 if !r.deleted {
                     let copy_key = write_conflict_copy(roots, r.clone(), peer.machine_id)?
                     if !copy_key.is_empty() {
+                        report.events.push(donor.state.SyncHistoryEntry {
+                            at: now
+                            key: copy_key.clone()
+                            action: .Conflict
+                            bytes: r.size
+                        })
                         report.conflict_keys.push(copy_key)
                     }
                 }

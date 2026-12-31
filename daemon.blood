@@ -233,7 +233,7 @@ pub fn tick(
         if due && now_ns >= rt.status.next_sync_retry_at {
             sync_ran_now = true
             rt.status.last_sync_attempt_at = now_ns
-            let (ok, rep, msg) = donor.dispatch.sync(dir, cfg, ident)
+            let (ok, rep, msg) = donor.dispatch.sync_background(dir, cfg, ident)
             if ok {
                 let st_after = donor.state.load(dir, cfg.machine_id)
                 rt.status.last_sync_at = st_after.last_sync_at

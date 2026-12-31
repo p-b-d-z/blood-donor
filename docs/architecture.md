@@ -17,9 +17,9 @@ vault.blood         Post-quantum credential vault (ML-KEM-768 + HKDF + ChaCha20-
 kitpdf.blood        Recovery kit PDF (QR + BDK1 code + JSON attachment), parser and camera QR scan
 secure.blood        Owner-only (0600) permissions via fchmod for secret files and recovery kits
 exclude.blood       Folder / file-glob / extension exclusion rules
-scan.blood          Source walker + preview statistics (included/excluded by rule)
+scan.blood          Local Data walker + preview statistics (included/excluded by rule)
 chunker.blood       FastCDC + fixed chunking, BLAKE3 ids, zstd framing, chunk wire format
-upload.blood        Chunk uploader: destination cache, chunk listing, compression, batched flush
+upload.blood        Chunk uploader: Remote Data cache, chunk listing, compression, batched flush
 store.blood         BlobStore service + layered Dir (local folder) backend
 s3.blood            S3-compatible / R2 / AWS IAM / AWS AssumeRole BlobStore layer
 manifest.blood      Signed manifests, snapshots and promoted datasets; store layout helpers
@@ -38,17 +38,19 @@ icons.blood         Renders Blood Icons SVG rows to RGBA8 with pkg/svg
 
 | File | Purpose |
 |---|---|
-| `config.json` | sources, exclusions, destination (no secrets), mode, sync policy, schedule (`backup`/`sync`), pinned keys |
+| `config.json` | local data, exclusions, remote data (no secrets), mode, sync policy, schedule (`backup`/`sync`), pinned keys |
 | `machine.json` | machine id (`m_` + 64 random bits), Ed25519 public key + seed (0600) |
 | `device.key` | ML-KEM-768 decapsulation key for this machine, hex (0600) |
 | `vault.json` | master-key envelopes + encrypted credentials blob (0600) |
 | `state.json` | scan cache (size+mtime -> hash/chunks), sync baselines, conflict records, last-run times |
-| `dashboard-cache.json` | last dashboard refresh keyed by the config JSON and `state.json` stamp: protected source bytes, pending bytes, destination cloud bytes, conflicts and snapshots (invalidated by state changes) |
+| `dashboard-cache.json` | last dashboard refresh keyed by the config JSON and `state.json` stamp: protected local data bytes, pending bytes, remote data bytes, conflicts and snapshots (invalidated by state changes) |
 | `backup-progress.txt` / `backup-result.txt` / `backup-control.txt` | live backup worker pid/phase/bytes, final result, and pause/resume flag; a non-DONE progress file without a result is auto-resumed on the next launch |
 | `daemon-status.json` | daemon pid/running, last/next backup and sync, watcher mode/dir count, errors/retries, sync fingerprints/pending settle, conflict count |
+| `operation-status.json` | marker written by the holder of `.op.lock` (`kind`, `origin`, pid, start time), used for live UI status and clear "already running" messages; removed before unlock |
+| `sync-history.json` | rolling log of the latest 100 added/changed synced files (newest first) with file key, timestamp, pushed/pulled/conflict action and byte size |
 | `.daemon.lock`, `.op.lock` | `flock` sentinels: singleton daemon and serialized mutating operations |
 | `manifest.json` | local copy of the signed manifest this machine publishes |
-| `cache/<dest_id>.json` | chunk object keys known to exist in a destination |
+| `cache/<remote_data_id>.json` | chunk object keys known to exist in Remote Data |
 | `trash/<stamp>/<root>/<path>` | files removed by sync (deletions are never hard-deleted) |
 | `assets/BloodMono.ttf` | Blood Mono font (copied from `assets/` on first run if present) |
 | `recovery-kit.pdf` | written by "Export recovery kit"; embedded `recovery-kit.json` payload |
@@ -66,7 +68,7 @@ chunks/<first two hex>/<blake3 hex>                  self-describing chunk objec
 sync/active.json                                     signed promoted-dataset records (DesiredEntry)
 ```
 
-The bucket is the hub for sync and off-site backup. A `LocalFolder` destination uses the same
+The bucket is the hub for sync and off-site backup. A `LocalFolder` Remote Data store uses the same
 layout in a directory, so a shared drive or mounted disk works without any bucket.
 
 ### Chunk object format
@@ -78,7 +80,7 @@ can verify both the decoded length and the hash before writing.
 
 ### Snapshots and manifests
 
-- `SnapshotBody` = machine id, `SnapshotInfo` stats, sources, every directory/file/symlink entry,
+- `SnapshotBody` = machine id, `SnapshotInfo` stats, local data, every directory/file/symlink entry,
   and the exclusion rules in force. A file entry holds its ordered `ChunkRef`s and
   `hash = BLAKE3(raw 32-byte chunk ids concatenated)`. Version 2 snapshots flush entries into
   immutable content-addressed segments (~2048 entries each, zstd-compressed) and sign a small
@@ -87,15 +89,19 @@ can verify both the decoded length and the hash before writing.
   (1 MiB) through a streaming FastCDC state machine instead of loading whole files into memory.
 - `ManifestBody` = machine metadata, the newest 64 `SnapshotInfo` records, and the latest
   `SyncEntry` for every sync-enabled path (tombstones included).
-- Both are signed with the machine's Ed25519 key over the canonical JSON produced by
-  `std.json.encode` (struct field order is fixed). Restore/sync verify the signature before use.
+- Manifests, snapshots, and promoted-dataset records are signed with the machine's Ed25519 key
+  over the JSON produced by `std.json.encode` at publish time. Readers capture the exact stored
+  `body` (or record) bytes with `std.json.Cursor` and verify the signature over those bytes,
+  rather than re-encoding the decoded structs. This keeps records signed by older builds valid
+  when structs gain fields, and untouched promoted records are spliced back byte-for-byte when
+  the active document is rewritten. Restore/sync verify the signature before use.
 
 ## Modes
 
 | Mode | `backup_source` | Direction | Backups | Publishes sync | Pulls sync / restores |
 |---|---|---|---|---|---|
 | Backup | true | `TwoWay` / `SendOnly` / `ReceiveOnly` | yes | unless direction is ReceiveOnly | unless direction is SendOnly |
-| Sync | true (backup source) | `TwoWay` / `SendOnly` / `ReceiveOnly` | yes | unless direction is ReceiveOnly | unless direction is SendOnly |
+| Sync | true (publishes backups) | `TwoWay` / `SendOnly` / `ReceiveOnly` | yes | unless direction is ReceiveOnly | unless direction is SendOnly |
 | Sync | false (sync-only client) | forced `ReceiveOnly` | no | **no** | yes (advertised paths only) |
 | Restore | false | forced `ReceiveOnly` | no | **no** | yes |
 
@@ -103,14 +109,14 @@ can verify both the decoded length and the hash before writing.
 are always receive-only so they cannot publish stale local data first. `can_publish` is false for
 Restore/receive-only machines: they never upload chunks or write a manifest. `does_backups`
 decides whether the Backup tab and "Run backup now" exist, and gates the first-run wizard: Backup
-and Sync-with-backup configure sources, exclusions and preview; Sync-only and Restore skip
-straight from purpose to destination. The Backup tab is hidden and backup source scans are skipped
+and Sync-with-backup configure Local Data, exclusions and preview; Sync-only and Restore skip
+straight from purpose to Remote Data. The Backup tab is hidden and Local Data scans are skipped
 whenever `does_backups` is false.
 
-Backup sources publish `sync_catalog` (enabled policy keys) and `sync_roots` (label -> path) in
+Publishing machines publish `sync_catalog` (enabled policy keys) and `sync_roots` (Local Data label -> path) in
 their signed manifest alongside sync entries. A receiver lists that advertised catalog and
 subscribes with **Enable sync** (`cfg.sync.enabled`); its placement is either original paths
-(default, preferring a matching local source label and otherwise the publisher's signed path) or
+(default, preferring a matching Local Data label and otherwise the publisher's signed path) or
 an alternate folder (`<alternate>/<root>/<path>`). Receive-only applies are authoritative: local
 files replaced or deleted are moved under `<data_dir>/trash/<timestamp>/...` and timestamp folders
 older than `sync.retention_days` are purged (`0` keeps them forever).
@@ -165,12 +171,12 @@ journald; no self-daemonizing or forking is used.
 Linux has no VSS equivalent with app-aware writers. Filesystem snapshots (Btrfs, ZFS, LVM thin)
 give point-in-time crash-consistent views, optionally paired with `fsfreeze`; applications with
 caches need their own hooks (SQLite backup API, database backup commands). Donor currently reads
-live files and relies on the sync settle window plus retries; optional snapshot-source/hook
+live files and relies on the sync settle window plus retries; optional snapshot/hook
 support is future work.
 
 ## Credential vault (post-quantum)
 
-- A random 256-bit **master key** encrypts `VaultSecrets` (destination key pairs) as one
+- A random 256-bit **master key** encrypts `VaultSecrets` (Remote Data key pairs) as one
   ChaCha20-Poly1305 blob. Subkey = HKDF-SHA256(salt `"blood-donor secrets v1"`, ikm master, info
   `"blood-donor subkey v1"`). AAD = `"blood-donor vault v1"`.
 - **Device envelope:** at first run a fresh **ML-KEM-768** (FIPS 203) key pair is generated. The
@@ -205,7 +211,7 @@ filesystem permissions (0600, verified in `secure_tests.blood` and against a liv
 not by a TPM or OS keyring. This is a solid design for a pre-alpha stack, not a production-grade
 secrets store.
 
-## Destinations
+## Remote Data
 
 | Kind | Endpoint | Region | Credentials |
 |---|---|---|---|
@@ -219,13 +225,13 @@ Requests are signed with SigV4 through the `aws` package's typed S3 request buil
 (`s3_put_object_request`, `s3_get_object_request`, `s3_head_object_request`,
 `s3_delete_object_request`, `s3_list_objects_v2_request`) and sent with `http.Client`. The
 `http.Client.Reactor` uses fail-closed defaults (HTTPS + public addresses only) unless the
-destination endpoint is loopback/cleartext, which is allowed only for local emulators and tests.
+Remote Data endpoint is loopback/cleartext, which is allowed only for local emulators and tests.
 `scripts/mock_s3.py` is a mock S3 + STS server that verifies SigV4 on every request;
 `scripts/e2e-mock-s3.sh` runs backup/restore for all four S3 kinds against it.
 
 ## Backup pipeline
 
-1. **Scan** (`scan.blood`): every source is walked with `lstat` (symlinks are recorded, not
+1. **Scan** (`scan.blood`): all Local Data is walked with `lstat` (symlinks are recorded, not
    followed). Folder rules prune whole subtrees; file/extension rules remove files; Donor's own
    data directory is skipped silently. The preview reports included counts/size, excluded
    counts/size and a drillable folder hierarchy with folder-size list and pie chart.
@@ -235,14 +241,14 @@ destination endpoint is loopback/cleartext, which is allowed only for local emul
    Changed files are read in bounded 1 MiB blocks and chunked incrementally, so peak memory is
    `O(read block + cdc_max)` rather than the file size.
 3. **Chunk + hash + compress**: changed files are read once, split with FastCDC (or fixed size),
-   each chunk gets a BLAKE3 id; only chunks not already known in the destination cache (or queued
+   each chunk gets a BLAKE3 id; only chunks not already known in the Remote Data cache (or queued
    in this run) are compressed and framed. On a fresh chunk cache the uploader lists the
-   destination's `chunks/` keys once, so an existing bucket is reused instead of re-uploaded.
+   Remote Data's `chunks/` keys once, so an existing bucket is reused instead of re-uploaded.
 4. **Upload**: chunks are PUT batch-by-batch (flush at 32 MiB or 512 objects) via the `BlobStore`
    service; the S3 layer sends PUTs in waves of up to 16 concurrently with
    `http.Client.execute_all` and retries transient network/server failures. Sending small waves
    keeps each request's connect deadline from starting while it is still queued. The
-   destination chunk cache is saved with `complete = true` at the end, so later runs skip the
+   Remote Data chunk cache is saved with `complete = true` at the end, so later runs skip the
    chunk listing.
 5. **Snapshot**: a `SnapshotBody` is signed and written; the manifest body (reusing the local
    manifest so sync entries and older snapshot summaries are kept) gets the new `SnapshotInfo`,
@@ -251,10 +257,10 @@ destination endpoint is loopback/cleartext, which is allowed only for local emul
 ## Sync engine
 
 Only paths covered by `cfg.sync.enabled` (`"<root>/<path>"`, where a folder key covers its
-subtree and `"<root>/."` covers a whole source) take part. On publishers, `cfg.sync.direction`
+subtree and `"<root>/."` covers all Local Data under that label) take part. On publishers, `cfg.sync.direction`
 selects `TwoWay` (publish + pull), `SendOnly` (publish only) or `ReceiveOnly` (pull only). Every
 publishing machine writes its latest revision per enabled file/symlink into its signed manifest as
-a `SyncEntry`, plus its enabled policy keys in `sync_catalog` and source roots in `sync_roots`:
+a `SyncEntry`, plus its enabled policy keys in `sync_catalog` and Local Data roots in `sync_roots`:
 
 - `hash` is the file content id, or for symlinks `BLAKE3("symlink:" + target)`.
 - `deleted` is a tombstone after a local deletion.
@@ -329,8 +335,8 @@ snapshot, verifies the snapshot signature against the manifest's Ed25519 key and
 then walks the entries: directories are created, symlinks recreated, files fetched chunk by
 chunk, each chunk decoded and checked against its BLAKE3 id and recorded size, and the whole
 file checked against its file hash, then written with `Fs.write_atomic`. Existing files are only
-replaced when "Overwrite existing files" is enabled. Options filter by source label, by a path
-prefix inside the source, and whether the source label stays as a folder (`with-root`).
+replaced when "Overwrite existing files" is enabled. Options filter by Local Data label, by a path
+prefix inside the Local Data, and whether the Local Data label stays as a folder (`with-root`).
 
 ## UI
 
@@ -352,8 +358,8 @@ a refresh while it is fresh (5 minutes). Otherwise it spawns a detached `donor-c
 worker, and a 75 ms UI timer polls its JSON result (`startup-refresh.json`, matched by token,
 current config, dashboard epoch and `state.json` stamp). Backup/sync state changes invalidate the
 dashboard cache and discard in-flight refresh results; a running backup also skips startup refresh
-so stale pre-backup numbers cannot overwrite live progress. Protected data is source bytes covered
-by the last completed snapshot (source total minus pending), not destination object bytes.
+so stale pre-backup numbers cannot overwrite live progress. Protected data is Local Data bytes covered
+by the last completed snapshot (Local Data total minus pending), not Remote Data object bytes.
 `donor.refreshjob`
 owns the result schema, cache and computation shared by the worker and UI. A backup worker runs
 detached with progress files; closing the app leaves it running (and unpauses it), while the next

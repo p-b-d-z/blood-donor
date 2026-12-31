@@ -255,7 +255,7 @@ table.meta td.value { color: #152033; font-weight: 700; }
   <div class="panel">
     <div class="step"><span class="step-num">1</span>Install Blood Donor on the new computer and note its data directory if you use a custom one.</div>
     <div class="step"><span class="step-num">2</span>On the new computer use <strong>Settings &rarr; Import recovery kit</strong> (camera, recovery code or manual details), or run <strong>donor-cli kit import FILE --passphrase P</strong>.</div>
-    <div class="step"><span class="step-num">3</span>Configure sources and a destination, then run sync or restore from the workspace snapshots.</div>
+    <div class="step"><span class="step-num">3</span>Configure local data and remote data, then run sync or restore from the workspace snapshots.</div>
     <p class="note">The machine-readable payload is embedded in this PDF as <strong>$ATTACHMENT_NAME</strong>; import reads it directly. Legacy JSON kit files are still accepted.</p>
   </div>
 

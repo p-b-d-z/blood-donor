@@ -2,7 +2,7 @@
 /// layout in the object store.
 namespace donor.manifest
 
-/// Layout in the store (all under the destination prefix):
+/// Layout in the store (all under the remote data prefix):
 ///   machines/<machine_id>/manifest.json
 ///   machines/<machine_id>/snapshots/<snapshot_id>.json
 ///   chunks/<hh>/<blake3>
@@ -27,34 +27,23 @@ pub fn snapshot_segment_key(prefix: str, machine_id: str, hash: str) -> str {
     donor.store.with_prefix(prefix, "machines/$machine_id/snapshot-segments/$hash")
 }
 
-/// Legacy snapshot body JSON (no `segments` field), for verifying snapshots signed before
-/// segmented metadata was introduced.
-@derive(std.Json)
-priv struct LegacySnapshotBody {
-    pub version: u64 = 1
-    pub machine_id: str = ""
-    pub info: donor.model.SnapshotInfo = donor.model.SnapshotInfo {}
-    pub sources: Vec<donor.model.SourceRef> = []
-    pub entries: Vec<donor.model.Entry> = []
-    pub exclusions: Vec<donor.exclude.Rule> = []
+/// Exact raw `body` JSON value from a stored signed document. Signatures are verified over
+/// these bytes, so adding fields to a struct never invalidates records written by older builds.
+fn raw_signed_body(bytes: [u8]) -> Option<str> {
+    let c = try { std.json.Cursor.new(bytes).field("body")? } catch { std.json.Bad { .. } => return .None }
+    let raw = try { c.raw()? } catch { std.json.Bad { .. } => return .None }
+    let text = std.text.from_utf8_slice(raw) ?? return .None
+    .Some(text)
 }
 
 /// Canonical bytes covered by a snapshot signature. Segmented snapshots sign the small root
 /// (metadata + segment refs) with `entries` empty; expanded bodies still verify against it.
 fn snapshot_signing_text(body: donor.model.SnapshotBody) -> str {
-    if body.segments.len() > 0u64 {
-        let root = donor.model.SnapshotBody {
-            version: body.version
-            machine_id: body.machine_id.clone()
-            info: body.info.clone()
-            sources: body.sources.clone()
-            exclusions: body.exclusions.clone()
-            entries: []
-            segments: body.segments.clone()
-        }
-        return std.json.encode(root)
+    let unsigned = body.clone()
+    if unsigned.segments.len() > 0u64 {
+        unsigned.entries = []
     }
-    std.json.encode(body)
+    std.json.encode(unsigned)
 }
 
 // ── signing ──────────────────────────────────────────────────────────────────
@@ -69,6 +58,13 @@ pub fn sign_manifest(ident: donor.model.Identity, move body: donor.model.Manifes
 pub fn manifest_signature_ok(m: donor.model.SignedManifest) -> bool {
     if m.body.machine_id.is_empty() || m.body.ed25519_pub.len() != 64 {
         return false
+    }
+    if !m.raw_body.is_empty() {
+        let parsed = std.json.decode<donor.model.ManifestBody>(m.raw_body.clone()) ?? return false
+        if parsed != m.body {
+            return false
+        }
+        return donor.identity.verify(m.body.ed25519_pub, m.raw_body.clone(), m.signature)
     }
     donor.identity.verify(m.body.ed25519_pub, std.json.encode(m.body), m.signature)
 }
@@ -101,38 +97,41 @@ pub fn sign_snapshot(ident: donor.model.Identity, move body: donor.model.Snapsho
     donor.model.SignedSnapshot { body, signature: sig }
 }
 
+/// Whether the decoded body still matches the raw signed bytes it came from. Expanded
+/// segmented snapshots may fill `entries` from content-hashed segments after loading.
+fn snapshot_body_matches_raw(s: donor.model.SignedSnapshot) -> bool {
+    let root = std.json.decode<donor.model.SnapshotBody>(s.raw_body.clone()) ?? return false
+    if root == s.body {
+        return true
+    }
+    if root.segments.len() == 0u64 || root.entries.len() != 0u64 {
+        return false
+    }
+    let normalized = s.body.clone()
+    normalized.entries = []
+    root == normalized
+}
+
 /// Whether a snapshot signature matches the embedding manifest's machine key.
 pub fn snapshot_signature_ok(s: donor.model.SignedSnapshot, pub_hex: str) -> bool {
     if s.body.machine_id.is_empty() {
         return false
     }
-    let text = snapshot_signing_text(s.body)
-    if donor.identity.verify(pub_hex, text, s.signature) {
-        return true
-    }
-    if s.body.segments.len() == 0u64 {
-        let legacy = LegacySnapshotBody {
-            version: s.body.version
-            machine_id: s.body.machine_id.clone()
-            info: s.body.info.clone()
-            sources: s.body.sources.clone()
-            entries: s.body.entries.clone()
-            exclusions: s.body.exclusions.clone()
+    if !s.raw_body.is_empty() {
+        if !snapshot_body_matches_raw(s) {
+            return false
         }
-        return donor.identity.verify(pub_hex, std.json.encode(legacy), s.signature)
+        return donor.identity.verify(pub_hex, s.raw_body.clone(), s.signature)
     }
-    false
+    let text = snapshot_signing_text(s.body)
+    donor.identity.verify(pub_hex, text, s.signature)
 }
 
 /// Serialized bytes of a promoted-dataset record without its signature, as signed.
 pub fn desired_signing_text(d: donor.model.DesiredEntry) -> str {
-    let unsigned = donor.model.DesiredEntry {
-        entry: d.entry.clone()
-        set_by: d.set_by.clone()
-        set_at: d.set_at
-        from_machine: d.from_machine.clone()
-        signature: ""
-    }
+    let unsigned = d.clone()
+    unsigned.signature = ""
+    unsigned.raw_record = ""
     std.json.encode(unsigned)
 }
 
@@ -160,21 +159,37 @@ pub fn desired_trusted(d: donor.model.DesiredEntry, known_keys: [str]) -> bool {
         return false
     }
     let pub_hex = donor.identity.pinned_key(known_keys, d.set_by) ?? return false
+    if !d.raw_record.is_empty() {
+        let unsigned = blank_signature_field(std.bytes.of_str(d.raw_record.clone())) ?? return false
+        let parsed = std.json.decode<donor.model.DesiredEntry>(unsigned.clone()) ?? return false
+        let expected = d.clone()
+        expected.signature = ""
+        expected.raw_record = ""
+        if parsed != expected {
+            return false
+        }
+        return donor.identity.verify(pub_hex, std.bytes.of_str(unsigned), d.signature)
+    }
     donor.identity.verify(pub_hex, std.bytes.of_str(desired_signing_text(d)), d.signature)
 }
 
 // ── store I/O (needs BlobStore) ──────────────────────────────────────────────
 
+fn manifest_wire(m: donor.model.SignedManifest) -> donor.model.SignedManifest {
+    donor.model.SignedManifest { body: m.body.clone(), signature: m.signature.clone(), raw_body: "" }
+}
+
 pub fn put_manifest(prefix: str, m: donor.model.SignedManifest) needs { donor.store.BlobStore } fails { donor.store.StoreError } {
     let key = manifest_key(prefix, m.body.machine_id)
-    donor.store.BlobStore.put(key, std.json.encode(m))?
+    donor.store.BlobStore.put(key, std.json.encode(manifest_wire(m)))?
 }
 
 /// Fetches and decodes a machine's manifest. Fails `.NotFound` when absent.
 pub fn get_manifest(prefix: str, machine_id: str) -> donor.model.SignedManifest needs { donor.store.BlobStore } fails { donor.store.StoreError } {
     let bytes = donor.store.BlobStore.get(manifest_key(prefix, machine_id))?
-    let text = std.text.from_utf8(bytes) ?? fail .BadResponse
-    std.json.decode<donor.model.SignedManifest>(text) ?? fail .BadResponse
+    let m = std.json.decode_bytes<donor.model.SignedManifest>(bytes) ?? fail .BadResponse
+    m.raw_body = raw_signed_body(bytes) ?? ""
+    m
 }
 
 /// Machine ids that have a manifest under `machines/` (sorted).
@@ -277,8 +292,12 @@ pub fn get_snapshot_segment_entries(prefix: str, seg: donor.model.SnapshotSegmen
     entries
 }
 
+fn snapshot_wire(snap: donor.model.SignedSnapshot) -> donor.model.SignedSnapshot {
+    donor.model.SignedSnapshot { body: snap.body.clone(), signature: snap.signature.clone(), raw_body: "" }
+}
+
 fn encode_snapshot_bytes(snap: donor.model.SignedSnapshot) -> Vec<u8> {
-    let raw = std.bytes.of_str(std.json.encode(snap))
+    let raw = std.bytes.of_str(std.json.encode(snapshot_wire(snap)))
     encode_json_blob(raw)
 }
 
@@ -286,8 +305,9 @@ fn encode_snapshot_bytes(snap: donor.model.SignedSnapshot) -> Vec<u8> {
 pub fn get_snapshot_root(prefix: str, machine_id: str, snapshot_id: str) -> donor.model.SignedSnapshot needs { donor.store.BlobStore } fails { donor.store.StoreError } {
     let bytes = donor.store.BlobStore.get(snapshot_key(prefix, machine_id, snapshot_id))?
     let raw = decode_json_blob(bytes)?
-    let text = std.text.from_utf8(raw) ?? fail .BadResponse
-    std.json.decode<donor.model.SignedSnapshot>(text) ?? fail .BadResponse
+    let snap = std.json.decode_bytes<donor.model.SignedSnapshot>(raw) ?? fail .BadResponse
+    snap.raw_body = raw_signed_body(raw) ?? ""
+    snap
 }
 
 pub fn put_snapshot(prefix: str, machine_id: str, snap: donor.model.SignedSnapshot) needs { donor.store.BlobStore } fails { donor.store.StoreError } {
@@ -318,8 +338,58 @@ pub fn get_snapshot(prefix: str, machine_id: str, snapshot_id: str) -> donor.mod
     snap
 }
 
+/// Encodes the active document while splicing untouched records back byte-for-byte, so their
+/// signatures stay valid even after this build's structs gained fields.
+fn active_bytes(doc: donor.model.ActiveDoc) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":")
+    out.push_u64(doc.version)
+    out.push_str(",\"entries\":[")
+    let i: u64 = 0
+    for d in doc.entries {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        if !d.raw_record.is_empty() {
+            out.push_str(d.raw_record.clone())
+        } else {
+            let copy = d.clone()
+            copy.raw_record = ""
+            out.push_str(std.json.encode(copy))
+        }
+        i += 1u64
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
 pub fn put_active(prefix: str, doc: donor.model.ActiveDoc) needs { donor.store.BlobStore } fails { donor.store.StoreError } {
-    donor.store.BlobStore.put(active_key(prefix), std.json.encode(doc))?
+    donor.store.BlobStore.put(active_key(prefix), active_bytes(doc))?
+}
+
+/// Rebuilds a promoted record's exact signed bytes: its stored raw JSON with the signature
+/// value blanked to `""`.
+fn blank_signature_field(raw_entry: [u8]) -> Option<str> {
+    let field = try { std.json.Cursor.new(raw_entry).field("signature")? } catch { std.json.Bad { .. } => return .None }
+    let off = field.offset()
+    let sig_raw = try { field.raw()? } catch { std.json.Bad { .. } => return .None }
+    if off > raw_entry.len() || off + sig_raw.len() > raw_entry.len() {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(raw_entry.len() - sig_raw.len() + 2u64)
+    out.push_bytes(raw_entry[0..off])
+    out.push_str("\"\"")
+    out.push_bytes(raw_entry[off + sig_raw.len()..])
+    let text = std.text.from_utf8(out) ?? return .None
+    .Some(text)
+}
+
+fn raw_record_entry(bytes: [u8], index: u64) -> Option<str> {
+    let entries = try { std.json.Cursor.new(bytes).field("entries")? } catch { std.json.Bad { .. } => return .None }
+    let elem = try { entries.index(index)? } catch { std.json.Bad { .. } => return .None }
+    let raw = try { elem.raw()? } catch { std.json.Bad { .. } => return .None }
+    let text = std.text.from_utf8_slice(raw) ?? return .None
+    .Some(text)
 }
 
 /// Loads the promoted-dataset document; an absent document is an empty one.
@@ -328,8 +398,11 @@ pub fn get_active(prefix: str) -> donor.model.ActiveDoc needs { donor.store.Blob
         false => donor.model.ActiveDoc {},
         true => {
             let bytes = donor.store.BlobStore.get(active_key(prefix))?
-            let text = std.text.from_utf8(bytes) ?? fail .BadResponse
-            std.json.decode<donor.model.ActiveDoc>(text) ?? fail .BadResponse
+            let doc = std.json.decode_bytes<donor.model.ActiveDoc>(bytes) ?? fail .BadResponse
+            for i in 0..doc.entries.len() {
+                doc.entries[i].raw_record = raw_record_entry(bytes, i) ?? ""
+            }
+            doc
         }
     }
 }
@@ -343,7 +416,7 @@ pub fn local_manifest_path(dir: str) -> str {
 /// Saves this machine's manifest under its data directory.
 pub fn save_local_manifest(dir: str, m: donor.model.SignedManifest) needs { std.sys.Fs } {
     std.sys.Fs.make_dir_all(dir) catch { _ => return }
-    std.sys.Fs.write_atomic(local_manifest_path(dir), std.json.encode(m)) catch { _ => return }
+    std.sys.Fs.write_atomic(local_manifest_path(dir), std.json.encode(manifest_wire(m))) catch { _ => return }
 }
 
 /// Loads the locally cached manifest, if any.
@@ -352,8 +425,9 @@ pub fn load_local_manifest(dir: str) -> Option<donor.model.SignedManifest> needs
     if !present {
         return .None
     }
-    let text = std.sys.Fs.read_text(local_manifest_path(dir)) catch { _ => return .None }
-    let m = std.json.decode<donor.model.SignedManifest>(text) ?? return .None
+    let bytes = std.sys.Fs.read(local_manifest_path(dir)) catch { _ => return .None }
+    let m = std.json.decode_bytes<donor.model.SignedManifest>(bytes) ?? return .None
+    m.raw_body = raw_signed_body(bytes) ?? ""
     .Some(m)
 }
 

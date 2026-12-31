@@ -74,7 +74,7 @@ pub fn selected(e: donor.model.Entry, opts: RestoreOptions) -> bool {
     true
 }
 
-/// Destination path for an entry under `opts.target`.
+/// Restored file path for an entry under `opts.target`.
 pub fn destination_path(e: donor.model.Entry, opts: RestoreOptions) -> str {
     if opts.strip_root {
         std.path.join(opts.target, e.path)
@@ -147,7 +147,7 @@ priv fn restore_entries(
                     report.skipped += 1
                     continue
                 }
-                // Fetch and authenticate every chunk before touching the destination file.
+                // Fetch and authenticate every chunk before touching the restored file.
                 let data = Vec.with_capacity<u8>(e.size)
                 for c in e.chunks {
                     let key = donor.chunker.chunk_key("", c.hash)

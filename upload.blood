@@ -1,4 +1,4 @@
-/// Shared chunk uploader: deduplicates against the local destination cache and the chunks
+/// Shared chunk uploader: deduplicates against the local remote data cache and the chunks
 /// already queued in this run, lists existing chunks once on a fresh cache, compresses, and
 /// flushes in batches.
 namespace donor.upload
@@ -27,7 +27,7 @@ pub const FLUSH_BYTES: u64 = 32 * 1024 * 1024
 pub const FLUSH_COUNT: u64 = 512
 
 /// Loads the destination chunk cache into an uploader. Incomplete caches are seeded with one
-/// listing of the destination's chunk keys instead of probing each offered chunk with HEAD.
+/// listing of remote data's chunk keys instead of probing each offered chunk with HEAD.
 pub fn init(dir: str, dest_id: str) -> Uploader needs { std.sys.Fs, donor.store.BlobStore } {
     let cache = donor.state.load_chunk_cache(dir, dest_id)
     let known: Set<str> = []
@@ -113,7 +113,7 @@ pub fn offer(mut u: Uploader, raw: [u8], hash: str, comp: donor.model.Compressio
     }
 }
 
-/// Uploads everything still pending and marks the destination cache complete.
+/// Uploads everything still pending and marks the remote data cache complete.
 pub fn finish(mut u: Uploader, dir: str, now: i64) needs { donor.store.BlobStore, std.sys.Fs } fails { donor.store.StoreError } {
     if !u.pending.is_empty() {
         flush(mut u)?

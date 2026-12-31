@@ -36,13 +36,13 @@ pub struct SyncCatalogInfo {
 
 fn store_err_text(e: donor.store.StoreError) -> str {
     match e {
-        .NotFound => "not found in the destination"
-        .Denied => "access denied by the destination"
-        .Network => "network error talking to the destination"
-        .Server => "destination server error"
-        .BadResponse => "unexpected response from the destination"
+        .NotFound => "not found in remote data"
+        .Denied => "access denied by remote data"
+        .Network => "network error talking to remote data"
+        .Server => "remote data server error"
+        .BadResponse => "unexpected response from remote data"
         .Io => "local I/O error"
-        .Config => "destination is not configured completely"
+        .Config => "remote data is not configured completely"
         .Unsupported => "unsupported operation",
     }
 }
@@ -77,8 +77,8 @@ fn vault_err_text(e: donor.vault.VaultError) -> str {
     }
 }
 
-/// Local folder used by a `LocalFolder` destination.
-pub fn local_folder(dest: donor.model.Destination) -> str {
+/// Local folder used by a `LocalFolder` remote data store.
+pub fn local_folder(dest: donor.model.RemoteData) -> str {
     if !dest.endpoint.trim().is_empty() {
         std.path.normalize(dest.endpoint.trim())
     } else {
@@ -86,16 +86,115 @@ pub fn local_folder(dest: donor.model.Destination) -> str {
     }
 }
 
-// ── backup ───────────────────────────────────────────────────────────────────
+// ── operation status ─────────────────────────────────────────────────────────
+
+pub const OP_STATUS_VERSION: u64 = 1u64
+pub const OP_STATUS_LEAF: str = "operation-status.json"
+
+/// Describes the mutating operation currently holding `.op.lock`. Written by the lock holder
+/// after acquiring the lock and removed before releasing it, so the UI and CLI can explain why
+/// another run is refused instead of showing a bare lock error.
+@derive(Eq, Show, std.Json)
+pub struct OperationStatus {
+    pub version: u64 = OP_STATUS_VERSION
+    /// `backup`, `sync`, `promote`, `unpromote` or `restore`.
+    pub kind: str = ""
+    /// `daemon` for scheduled background work, `manual` for UI/CLI runs.
+    pub origin: str = "manual"
+    pub pid: u32 = 0
+    pub started_at: i64 = 0
+}
+
+pub fn operation_status_path(dir: str) -> str {
+    std.path.join(dir, OP_STATUS_LEAF)
+}
+
+fn process_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// Reads the active operation marker. Missing, malformed or stale (dead holder) markers return
+/// `None` so a crash never leaves the UI stuck reporting an operation forever.
+pub fn load_operation(dir: str) -> Option<OperationStatus> needs { std.sys.Fs, std.sys.Process } {
+    let path = operation_status_path(dir)
+    let present = std.sys.Fs.exists(path) catch { _ => false }
+    if !present {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let st = std.json.decode<OperationStatus>(text) ?? return .None
+    if st.version != OP_STATUS_VERSION || st.kind.is_empty() || !process_alive(st.pid) {
+        return .None
+    }
+    .Some(st)
+}
+
+/// User-facing lowercase operation name.
+pub fn operation_title(kind: str) -> str {
+    match kind {
+        "backup" => "backup".clone(),
+        "sync" => "sync".clone(),
+        "promote" => "promote".clone(),
+        "unpromote" => "unpromote".clone(),
+        "restore" => "restore".clone(),
+        _ => "operation".clone(),
+    }
+}
+
+/// Explains that another operation is holding the shared lock, naming the active operation and
+/// how long it has been running when the marker is available.
+fn busy_message(dir: str, action: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(active) = load_operation(dir) else {
+        return "${action} failed: another operation is already running. Wait for it to finish, then try again."
+    }
+    let title = operation_title(active.kind)
+    let origin = if active.origin == "daemon" { "a background ${title}" } else { "another ${title}" }
+    let started = ""
+    if active.started_at > 0i64 {
+        let now = std.sys.Clock.wall().ns
+        if now > active.started_at {
+            let elapsed_ms = ((now - active.started_at) / 1_000_000i64).to_u64()
+            let age = donor.util.format_elapsed_ms(elapsed_ms)
+            started = " (running for ${age})"
+        }
+    }
+    "${action} failed: ${origin} is already running${started}. Wait for it to finish, then try again."
+}
 
 /// Serializes mutating operations (backup, sync, promote, restore) against the same data dir.
 /// The daemon and manual UI/CLI runs share `.op.lock`, so state.json is never written by two
 /// operations at once. Returns `None` when the lock cannot open or another operation already
-/// holds it, so duplicate workers fail fast instead of queueing behind a running backup.
-priv fn lock_op(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+/// holds it, so duplicate workers fail fast instead of queueing behind a running operation.
+priv fn lock_op(dir: str, kind: str, origin: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     std.sys.Fs.make_dir_all(dir) catch { _ => return .None }
-    std.sys.Fs.try_lock_path(std.path.join(dir, "op"), .Exclusive) catch { _ => return .None }
+    let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(dir, "op"), .Exclusive) catch { _ => return .None } else {
+        return .None
+    }
+    let status = OperationStatus {
+        kind: kind.clone()
+        origin: origin.clone()
+        pid: std.sys.Process.pid()
+        started_at: std.sys.Clock.wall().ns
+    }
+    std.sys.Fs.write_atomic(operation_status_path(dir), std.json.encode(status)) catch { _ => {} }
+    .Some(lock)
 }
+
+/// Clears the active-operation marker while the lock is still held, then releases the lock.
+priv fn release_op(dir: str, move lock: std.sys.Fs.Lock) needs { std.sys.Fs } {
+    std.sys.Fs.remove(operation_status_path(dir)) catch { _ => {} }
+    std.sys.Fs.Lock.release(move lock)
+}
+
+// ── backup ───────────────────────────────────────────────────────────────────
 
 fn backup_tracked(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, reason: str, progress: std.sync.Shared<donor.backup.BackupProgress>) -> (bool, donor.backup.BackupReport, str) needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let res = try { donor.backup.run_backup_with_progress(dir, cfg, ident, reason, progress)? } catch {
@@ -122,19 +221,20 @@ fn backup_impl(
     env: donor.s3.EnvInputs,
     progress: std.sync.Shared<donor.backup.BackupProgress>,
 ) -> (bool, donor.backup.BackupReport, str) needs {
-    std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks,
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots,
     http.HostLookup, tls.Tls
 } {
     if !donor.model.does_backups(cfg) {
-        return (false, donor.backup.BackupReport {}, "this machine is not a backup source (mode/backup_source)")
+        return (false, donor.backup.BackupReport {}, "this machine does not publish backups (mode/backup_source)")
     }
-    let .Some(lock) = lock_op(dir) else {
-        return (false, donor.backup.BackupReport {}, "backup failed: cannot acquire the operation lock")
+    let origin = if reason == "scheduled" { "daemon" } else { "manual" }
+    let .Some(lock) = lock_op(dir, "backup", origin) else {
+        return (false, donor.backup.BackupReport {}, busy_message(dir, "backup"))
     }
-    defer std.sys.Fs.Lock.release(move lock)
-    if cfg.destination.kind == .LocalFolder {
-        let folder = local_folder(cfg.destination)
+    defer release_op(dir, move lock)
+    if cfg.remote_data.kind == .LocalFolder {
+        let folder = local_folder(cfg.remote_data)
         if folder.is_empty() {
             return (false, donor.backup.BackupReport {}, "no local folder is configured")
         }
@@ -142,11 +242,11 @@ fn backup_impl(
             return backup_tracked(dir, cfg, ident, reason, progress)
         }
     }
-    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.remote_data))
     provide { http.Client.Reactor(rcfg) } {
-        let creds = donor.vault.get_creds(dir, cfg.destination.name)
-        let scfg = donor.s3.resolve_config_with_env(cfg.destination, creds, donor.s3.insecure_for(cfg.destination), env) catch {
-            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.backup.BackupReport {}, "backup failed: destination configuration or credentials problem"),
+        let creds = donor.vault.get_creds(dir, cfg.remote_data.name)
+        let scfg = donor.s3.resolve_config_with_env(cfg.remote_data, creds, donor.s3.insecure_for(cfg.remote_data), env) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.backup.BackupReport {}, "backup failed: remote data configuration or credentials problem"),
         }
         provide { donor.s3.S3(scfg) } {
             return backup_tracked(dir, cfg, ident, reason, progress)
@@ -154,8 +254,8 @@ fn backup_impl(
     }
 }
 
-/// Runs a backup against the configured destination with an explicit snapshot reason.
-pub fn backup_with_reason(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, reason: str) -> (bool, donor.backup.BackupReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+/// Runs a backup against the configured remote data with an explicit snapshot reason.
+pub fn backup_with_reason(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, reason: str) -> (bool, donor.backup.BackupReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Process, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     let env = donor.s3.capture_env()
     let progress = std.sync.Shared.new<donor.backup.BackupProgress>(donor.backup.BackupProgress {})
     defer std.sync.Shared.release(move progress)
@@ -172,15 +272,15 @@ pub fn backup_with_progress(
     env: donor.s3.EnvInputs,
     progress: std.sync.Shared<donor.backup.BackupProgress>,
 ) -> (bool, donor.backup.BackupReport, str) needs {
-    std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks,
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots,
     http.HostLookup, tls.Tls
 } {
     backup_impl(dir, cfg, ident, reason, env, progress)
 }
 
-/// Runs a manual backup against the configured destination.
-pub fn backup(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, donor.backup.BackupReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+/// Runs a manual backup against the configured remote data.
+pub fn backup(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, donor.backup.BackupReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Process, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     backup_with_reason(dir, cfg, ident, "manual")
 }
 
@@ -188,53 +288,81 @@ pub fn backup(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Ident
 
 fn sync_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, donor.sync.SyncReport, str) needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } {
     let res = donor.sync.run_sync(dir, cfg, ident) catch {
-        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, donor.sync.SyncReport {}, "sync failed: destination or local I/O error"),
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, donor.sync.SyncReport {}, "sync failed: remote data or local I/O error"),
     }
     (true, res, "")
 }
 
-/// Runs a sync against the configured destination.
-pub fn sync(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, donor.sync.SyncReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls } {
-    let .Some(lock) = lock_op(dir) else {
-        return (false, donor.sync.SyncReport {}, "sync failed: cannot acquire the operation lock")
+/// Records one sync attempt in the rolling history and returns the original outcome.
+fn finish_sync(
+    dir: str,
+    ok: bool,
+    rep: donor.sync.SyncReport,
+    msg: str,
+    started_ns: u64,
+) -> (bool, donor.sync.SyncReport, str) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = started_ns
+    if ok && rep.events.len() > 0u64 {
+        let events = rep.events.clone()
+        let _ = donor.state.append_sync_history_batch(dir, events)
     }
-    defer std.sys.Fs.Lock.release(move lock)
-    if cfg.destination.kind == .LocalFolder {
-        let folder = local_folder(cfg.destination)
+    (ok, rep.clone(), msg.clone())
+}
+
+fn sync_with_origin(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, origin: str) -> (bool, donor.sync.SyncReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    let started_ns = std.sys.Clock.now()
+    let .Some(lock) = lock_op(dir, "sync", origin) else {
+        return finish_sync(dir, false, donor.sync.SyncReport {}, busy_message(dir, "sync"), started_ns)
+    }
+    defer release_op(dir, move lock)
+    if cfg.remote_data.kind == .LocalFolder {
+        let folder = local_folder(cfg.remote_data)
         if folder.is_empty() {
-            return (false, donor.sync.SyncReport {}, "no local folder is configured")
+            return finish_sync(dir, false, donor.sync.SyncReport {}, "no local folder is configured", started_ns)
         }
         provide { donor.store.Dir(folder) } {
-            return sync_with(dir, cfg, ident)
+            let (ok, rep, msg) = sync_with(dir, cfg, ident)
+            return finish_sync(dir, ok, rep, msg, started_ns)
         }
     }
-    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.remote_data))
     provide { http.Client.Reactor(rcfg) } {
-        let creds = donor.vault.get_creds(dir, cfg.destination.name)
-        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
-            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.sync.SyncReport {}, "sync failed: destination configuration or credentials problem"),
+        let creds = donor.vault.get_creds(dir, cfg.remote_data.name)
+        let scfg = donor.s3.resolve_config(cfg.remote_data, creds, donor.s3.insecure_for(cfg.remote_data)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return finish_sync(dir, false, donor.sync.SyncReport {}, "sync failed: remote data configuration or credentials problem", started_ns),
         }
         provide { donor.s3.S3(scfg) } {
-            return sync_with(dir, cfg, ident)
+            let (ok, rep, msg) = sync_with(dir, cfg, ident)
+            return finish_sync(dir, ok, rep, msg, started_ns)
         }
     }
 }
 
+/// Runs a manual sync against the configured remote data.
+pub fn sync(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, donor.sync.SyncReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    sync_with_origin(dir, cfg, ident, "manual")
+}
+
+/// Runs a scheduled daemon sync against the configured remote data.
+pub fn sync_background(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, donor.sync.SyncReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    sync_with_origin(dir, cfg, ident, "daemon")
+}
+
 fn promote_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, key: str) -> (bool, str) needs { std.os.Libc, donor.store.BlobStore, std.sys.Fs, std.sys.Clock } {
     let ok = donor.sync.promote(dir, cfg, ident, key) catch {
-        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, "promote failed: destination or local I/O error"),
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, "promote failed: remote data or local I/O error"),
     }
     if ok { (true, "") } else { (false, "path is not sync-enabled or has no local state to promote") }
 }
 
 /// Promotes the local content of `key` as the active data set everywhere.
-pub fn promote(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, key: str) -> (bool, str) needs { std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, std.os.Libc, tls.Tls } {
-    let .Some(lock) = lock_op(dir) else {
-        return (false, "promote failed: cannot acquire the operation lock")
+pub fn promote(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity, key: str) -> (bool, str) needs { std.sys.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.HostLookup, std.os.Libc, tls.Tls } {
+    let .Some(lock) = lock_op(dir, "promote", "manual") else {
+        return (false, busy_message(dir, "promote"))
     }
-    defer std.sys.Fs.Lock.release(move lock)
-    if cfg.destination.kind == .LocalFolder {
-        let folder = local_folder(cfg.destination)
+    defer release_op(dir, move lock)
+    if cfg.remote_data.kind == .LocalFolder {
+        let folder = local_folder(cfg.remote_data)
         if folder.is_empty() {
             return (false, "no local folder is configured")
         }
@@ -242,11 +370,11 @@ pub fn promote(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Iden
             return promote_with(dir, cfg, ident, key)
         }
     }
-    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.remote_data))
     provide { http.Client.Reactor(rcfg) } {
-        let creds = donor.vault.get_creds(dir, cfg.destination.name)
-        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
-            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, "promote failed: destination configuration or credentials problem"),
+        let creds = donor.vault.get_creds(dir, cfg.remote_data.name)
+        let scfg = donor.s3.resolve_config(cfg.remote_data, creds, donor.s3.insecure_for(cfg.remote_data)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, "promote failed: remote data configuration or credentials problem"),
         }
         provide { donor.s3.S3(scfg) } {
             return promote_with(dir, cfg, ident, key)
@@ -256,19 +384,19 @@ pub fn promote(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Iden
 
 fn unpromote_with(dir: str, cfg: donor.model.MachineConfig, key: str) -> (bool, str) needs { std.os.Libc, donor.store.BlobStore } {
     let removed = donor.sync.unpromote(dir, cfg, key) catch {
-        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, "unpromote failed: destination or local I/O error"),
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, "unpromote failed: remote data or local I/O error"),
     }
     if removed { (true, "") } else { (false, "path was not promoted") }
 }
 
 /// Clears the promoted-dataset mark for `key`.
-pub fn unpromote(dir: str, cfg: donor.model.MachineConfig, key: str) -> (bool, str) needs { std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, std.os.Libc, tls.Tls } {
-    let .Some(lock) = lock_op(dir) else {
-        return (false, "unpromote failed: cannot acquire the operation lock")
+pub fn unpromote(dir: str, cfg: donor.model.MachineConfig, key: str) -> (bool, str) needs { std.sys.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.HostLookup, std.os.Libc, tls.Tls } {
+    let .Some(lock) = lock_op(dir, "unpromote", "manual") else {
+        return (false, busy_message(dir, "unpromote"))
     }
-    defer std.sys.Fs.Lock.release(move lock)
-    if cfg.destination.kind == .LocalFolder {
-        let folder = local_folder(cfg.destination)
+    defer release_op(dir, move lock)
+    if cfg.remote_data.kind == .LocalFolder {
+        let folder = local_folder(cfg.remote_data)
         if folder.is_empty() {
             return (false, "no local folder is configured")
         }
@@ -276,11 +404,11 @@ pub fn unpromote(dir: str, cfg: donor.model.MachineConfig, key: str) -> (bool, s
             return unpromote_with(dir, cfg, key)
         }
     }
-    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.remote_data))
     provide { http.Client.Reactor(rcfg) } {
-        let creds = donor.vault.get_creds(dir, cfg.destination.name)
-        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
-            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, "unpromote failed: destination configuration or credentials problem"),
+        let creds = donor.vault.get_creds(dir, cfg.remote_data.name)
+        let scfg = donor.s3.resolve_config(cfg.remote_data, creds, donor.s3.insecure_for(cfg.remote_data)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, "unpromote failed: remote data configuration or credentials problem"),
         }
         provide { donor.s3.S3(scfg) } {
             return unpromote_with(dir, cfg, key)
@@ -292,7 +420,7 @@ pub fn unpromote(dir: str, cfg: donor.model.MachineConfig, key: str) -> (bool, s
 pub fn sync_catalog_with(cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> SyncCatalogInfo needs { donor.store.BlobStore } {
     let info = SyncCatalogInfo {}
     let primary = donor.sync.primary_manifest(cfg.clone(), ident) ?? {
-        info.message = "No trusted primary sync source is available yet.".clone()
+        info.message = "No trusted primary publisher is available yet.".clone()
         return info
     }
     info.ok = true
@@ -305,8 +433,8 @@ pub fn sync_catalog_with(cfg: donor.model.MachineConfig, ident: donor.model.Iden
 /// Fetches the primary publisher's advertised sync catalog (empty on failure).
 pub fn sync_catalog(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> SyncCatalogInfo needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     let _ = dir
-    if cfg.destination.kind == .LocalFolder {
-        let folder = local_folder(cfg.destination)
+    if cfg.remote_data.kind == .LocalFolder {
+        let folder = local_folder(cfg.remote_data)
         if folder.is_empty() {
             return SyncCatalogInfo { message: "no local folder is configured" }
         }
@@ -314,11 +442,11 @@ pub fn sync_catalog(dir: str, cfg: donor.model.MachineConfig, ident: donor.model
             return sync_catalog_with(cfg, ident)
         }
     }
-    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.remote_data))
     provide { http.Client.Reactor(rcfg) } {
-        let creds = donor.vault.get_creds(dir, cfg.destination.name)
-        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
-            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return SyncCatalogInfo { message: "cannot resolve the destination configuration or credentials" },
+        let creds = donor.vault.get_creds(dir, cfg.remote_data.name)
+        let scfg = donor.s3.resolve_config(cfg.remote_data, creds, donor.s3.insecure_for(cfg.remote_data)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return SyncCatalogInfo { message: "cannot resolve the remote data configuration or credentials" },
         }
         provide { donor.s3.S3(scfg) } {
             return sync_catalog_with(cfg, ident)
@@ -331,7 +459,7 @@ pub fn sync_catalog(dir: str, cfg: donor.model.MachineConfig, ident: donor.model
 fn machines_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, Vec<MachineEntry>, str) needs { donor.store.BlobStore } {
     let out: Vec<MachineEntry> = []
     let ids = donor.manifest.list_machines("") catch {
-        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, out, "cannot list machines in the destination"),
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, out, "cannot list machines in remote data"),
     }
     for pid in ids {
         let got = donor.manifest.get_manifest("", pid) catch { _ => continue }
@@ -356,10 +484,10 @@ fn machines_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Id
     (true, out, "")
 }
 
-/// Lists every machine manifest in the destination with signature/trust status and snapshots.
+/// Lists every machine manifest in remote data with signature/trust status and snapshots.
 pub fn machines(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, Vec<MachineEntry>, str) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
-    if cfg.destination.kind == .LocalFolder {
-        let folder = local_folder(cfg.destination)
+    if cfg.remote_data.kind == .LocalFolder {
+        let folder = local_folder(cfg.remote_data)
         if folder.is_empty() {
             return (false, [], "no local folder is configured")
         }
@@ -367,11 +495,11 @@ pub fn machines(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Ide
             return machines_with(dir, cfg, ident)
         }
     }
-    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.remote_data))
     provide { http.Client.Reactor(rcfg) } {
-        let creds = donor.vault.get_creds(dir, cfg.destination.name)
-        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
-            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, [], "cannot resolve the destination configuration or credentials"),
+        let creds = donor.vault.get_creds(dir, cfg.remote_data.name)
+        let scfg = donor.s3.resolve_config(cfg.remote_data, creds, donor.s3.insecure_for(cfg.remote_data)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, [], "cannot resolve the remote data configuration or credentials"),
         }
         provide { donor.s3.S3(scfg) } {
             return machines_with(dir, cfg, ident)
@@ -409,7 +537,7 @@ fn restore_with(
         donor.restore.RestoreError.Io => return (false, donor.restore.RestoreReport {}, "cannot read the snapshot"),
     }
     let rep = donor.restore.restore_snapshot(dir, snap, m.body.ed25519_pub, opts) catch {
-        donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.restore.RestoreReport {}, "restore failed: a chunk is missing, unreadable or the destination refused access"),
+        donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.restore.RestoreReport {}, "restore failed: a chunk is missing, unreadable or remote data refused access"),
         donor.restore.RestoreError.UntrustedManifest => return (false, donor.restore.RestoreReport {}, "snapshot is not signed by a trusted key"),
         donor.restore.RestoreError.Corrupt => return (false, donor.restore.RestoreReport {}, "restore failed: a chunk failed verification"),
         donor.restore.RestoreError.UnsafePath => return (false, donor.restore.RestoreReport {}, "restore refused: snapshot contains an unsafe path"),
@@ -418,7 +546,7 @@ fn restore_with(
     (true, rep, "")
 }
 
-/// Restores `snapshot_id` of `machine_id` to the configured destination-independent target.
+/// Restores `snapshot_id` of `machine_id` to the configured target folder.
 pub fn restore(
     dir: str,
     cfg: donor.model.MachineConfig,
@@ -426,13 +554,13 @@ pub fn restore(
     machine_id: str,
     snapshot_id: str,
     opts: donor.restore.RestoreOptions,
-) -> (bool, donor.restore.RestoreReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls } {
-    let .Some(lock) = lock_op(dir) else {
-        return (false, donor.restore.RestoreReport {}, "restore failed: cannot acquire the operation lock")
+) -> (bool, donor.restore.RestoreReport, str) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    let .Some(lock) = lock_op(dir, "restore", "manual") else {
+        return (false, donor.restore.RestoreReport {}, busy_message(dir, "restore"))
     }
-    defer std.sys.Fs.Lock.release(move lock)
-    if cfg.destination.kind == .LocalFolder {
-        let folder = local_folder(cfg.destination)
+    defer release_op(dir, move lock)
+    if cfg.remote_data.kind == .LocalFolder {
+        let folder = local_folder(cfg.remote_data)
         if folder.is_empty() {
             return (false, donor.restore.RestoreReport {}, "no local folder is configured")
         }
@@ -440,11 +568,11 @@ pub fn restore(
             return restore_with(dir, cfg, ident, machine_id, snapshot_id, opts)
         }
     }
-    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.remote_data))
     provide { http.Client.Reactor(rcfg) } {
-        let creds = donor.vault.get_creds(dir, cfg.destination.name)
-        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
-            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.restore.RestoreReport {}, "cannot resolve the destination configuration or credentials"),
+        let creds = donor.vault.get_creds(dir, cfg.remote_data.name)
+        let scfg = donor.s3.resolve_config(cfg.remote_data, creds, donor.s3.insecure_for(cfg.remote_data)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.restore.RestoreReport {}, "cannot resolve the remote data configuration or credentials"),
         }
         provide { donor.s3.S3(scfg) } {
             return restore_with(dir, cfg, ident, machine_id, snapshot_id, opts)
@@ -452,32 +580,32 @@ pub fn restore(
     }
 }
 
-/// Total bytes currently stored under the configured destination prefix.
-pub fn destination_used_bytes(dir: str, cfg: donor.model.MachineConfig) -> (bool, u64, str) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
-    if cfg.destination.kind == .LocalFolder {
-        let folder = local_folder(cfg.destination)
+/// Total bytes currently stored under the configured remote data prefix.
+pub fn remote_data_used_bytes(dir: str, cfg: donor.model.MachineConfig) -> (bool, u64, str) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    if cfg.remote_data.kind == .LocalFolder {
+        let folder = local_folder(cfg.remote_data)
         if folder.is_empty() {
             return (false, 0, "no local folder is configured")
         }
         provide { donor.store.Dir(folder) } {
-            return destination_used_bytes_with()
+            return remote_data_used_bytes_with()
         }
     }
-    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.remote_data))
     provide { http.Client.Reactor(rcfg) } {
-        let creds = donor.vault.get_creds(dir, cfg.destination.name)
-        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
-            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, 0, "cannot resolve the destination configuration or credentials"),
+        let creds = donor.vault.get_creds(dir, cfg.remote_data.name)
+        let scfg = donor.s3.resolve_config(cfg.remote_data, creds, donor.s3.insecure_for(cfg.remote_data)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, 0, "cannot resolve the remote data configuration or credentials"),
         }
         provide { donor.s3.S3(scfg) } {
-            return destination_used_bytes_with()
+            return remote_data_used_bytes_with()
         }
     }
 }
 
-fn destination_used_bytes_with() -> (bool, u64, str) needs { donor.store.BlobStore } {
+fn remote_data_used_bytes_with() -> (bool, u64, str) needs { donor.store.BlobStore } {
     let objs = donor.store.BlobStore.list("") catch {
-        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, 0, "cannot list the destination"),
+        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, 0, "cannot list remote data"),
     }
     let total: u64 = 0
     for o in objs {
@@ -486,10 +614,10 @@ fn destination_used_bytes_with() -> (bool, u64, str) needs { donor.store.BlobSto
     (true, total, "")
 }
 
-/// Tests that the configured destination is reachable with the stored credentials.
-pub fn check_destination(dir: str, cfg: donor.model.MachineConfig) -> (bool, str) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
-    if cfg.destination.kind == .LocalFolder {
-        let folder = local_folder(cfg.destination)
+/// Tests that the configured remote data is reachable with the stored credentials.
+pub fn check_remote_data(dir: str, cfg: donor.model.MachineConfig) -> (bool, str) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    if cfg.remote_data.kind == .LocalFolder {
+        let folder = local_folder(cfg.remote_data)
         if folder.is_empty() {
             return (false, "no local folder is configured")
         }
@@ -499,15 +627,15 @@ pub fn check_destination(dir: str, cfg: donor.model.MachineConfig) -> (bool, str
             return (true, "local folder is writable")
         }
     }
-    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.remote_data))
     provide { http.Client.Reactor(rcfg) } {
-        let creds = donor.vault.get_creds(dir, cfg.destination.name)
-        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
-            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, "destination configuration or credentials are incomplete"),
+        let creds = donor.vault.get_creds(dir, cfg.remote_data.name)
+        let scfg = donor.s3.resolve_config(cfg.remote_data, creds, donor.s3.insecure_for(cfg.remote_data)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, "remote data configuration or credentials are incomplete"),
         }
         provide { donor.s3.S3(scfg) } {
-            let _ = donor.store.BlobStore.list("machines/") catch { _ => return (false, "destination refused the request") }
-            return (true, "destination is reachable")
+            let _ = donor.store.BlobStore.list("machines/") catch { _ => return (false, "remote data refused the request") }
+            return (true, "remote data is reachable")
         }
     }
 }

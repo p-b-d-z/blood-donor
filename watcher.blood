@@ -36,7 +36,7 @@ pub struct Watcher {
 }
 
 fn signature(cfg: donor.model.MachineConfig, internal_dir: str) -> str {
-    let raw = "${std.json.encode(cfg.sources)}|${std.json.encode(cfg.sync.enabled)}|${std.json.encode(cfg.exclusions)}|$internal_dir"
+    let raw = "${std.json.encode(cfg.local_data)}|${std.json.encode(cfg.sync.enabled)}|${std.json.encode(cfg.exclusions)}|$internal_dir"
     donor.util.sha256_hex(std.bytes.of_str(raw))
 }
 

@@ -1,0 +1,121 @@
+namespace donor.manifest_tests
+
+@derive(std.Json)
+priv struct OldSyncEntry {
+    pub root: str = ""
+    pub path: str = ""
+    pub kind: donor.model.EntryKind = donor.model.EntryKind.File
+    pub hash: str = ""
+    pub size: u64 = 0
+}
+
+@derive(std.Json)
+priv struct OldManifestBody {
+    pub version: u64 = 1
+    pub machine_id: str = ""
+    pub name: str = ""
+    pub ed25519_pub: str = ""
+    pub mode: donor.model.MachineMode = donor.model.MachineMode.Backup
+    pub backup_source: bool = true
+    pub receive_only: bool = false
+    pub seq: u64 = 0
+    pub updated_at: i64 = 0
+    pub latest_snapshot: str = ""
+    pub snapshots: Vec<donor.model.SnapshotInfo> = []
+    pub sync: Vec<OldSyncEntry> = []
+}
+
+@derive(std.Json)
+priv struct OldSignedManifest {
+    pub body: OldManifestBody = OldManifestBody {}
+    pub signature: str = ""
+}
+
+@derive(std.Json)
+priv struct OldDesiredEntry {
+    pub entry: OldSyncEntry = OldSyncEntry {}
+    pub set_by: str = ""
+    pub set_at: i64 = 0
+    pub signature: str = ""
+}
+
+@derive(std.Json)
+priv struct OldActiveDoc {
+    pub version: u64 = 1
+    pub entries: Vec<OldDesiredEntry> = []
+}
+
+priv fn write_doc(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "manifest signed with an older schema still verifies" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-old-manifest")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        let ident = donor.identity.create(data, "old")?
+        let old_body = OldManifestBody {
+            machine_id: ident.machine_id.clone()
+            name: "oldbox"
+            ed25519_pub: ident.ed25519_pub.clone()
+            seq: 7u64
+            sync: [OldSyncEntry { root: "home", path: "doc.txt", hash: "abc", size: 3u64 }]
+        }
+        let sig = donor.identity.sign(ident, std.json.encode(old_body))?
+        let signed = OldSignedManifest { body: old_body, signature: sig }
+        write_doc(std.path.join(bucket.clone(), donor.manifest.manifest_key("", ident.machine_id.clone())), std.json.encode(signed))?
+        provide { donor.store.Dir(bucket.clone()) } {
+            let loaded = donor.manifest.get_manifest("", ident.machine_id.clone())?
+            assert donor.manifest.manifest_signature_ok(loaded)
+            assert donor.manifest.manifest_trusted(loaded, ident.machine_id, ident.ed25519_pub, [])
+            assert loaded.body.sync.len() == 1u64 && loaded.body.sync[0u64].path == "doc.txt"
+            // Mutating a loaded body after verification must invalidate it.
+            let bad = loaded.clone()
+            bad.body.seq += 1u64
+            assert !donor.manifest.manifest_signature_ok(bad)
+            // Re-saving a loaded manifest must not persist the cached raw body.
+            donor.manifest.put_manifest("", loaded)?
+            let raw = std.sys.Fs.read_text(std.path.join(bucket.clone(), donor.manifest.manifest_key("", ident.machine_id.clone())))?
+            assert !raw.contains("raw_body")
+        }
+    }
+}
+
+test "promoted record signed with an older schema still verifies" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-old-active")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        let ident = donor.identity.create(data, "old")?
+        let d = OldDesiredEntry {
+            entry: OldSyncEntry { root: "home", path: "doc.txt", hash: "abc", size: 3u64 }
+            set_by: ident.machine_id.clone()
+            set_at: 42i64
+        }
+        let sig = donor.identity.sign(ident, std.json.encode(d))?
+        d.signature = sig
+        let doc = OldActiveDoc { version: 1u64, entries: [d] }
+        write_doc(std.path.join(bucket.clone(), donor.manifest.active_key("")), std.json.encode(doc))?
+        provide { donor.store.Dir(bucket.clone()) } {
+            let active = donor.manifest.get_active("")?
+            assert active.entries.len() == 1u64
+            let known: Vec<str> = [donor.identity.trust_line(ident.machine_id, ident.ed25519_pub)]
+            assert donor.manifest.desired_trusted(active.entries[0u64], known)
+            let bad = active.entries[0u64].clone()
+            bad.entry.hash = "tampered"
+            assert !donor.manifest.desired_trusted(bad, known)
+            // Rewriting a loaded active document keeps untouched records byte-identical, so old
+            // signatures survive, and never persists the cached raw record field.
+            donor.manifest.put_active("", active)?
+            let raw = std.sys.Fs.read_text(std.path.join(bucket.clone(), donor.manifest.active_key("")))?
+            assert !raw.contains("raw_record")
+            let reloaded = donor.manifest.get_active("")?
+            assert reloaded.entries.len() == 1u64
+            assert donor.manifest.desired_trusted(reloaded.entries[0u64], known)
+        }
+    }
+}

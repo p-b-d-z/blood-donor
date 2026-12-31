@@ -52,7 +52,7 @@ test "vault initializes, unlocks with ML-KEM device key and round-trips credenti
         let dir = t.path()
         assert !donor.vault.exists(dir)?
         let secrets = donor.model.VaultSecrets {
-            creds: [donor.model.DestinationCreds {
+            creds: [donor.model.RemoteDataCreds {
                 name: "cloud"
                 access_key_id: "AKIAEXAMPLE"
                 secret_access_key: "super-secret-value-123"
@@ -87,13 +87,13 @@ test "vault put_creds updates and adds profiles" {
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.path()
         donor.vault.initialize(dir, "m_test", donor.model.VaultSecrets {})?
-        donor.vault.put_creds(dir, donor.model.DestinationCreds { name: "a", access_key_id: "1", secret_access_key: "s1" })?
-        donor.vault.put_creds(dir, donor.model.DestinationCreds { name: "b", access_key_id: "2", secret_access_key: "s2" })?
-        donor.vault.put_creds(dir, donor.model.DestinationCreds { name: "a", access_key_id: "3", secret_access_key: "s3" })?
+        donor.vault.put_creds(dir, donor.model.RemoteDataCreds { name: "a", access_key_id: "1", secret_access_key: "s1" })?
+        donor.vault.put_creds(dir, donor.model.RemoteDataCreds { name: "b", access_key_id: "2", secret_access_key: "s2" })?
+        donor.vault.put_creds(dir, donor.model.RemoteDataCreds { name: "a", access_key_id: "3", secret_access_key: "s3" })?
         let s = donor.vault.load_secrets(dir)?
         assert s.creds.len() == 2
-        assert (donor.vault.get_creds(dir, "a") ?? donor.model.DestinationCreds {}).access_key_id == "3"
-        assert (donor.vault.get_creds(dir, "b") ?? donor.model.DestinationCreds {}).secret_access_key == "s2"
+        assert (donor.vault.get_creds(dir, "a") ?? donor.model.RemoteDataCreds {}).access_key_id == "3"
+        assert (donor.vault.get_creds(dir, "b") ?? donor.model.RemoteDataCreds {}).secret_access_key == "s2"
     }
 }
 
@@ -128,7 +128,7 @@ test "passphrase recovery, wrong passphrase and cross-machine import" {
         let t = tmp()?
         defer std.r#test.TempDir.close_quiet(move t)
         let dir = t.join("machine-a")?
-        let creds = donor.model.DestinationCreds { name: "r2", access_key_id: "kid", secret_access_key: "r2-secret" }
+        let creds = donor.model.RemoteDataCreds { name: "r2", access_key_id: "kid", secret_access_key: "r2-secret" }
         donor.vault.initialize(dir, "m_a", donor.model.VaultSecrets { creds: [creds] })?
         donor.vault.set_passphrase(dir, "correct horse battery staple")?
         let doc = donor.vault.load_doc(dir)?

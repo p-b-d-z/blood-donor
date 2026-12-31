@@ -116,7 +116,7 @@ test "recovery kit PDF round-trips through vault export and import" {
         defer std.r#test.TempDir.close_quiet(move t)
         let dir_a = t.join("machine-a")?
         let dir_b = t.join("machine-b")?
-        let creds = donor.model.DestinationCreds { name: "r2", access_key_id: "kid", secret_access_key: "r2-secret" }
+        let creds = donor.model.RemoteDataCreds { name: "r2", access_key_id: "kid", secret_access_key: "r2-secret" }
         donor.vault.initialize(dir_a, "m_a", donor.model.VaultSecrets { creds: [creds] })?
         let trusted: Vec<str> = [donor.identity.trust_line("m_peer", "abcd")]
         let kit = donor.vault.export_recovery(dir_a, "m_a", "pub-a", trusted, "kit-passphrase")?

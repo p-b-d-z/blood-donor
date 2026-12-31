@@ -1,4 +1,4 @@
-/// Local machine configuration (`<data_dir>/config.json`): sources, exclusions, destination,
+/// Local machine configuration (`<data_dir>/config.json`): local data, exclusions, remote data,
 /// machine mode and sync policy.
 namespace donor.config
 
@@ -22,7 +22,9 @@ pub fn load(dir: str) -> donor.model.MachineConfig needs { std.sys.Fs } fails { 
         std.sys.IoError { .. } => fail .Malformed,
         std.Malformed { .. } => fail .Malformed,
     }
-    let cfg = std.json.decode<donor.model.MachineConfig>(text) ?? fail .Malformed
+    // Migrate the pre-rename config keys so existing installs keep their setup.
+    let migrated = text.replace("\"sources\":", "\"local_data\":").replace("\"destination\":", "\"remote_data\":")
+    let cfg = std.json.decode<donor.model.MachineConfig>(migrated) ?? fail .Malformed
     if cfg.version != 1 || cfg.machine_id.is_empty() {
         fail .Malformed
     }
@@ -65,8 +67,8 @@ pub fn default_config(machine_id: str, name: str) -> donor.model.MachineConfig {
     }
 }
 
-/// Label for a new source path: its directory name, made unique among `existing` (`home`, `home-2`).
-pub fn unique_label(path: str, existing: [donor.model.SourceRef]) -> str {
+/// Label for a new local data path: its directory name, made unique among `existing` (`home`, `home-2`).
+pub fn unique_label(path: str, existing: [donor.model.LocalDataRef]) -> str {
     let base = donor.util.basename(std.path.normalize(path))
     let label = if base.is_empty() { "root" } else { base }
     let candidate = label.clone()
@@ -86,31 +88,31 @@ pub fn unique_label(path: str, existing: [donor.model.SourceRef]) -> str {
     }
 }
 
-/// Adds `path` to the sources if it is not already present (normalized). Returns its label.
-pub fn add_source(mut cfg: donor.model.MachineConfig, path: str) -> Option<str> {
+/// Adds `path` to local data if it is not already present (normalized). Returns its label.
+pub fn add_local_data(mut cfg: donor.model.MachineConfig, path: str) -> Option<str> {
     let norm = std.path.normalize(path.trim())
     if norm.is_empty() || norm == "." {
         return .None
     }
-    for s in cfg.sources {
+    for s in cfg.local_data {
         if s.path == norm {
             return .None
         }
     }
-    let label = unique_label(norm, cfg.sources)
-    cfg.sources.push(donor.model.SourceRef { label: label.clone(), path: norm })
+    let label = unique_label(norm, cfg.local_data)
+    cfg.local_data.push(donor.model.LocalDataRef { label: label.clone(), path: norm })
     .Some(label)
 }
 
-/// Removes a source and any sync policies that pointed at its label.
-pub fn remove_source(mut cfg: donor.model.MachineConfig, label: str) {
-    let kept = Vec.with_capacity<donor.model.SourceRef>(cfg.sources.len())
-    for s in cfg.sources {
+/// Removes a local data folder and any sync policies that pointed at its label.
+pub fn remove_local_data(mut cfg: donor.model.MachineConfig, label: str) {
+    let kept = Vec.with_capacity<donor.model.LocalDataRef>(cfg.local_data.len())
+    for s in cfg.local_data {
         if s.label != label {
             kept.push(s.clone())
         }
     }
-    cfg.sources = kept
+    cfg.local_data = kept
     let kept_pol: Vec<str> = []
     for k in cfg.sync.enabled {
         if donor.model.key_root(k) != label {
@@ -127,8 +129,8 @@ pub fn remove_source(mut cfg: donor.model.MachineConfig, label: str) {
     cfg.sync.active = kept_active
 }
 
-/// Stable identifier for a destination, used to key local chunk caches.
-pub fn destination_id(dest: donor.model.Destination) -> str {
+/// Stable identifier for remote data, used to key local chunk caches.
+pub fn remote_data_id(dest: donor.model.RemoteData) -> str {
     let kind = match dest.kind {
         .S3Compatible => "s3",
         .CloudflareR2 => "r2",
@@ -148,8 +150,8 @@ pub fn destination_id(dest: donor.model.Destination) -> str {
     donor.util.short(donor.util.sha256_hex(std.bytes.of_str(raw)), 16)
 }
 
-/// One-line description of a destination for summaries and lists.
-pub fn destination_summary(dest: donor.model.Destination) -> str {
+/// One-line description of remote data for summaries and lists.
+pub fn remote_data_summary(dest: donor.model.RemoteData) -> str {
     match dest.kind {
         .S3Compatible => "S3-compatible ${dest.endpoint} / ${dest.bucket}",
         .CloudflareR2 => "Cloudflare R2 ${dest.bucket}",
@@ -159,7 +161,7 @@ pub fn destination_summary(dest: donor.model.Destination) -> str {
     }
 }
 
-/// Adds a sync policy for a folder or file key (`"<root>/<rel>"`, `"<root>">` for a whole source).
+/// Adds a sync policy for a folder or file key (`"<root>/<rel>"`, `"<root>/"` for all local data).
 pub fn enable_sync(mut cfg: donor.model.MachineConfig, key: str) {
     for k in cfg.sync.enabled {
         if k == key {

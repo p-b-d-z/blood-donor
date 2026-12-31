@@ -53,8 +53,8 @@ pub fn make_corpus(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoErro
 
 fn make_cfg(corpus: str, bucket: str, opts: donor.model.BackupOptions) -> donor.model.MachineConfig {
     let cfg = donor.model.MachineConfig { machine_id: "m_bench", name: "bench", mode: .Backup, onboarded: true }
-    cfg.sources = [donor.model.SourceRef { label: "corpus", path: corpus.clone() }]
-    cfg.destination = donor.model.Destination { name: "bench-bucket", kind: .LocalFolder, prefix: bucket.clone() }
+    cfg.local_data = [donor.model.LocalDataRef { label: "corpus", path: corpus.clone() }]
+    cfg.remote_data = donor.model.RemoteData { name: "bench-bucket", kind: .LocalFolder, prefix: bucket.clone() }
     cfg.backup = opts
     cfg
 }
