@@ -1,15 +1,14 @@
-/// Sync engine: three-way, path-scoped replication between machines through the shared store.
+/// Sync engine: path-scoped replication between machines through the shared store.
 ///
 /// Rules:
 /// - Only paths covered by `cfg.sync.enabled` take part; everything else stays backup-only.
-/// - Each machine publishes a signed manifest with its latest revision per enabled path.
-///   Chunks are content-addressed and shared with backups.
-/// - A machine with `can_publish` off (Restore mode / receive-only) never uploads chunks or
-///   publishes a manifest; it only receives.
-/// - Merge compares local, remote and the last common baseline. One-sided changes fast-forward.
-///   When both sides changed differently, the local file stays, the remote version is saved as
-///   `<name>.conflict-<machine>-<hash>` beside it, and the path is marked conflicted. A remote
-///   deletion against a locally modified file keeps the local file. Nothing is overwritten.
+/// - `cfg.sync.direction` is machine-wide: TwoWay publishes and pulls with conflict copies,
+///   SendOnly publishes without pulling, ReceiveOnly applies only the primary publisher's
+///   advertised paths authoritatively and never publishes.
+/// - Publishers initialize a signed catalog of enabled policy keys and their source roots in
+///   their manifest; receivers list advertised keys and subscribe with `cfg.sync.enabled`.
+/// - Receive-only receivers move replaced/deleted local files into `<data_dir>/trash` and purge
+///   timestamp folders older than `cfg.sync.retention_days`.
 /// - A promoted dataset ("active everywhere", `sync/active.json`, signed) is applied once to
 ///   machines whose baseline predates the promotion, keeping any differing local version as a
 ///   conflict copy.
@@ -167,6 +166,246 @@ fn bump_seq(mut body: donor.model.ManifestBody, mut st: donor.state.MachineState
     body.seq
 }
 
+fn exists_path(path: str) -> bool needs { std.sys.Fs } {
+    let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if stat_opt is .Some(_) { true } else { false }
+}
+
+/// Moves a local path into `<data_dir>/trash/<timestamp>/<root>/<path>` so deletions and
+/// authoritative replacements never destroy local data immediately. Returns true when moved.
+fn move_to_trash(dir: str, root: str, rel: str, abs: str, now: i64) -> bool needs { std.sys.Fs } {
+    if !exists_path(abs.clone()) {
+        return false
+    }
+    let stamp = donor.util.file_stamp(std.time.Timestamp { ns: now })
+    let base = std.path.join(std.path.join(std.path.join(dir, "trash"), stamp), "$root/$rel")
+    let trash = base.clone()
+    let n: u64 = 1u64
+    while exists_path(trash) {
+        trash = "$base.$n"
+        n += 1u64
+    }
+    let parent = std.path.parent(trash) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {} }
+    }
+    std.sys.Fs.rename(abs.clone(), trash) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove(abs.clone()) catch { std.sys.IoError { .. } => {} }
+            return false
+        }
+    }
+    true
+}
+
+/// Removes trash timestamp folders older than `retention_days` (0 keeps them forever).
+pub fn purge_trash(dir: str, retention_days: u64, now_ns: i64) needs { std.sys.Fs } {
+    if retention_days == 0u64 {
+        return
+    }
+    let ttl_ns: i64 = (retention_days * 86_400u64).to_i64() * 1_000_000_000i64
+    if ttl_ns <= 0i64 {
+        return
+    }
+    let trash_root = std.path.join(dir, "trash")
+    let entries = std.sys.Fs.list(trash_root) catch { _ => return }
+    for e in entries {
+        let path = std.path.join(trash_root.clone(), e.name.clone())
+        let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if stat_opt is .Some(st) {
+            if st.kind == .Dir && now_ns - st.modified.ns > ttl_ns {
+                std.sys.Fs.remove_tree(path) catch { _ => {} }
+            }
+        }
+    }
+}
+
+/// Finds the primary sync publisher: the configured `sync.primary_machine_id`, or the only
+/// trusted publisher whose manifest carries a sync catalog (first sorted id when several).
+pub fn primary_manifest(cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> Option<donor.model.SignedManifest> needs { donor.store.BlobStore } {
+    let ids = donor.manifest.list_machines("") catch { _ => return .None }
+    let want = cfg.sync.primary_machine_id.trim().clone()
+    let chosen: Option<donor.model.SignedManifest> = .None
+    for pid in ids {
+        if pid == cfg.machine_id {
+            continue
+        }
+        if !want.is_empty() && pid != want {
+            continue
+        }
+        let got = donor.manifest.get_manifest("", pid.clone()) catch { _ => continue }
+        if got.body.machine_id != pid || !donor.manifest.manifest_signature_ok(got) {
+            continue
+        }
+        if !donor.manifest.trust_check(got.body.machine_id, got.body.ed25519_pub, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys) {
+            continue
+        }
+        if got.body.receive_only || got.body.mode == .Restore {
+            continue
+        }
+        if got.body.sync_catalog.len() == 0u64 && got.body.sync.len() == 0u64 {
+            continue
+        }
+        if chosen is .None {
+            chosen = .Some(got)
+            if !want.is_empty() {
+                return chosen
+            }
+        }
+    }
+    chosen
+}
+
+fn root_paths_with_primary(
+    cfg: donor.model.MachineConfig,
+    primary: donor.model.ManifestBody,
+) -> Map<str, str> {
+    let roots: Map<str, str> = Map.new()
+    let alt = cfg.sync.alternate_path.trim().clone()
+    let alt_base = if alt.is_empty() { std.path.join("sync", "incoming") } else { alt }
+    if cfg.sync.placement == .Alternate {
+        for s in primary.sync_roots {
+            roots.insert(s.label.clone(), std.path.join(alt_base.clone(), s.label.clone()))
+        }
+        for e in primary.sync {
+            if roots.lookup(e.root.clone()) is .None {
+                roots.insert(e.root.clone(), std.path.join(alt_base.clone(), e.root.clone()))
+            }
+        }
+        return roots
+    }
+    // Original placement: prefer this machine's matching source label, otherwise use the
+    // publisher's original path advertised in its signed manifest.
+    for s in cfg.sources {
+        roots.insert(s.label.clone(), s.path.clone())
+    }
+    for s in primary.sync_roots {
+        if roots.lookup(s.label.clone()) is .None {
+            roots.insert(s.label.clone(), s.path.clone())
+        }
+    }
+    for e in primary.sync {
+        if roots.lookup(e.root.clone()) is .None {
+            for s in primary.sync_roots {
+                if s.label == e.root {
+                    roots.insert(e.root.clone(), s.path.clone())
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn receive_only_sync(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+    now: i64,
+) -> SyncReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } {
+    let report = SyncReport {}
+    let st = donor.state.load(dir.clone(), cfg.machine_id.clone())
+    let primary = primary_manifest(cfg.clone(), ident) ?? {
+        purge_trash(dir.clone(), cfg.sync.retention_days, now)
+        st.last_sync_at = now
+        let _ = donor.state.save(dir, st)
+        return report
+    }
+    let roots = root_paths_with_primary(cfg.clone(), primary.body.clone())
+    for r in primary.body.sync {
+        if r.kind == .Dir {
+            continue
+        }
+        if !donor.model.is_sync_enabled(cfg.sync.enabled, r.root.clone(), r.path.clone()) {
+            continue
+        }
+        let root_dir = roots.lookup(r.root.clone()) ?? ""
+        if root_dir.is_empty() {
+            continue
+        }
+        let dest = std.path.join(root_dir, r.path.clone())
+        let key = donor.model.sync_key(r.clone())
+        if r.deleted {
+            let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest.clone())?) } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if stat_opt is .Some(_) {
+                if move_to_trash(dir.clone(), r.root.clone(), r.path.clone(), dest.clone(), now) {
+                    report.deletions += 1
+                }
+            }
+            cache_applied(mut st, roots, r.clone())
+            donor.state.clear_conflict(mut st, key)
+            continue
+        }
+        // Skip unchanged files already applied by an earlier authoritative pull.
+        if r.kind == .File {
+            if donor.state.find_file_index(st.clone(), r.root.clone(), r.path.clone()) is .Some(ci) {
+                let c = st.files[ci]
+                if c.size == r.size && c.hash == r.hash {
+                    let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest.clone())?) } catch {
+                        std.sys.IoError { .. } => .None
+                    }
+                    if stat_opt is .Some(info) {
+                        if info.kind == .File && info.len == r.size && info.modified.ns == c.mtime_ns {
+                            continue
+                        }
+                    }
+                }
+            }
+        } else if r.kind == .Symlink {
+            let target = std.sys.Fs.read_link(dest.clone()) catch { std.sys.IoError { .. } => "" }
+            if target == r.target {
+                continue
+            }
+        }
+        let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest.clone())?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if existing is .Some(_) {
+            let _ = move_to_trash(dir.clone(), r.root.clone(), r.path.clone(), dest.clone(), now)
+        }
+        let written = apply_local(dir.clone(), cfg.clone(), roots, r.clone(), now) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => continue,
+        }
+        cache_applied(mut st, roots, r.clone())
+        donor.state.clear_conflict(mut st, key)
+        report.pulled += 1u64
+        report.pulled_bytes += written
+    }
+    purge_trash(dir.clone(), cfg.sync.retention_days, now)
+    st.last_sync_at = now
+    let _ = donor.state.save(dir, st)
+    report
+}
+
+fn str_lists_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn source_lists_equal(a: [donor.model.SourceRef], b: [donor.model.SourceRef]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].label != b[i].label || a[i].path != b[i].path {
+            return false
+        }
+    }
+    true
+}
+
 /// Fetches and authenticates all chunks of a file entry into one buffer. Fails `.BadResponse`
 /// when a chunk cannot be decoded or does not match its content id.
 fn fetch_entry_bytes(e: donor.model.SyncEntry) -> Vec<u8> needs { donor.store.BlobStore } fails { donor.store.StoreError } {
@@ -197,20 +436,7 @@ fn apply_local(
     }
     let dest = std.path.join(root_dir, e.path)
     if e.deleted {
-        let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
-        if exists {
-            let stamp = donor.util.file_stamp(std.time.Timestamp { ns: now })
-            let trash = std.path.join(std.path.join(dir, "trash/$stamp"), "${e.root}/${e.path}")
-            let parent = std.path.parent(trash) ?? ""
-            if !parent.is_empty() {
-                std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {} }
-            }
-            std.sys.Fs.rename(dest, trash) catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Fs.remove(dest) catch { std.sys.IoError { .. } => {} }
-                }
-            }
-        }
+        let _ = move_to_trash(dir.clone(), e.root.clone(), e.path.clone(), dest.clone(), now)
         return 0
     }
     let parent = std.path.parent(dest) ?? ""
@@ -427,8 +653,15 @@ fn run_sync_inner(
 ) -> SyncReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } fails { donor.store.StoreError } {
     let start_ns = std.sys.Clock.now()
     let now = std.sys.Clock.wall().ns
+    let direction = donor.model.sync_direction(cfg)
+    if direction == .ReceiveOnly {
+        let report = receive_only_sync(dir, cfg, ident, now)
+        let _ = start_ns
+        return report
+    }
     let report = SyncReport {}
     let publisher = donor.model.can_publish(cfg)
+    let pull_allowed = do_pull && direction != .SendOnly
     let st = donor.state.load(dir, cfg.machine_id)
     let dest_id = donor.config.destination_id(cfg.destination)
     let up = donor.upload.init(dir, dest_id)
@@ -464,7 +697,7 @@ fn run_sync_inner(
     body.receive_only = cfg.receive_only
 
     // ── 1. Apply promoted datasets ("active everywhere") ─────────────────────
-    if do_pull {
+    if pull_allowed {
         let known_keys = own_trust_lines(cfg, ident)
         let active = donor.manifest.get_active("")?
         for d in active.entries {
@@ -586,10 +819,17 @@ fn run_sync_inner(
             }
         }
         st.bases = kept_bases
+        let catalog_same = str_lists_equal(body.sync_catalog, cfg.sync.enabled)
+        let roots_same = source_lists_equal(body.sync_roots, cfg.sources)
+        if !catalog_same || !roots_same {
+            body.sync_catalog = cfg.sync.enabled.clone()
+            body.sync_roots = cfg.sources.clone()
+            body_changed = true
+        }
     }
 
     // ── 3. Pull peers ────────────────────────────────────────────────────────
-    if do_pull {
+    if pull_allowed {
         let peers: Vec<Peer> = []
         let ids = donor.manifest.list_machines("")?
         for pid in ids {
@@ -809,6 +1049,7 @@ fn run_sync_inner(
         report.published_manifest = true
         report.seq = signed.body.seq
     }
+    purge_trash(dir.clone(), cfg.sync.retention_days, now)
     st.last_sync_at = now
     let _ = donor.state.save(dir, st)
     report.elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000

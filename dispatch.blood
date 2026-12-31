@@ -25,6 +25,15 @@ pub struct BackupOutcome {
     pub message: str = ""
 }
 
+@derive(Eq, Show)
+pub struct SyncCatalogInfo {
+    pub ok: bool = false
+    pub primary_machine_id: str = ""
+    pub primary_name: str = ""
+    pub keys: Vec<str> = []
+    pub message: str = ""
+}
+
 fn store_err_text(e: donor.store.StoreError) -> str {
     match e {
         .NotFound => "not found in the destination"
@@ -275,6 +284,44 @@ pub fn unpromote(dir: str, cfg: donor.model.MachineConfig, key: str) -> (bool, s
         }
         provide { donor.s3.S3(scfg) } {
             return unpromote_with(dir, cfg, key)
+        }
+    }
+}
+
+/// Fetches the primary publisher's advertised sync catalog for display on receiver machines.
+pub fn sync_catalog_with(cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> SyncCatalogInfo needs { donor.store.BlobStore } {
+    let info = SyncCatalogInfo {}
+    let primary = donor.sync.primary_manifest(cfg.clone(), ident) ?? {
+        info.message = "No trusted primary sync source is available yet.".clone()
+        return info
+    }
+    info.ok = true
+    info.primary_machine_id = primary.body.machine_id.clone()
+    info.primary_name = primary.body.name.clone()
+    info.keys = primary.body.sync_catalog.clone()
+    info
+}
+
+/// Fetches the primary publisher's advertised sync catalog (empty on failure).
+pub fn sync_catalog(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> SyncCatalogInfo needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    let _ = dir
+    if cfg.destination.kind == .LocalFolder {
+        let folder = local_folder(cfg.destination)
+        if folder.is_empty() {
+            return SyncCatalogInfo { message: "no local folder is configured" }
+        }
+        provide { donor.store.Dir(folder) } {
+            return sync_catalog_with(cfg, ident)
+        }
+    }
+    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.destination))
+    provide { http.Client.Reactor(rcfg) } {
+        let creds = donor.vault.get_creds(dir, cfg.destination.name)
+        let scfg = donor.s3.resolve_config(cfg.destination, creds, donor.s3.insecure_for(cfg.destination)) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return SyncCatalogInfo { message: "cannot resolve the destination configuration or credentials" },
+        }
+        provide { donor.s3.S3(scfg) } {
+            return sync_catalog_with(cfg, ident)
         }
     }
 }

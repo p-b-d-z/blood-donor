@@ -903,7 +903,9 @@ fn draw_sidebar(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
             }
         }
         vspace(mut v, "sp0", 14.0)
-        nav_item(app, mut v, "nav-backup", 0, "Backup", app.icons.nav_backup, app.icons.nav_backup_on)
+        if donor.model.does_backups(app.cfg) {
+            nav_item(app, mut v, "nav-backup", 0, "Backup", app.icons.nav_backup, app.icons.nav_backup_on)
+        }
         nav_item(app, mut v, "nav-sync", 1, "Sync", app.icons.nav_sync, app.icons.nav_sync_on)
         nav_item(app, mut v, "nav-restore", 2, "Restore", app.icons.nav_restore, app.icons.nav_restore_on)
         nav_item(app, mut v, "nav-settings", 3, "Settings", app.icons.nav_settings, app.icons.nav_settings_on)
@@ -962,7 +964,7 @@ fn draw_page(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st }) { mut v =>
         v.scroll(scroll_key, ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
             match app.page {
-                .Backup => draw_backup(app, mut v),
+                .Backup => if donor.model.does_backups(app.cfg) { draw_backup(app, mut v) } else { draw_sync(app, mut v) },
                 .Sync => draw_sync(app, mut v),
                 .Restore => draw_restore(app, mut v),
                 .Settings => draw_settings(app, mut v),
@@ -2092,26 +2094,6 @@ fn draw_backup(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
             }
         }
     }
-    // Mode + machine card
-    card(mut v, "mode-card", 10.0) { mut v =>
-        h2(mut v, "t", "Machine mode")
-        ui.kit.segments(mut v, "mode-sel", ["Backup", "Sync", "Restore"], mode_ix(app.cfg.mode), 420.0, .Dark, { ix => donor.ui_app.Msg.ModePick(ix) })
-        if app.cfg.mode != .Backup {
-            muted(mut v, "mode-desc", match app.cfg.mode {
-                .Backup => ""
-                .Sync => "Two-way sync. Toggle below to also back up.",
-                .Restore => "Receive-only: pulls and restores, never uploads.",
-            })
-        }
-        if app.cfg.mode == .Sync {
-            ui.kit.switch(mut v, "bsrc", "Use this machine as a backup source", app.cfg.backup_source, .BackupSourceToggle, .Dark)
-        }
-        ui.kit.divider_h(mut v, "dv", .Dark)
-        kv(mut v, "k1", "Machine id", app.cfg.machine_id)
-        kv(mut v, "k2", "Signing key", donor.model.key_fingerprint(app.ident.ed25519_pub))
-        kv(mut v, "k3", "Destination", donor.config.destination_summary(app.cfg.destination))
-        kv(mut v, "k4", "Sync", "${app.cfg.sync.enabled.len()} path(s) enabled · ${app.cfg.sync.active.len()} active everywhere")
-    }
     // Snapshots card
     card(mut v, "snap-card", 8.0) { mut v =>
         v.row("sh", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
@@ -2183,10 +2165,12 @@ fn sync_path_row(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, i: u64
         }
         if row.enabled {
             badge(mut v, "b3", "syncing", .Ok)
-            if row.active {
-                secondary_btn(mut v, "unp", "Clear active", false, .SyncUnpromote(i))
-            } else {
-                primary_btn(mut v, "prom", "Make active", false, .SyncPromote(i))
+            if donor.model.can_publish(app.cfg) {
+                if row.active {
+                    secondary_btn(mut v, "unp", "Clear active", false, .SyncUnpromote(i))
+                } else {
+                    primary_btn(mut v, "prom", "Make active", false, .SyncPromote(i))
+                }
             }
             ghost_btn(mut v, "off", "Disable", false, .SyncToggle(i))
         } else {
@@ -2219,23 +2203,40 @@ fn sync_search_results(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, 
     }
 }
 
+fn sync_subtitle(app: donor.ui_app.App) -> str {
+    match donor.model.sync_direction(app.cfg) {
+        .TwoWay => "Two-way replication: local changes publish, peer changes pull with conflict copies.".clone(),
+        .SendOnly => "One-way send: this machine publishes enabled paths and never applies remote changes.".clone(),
+        .ReceiveOnly => "One-way receive: enabled paths replicate from the primary source into the configured placement.".clone(),
+    }
+}
+
+fn sync_run_desc(app: donor.ui_app.App) -> str {
+    match donor.model.sync_direction(app.cfg) {
+        .TwoWay => "Uploads changes, publishes this manifest and pulls trusted peers. ${app.conflict_count} conflict(s).",
+        .SendOnly => "Uploads changes and publishes this manifest. Remote changes are never pulled.",
+        .ReceiveOnly => "Pulls enabled advertised paths from the primary source. Never uploads or publishes.",
+    }
+}
+
 fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
-    page_title(mut v, "Sync", "Path-scoped two-way replication. Concurrent edits become conflict copies.")
+    let receive_only = donor.model.sync_direction(app.cfg) == .ReceiveOnly
+    page_title(mut v, "Sync", sync_subtitle(app))
     card(mut v, "sync-run", 10.0) { mut v =>
         v.row("sr", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
             ico(mut v, "i", app.icons.merge, 22.0)
             v.col("c", ui.Box { gap: 1.0, w: .Fill }) { mut v =>
                 h2(mut v, "t", "Sync enabled paths now")
-                muted(mut v, "d", if donor.model.can_publish(app.cfg) { "Uploads changes, publishes this manifest and pulls peers. ${app.conflict_count} conflict(s)." } else { "Receive-only: pulls changes, never uploads. ${app.conflict_count} conflict(s)." })
+                muted(mut v, "d", sync_run_desc(app))
             }
             ghost_icon_btn(mut v, "ref", "Refresh list", app.icons.refresh, 32.0, .RefreshSyncRows)
             bare_icon_btn(mut v, "sync-now", "Sync now", app.icons.circle_play, false, .SyncNow)
         }
-        if !donor.model.can_publish(app.cfg) {
+        if receive_only {
             soft_card(mut v, "ro", 3.0) { mut v =>
                 v.row("ror", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     ico(mut v, "i", app.icons.lock, 15.0)
-                    muted(mut v, "t", "Receive-only (${mode_title(app.cfg)}). Local edits stay local; concurrent remote edits become conflict copies.")
+                    muted(mut v, "t", "Receive-only (${mode_title(app.cfg)}). Replaced and deleted local files move to Donor's local store (${app.cfg.sync.retention_days} day retention).")
                 }
             }
         }
@@ -2245,7 +2246,11 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                 stat_tile(mut v, "s1", "PUSHED", "${r.pushed}", c_text())
                 stat_tile(mut v, "s2", "PULLED", "${r.pulled}", c_green())
                 stat_tile(mut v, "s3", "UPLOADED", donor.util.format_bytes(r.uploaded_bytes), c_accent())
-                stat_tile(mut v, "s4", "CONFLICTS", "${r.conflicts}", if r.conflicts > 0 { c_amber() } else { c_blue() })
+                if receive_only {
+                    stat_tile(mut v, "s4", "DELETED", "${r.deletions}", c_blue())
+                } else {
+                    stat_tile(mut v, "s4", "CONFLICTS", "${r.conflicts}", if r.conflicts > 0 { c_amber() } else { c_blue() })
+                }
             }
         }
     }
@@ -2257,7 +2262,7 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
             live = donor.ui_app.sync_filter_indices(app.sync_rows, app.sync_filter)
         }
         v.row("ph", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-            h2(mut v, "t", "Folders and files")
+            h2(mut v, "t", if receive_only { "Advertised paths" } else { "Folders and files" })
             if filtering {
                 let n = if matches_ready { app.sync_matches.len() } else { live.len() }
                 let unit = if n == 1u64 { "match" } else { "matches" }
@@ -2266,15 +2271,33 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
             v.space()
             v.row("swrap", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0 }) { mut v =>
                 ico(mut v, "mag", app.icons.search, 14.0)
-                v.field("sync-search", "Search folders and files", app.sync_filter, field_style(mut v), { move s => donor.ui_app.Msg.SyncFilter(s) })
+                v.field("sync-search", if receive_only { "Search advertised paths" } else { "Search folders and files" }, app.sync_filter, field_style(mut v), { move s => donor.ui_app.Msg.SyncFilter(s) })
                 if filtering {
                     ghost_icon_btn(mut v, "clear", "Clear search", app.icons.x, 16.0, .SyncFilter(""))
                 }
             }
         }
-        muted(mut v, "d", "Sync is off by default. Enable per folder or file. 'Make active' publishes local content as the dataset peers adopt.")
+        if receive_only {
+            if app.sync_rows.len() == 0 {
+                if !app.sync_catalog_error.is_empty() {
+                    muted(mut v, "d", app.sync_catalog_error)
+                } else if !app.sync_catalog_name.is_empty() {
+                    muted(mut v, "d", "No paths advertised by ${app.sync_catalog_name} yet.")
+                } else {
+                    muted(mut v, "d", "Waiting for a trusted primary sync source to advertise paths.")
+                }
+            } else if !app.sync_catalog_name.is_empty() {
+                muted(mut v, "d", "Advertised by ${app.sync_catalog_name}. Click Enable sync on the paths this machine should replicate.")
+            } else {
+                muted(mut v, "d", "Click Enable sync on the advertised paths this machine should replicate.")
+            }
+        } else {
+            muted(mut v, "d", "Sync is off by default. Enable per folder or file. 'Make active' publishes local content as the dataset peers adopt.")
+        }
         if app.sync_rows.len() == 0 {
-            muted(mut v, "none", "No paths yet. Use the folder button below to pick a folder or file.")
+            if !receive_only {
+                muted(mut v, "none", "No paths yet. Use the folder button below to pick a folder or file.")
+            }
         } else if filtering {
             if matches_ready {
                 sync_search_results(app, mut v, app.sync_matches.view_of())
@@ -2288,8 +2311,10 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                 let row = app.sync_rows[i]
                 if row.enabled {
                     sync_path_row(app, mut v, i, row)
-                } else if shown < SYNC_SUGGESTION_LIMIT {
-                    shown += 1u64
+                } else if receive_only || shown < SYNC_SUGGESTION_LIMIT {
+                    if !receive_only {
+                        shown += 1u64
+                    }
                     sync_path_row(app, mut v, i, row)
                 } else {
                     more = true
@@ -2300,12 +2325,14 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                 small(mut v, "more", "Showing first suggestions. Search or use the folder button below to find another.")
             }
         }
-        ui.kit.divider_h(mut v, "dv2", .Dark)
-        let add_st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
-        v.row("sync-add", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: add_st }) { mut v =>
-            muted(mut v, "add-hint", "Pick any folder or file from your sources to sync.")
-            v.space()
-            browse_btn(mut v, "sync-browse", app.icons.folder_open, .BrowseOpenSync)
+        if !receive_only {
+            ui.kit.divider_h(mut v, "dv2", .Dark)
+            let add_st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+            v.row("sync-add", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: add_st }) { mut v =>
+                muted(mut v, "add-hint", "Pick any folder or file from your sources to sync.")
+                v.space()
+                browse_btn(mut v, "sync-browse", app.icons.folder_open, .BrowseOpenSync)
+            }
         }
     }
 }
@@ -2559,7 +2586,7 @@ fn draw_automation(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
 fn draw_settings(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     match app.settings_section {
         .Machine => {
-            page_crumb_title(app, mut v, "Settings", "This machine", "Identity, display name and local data folder.")
+            page_crumb_title(app, mut v, "Settings", "This machine", "Identity, machine mode, sync direction and local data folder.")
             card(mut v, "set-machine", 8.0) { mut v =>
                 h2(mut v, "t", "This machine")
                 v.row("name-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
@@ -2570,6 +2597,64 @@ fn draw_settings(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                 kv(mut v, "k2", "Signing key", "${donor.model.key_fingerprint(app.ident.ed25519_pub)} · Ed25519")
                 kv(mut v, "k3", "Mode", mode_title(app.cfg))
                 kv(mut v, "k4", "Data folder", app.data_dir)
+            }
+            card(mut v, "set-mode", 10.0) { mut v =>
+                h2(mut v, "t", "Machine mode")
+                ui.kit.segments(mut v, "mode-sel", ["Backup", "Sync", "Restore"], mode_ix(app.cfg.mode), 420.0, .Dark, { ix => donor.ui_app.Msg.ModePick(ix) })
+                if app.cfg.mode == .Sync {
+                    ui.kit.switch(mut v, "bsrc", "Use this machine as a backup source", app.cfg.backup_source, .BackupSourceToggle, .Dark)
+                }
+                muted(mut v, "mode-desc", match app.cfg.mode {
+                    .Backup => "Backs up this machine's folders and can publish enabled sync paths.",
+                    .Sync => if app.cfg.backup_source {
+                        "Backup source: publishes backups and enabled sync paths."
+                    } else {
+                        "Sync-only client: receives advertised paths from the primary source; no Backup tab."
+                    },
+                    .Restore => "Receive-only: pulls and restores, never publishes.",
+                })
+                if app.cfg.mode == .Restore || (app.cfg.mode == .Sync && !app.cfg.backup_source) {
+                    muted(mut v, "dir-ro", if app.cfg.mode == .Restore { "Restore mode is always receive-only and never publishes." } else { "Sync-only clients are always receive-only so old local data is never published." })
+                } else {
+                    ui.kit.divider_h(mut v, "dir-dv", .Dark)
+                    v.row("dir-h", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                        h3(mut v, "t", "Sync direction")
+                    }
+                    let dir_ix = donor.ui_app.sync_direction_ix(app.cfg.sync.direction)
+                    ui.kit.segments(mut v, "sync-dir", ["Two-way", "Send only", "Receive only"], dir_ix, 480.0, .Dark, { ix => donor.ui_app.Msg.SyncDirectionPick(ix) })
+                    muted(mut v, "dir-desc", match app.cfg.sync.direction {
+                        .TwoWay => "Publish local changes and pull trusted peers. Concurrent edits become conflict copies.",
+                        .SendOnly => "Publish local changes; never pull or apply remote changes.",
+                        .ReceiveOnly => "Pull advertised paths from the primary source; never upload or publish.",
+                    })
+                }
+            }
+            card(mut v, "set-sync", 10.0) { mut v =>
+                h2(mut v, "t", "Incoming sync data")
+                h3(mut v, "pl-t", "Placement on this machine")
+                ui.kit.segments(mut v, "sync-placement", ["Original location", "Alternate location"], if app.cfg.sync.placement == .Alternate { 1u64 } else { 0u64 }, 440.0, .Dark, { ix => donor.ui_app.Msg.SyncPlacementPick(ix) })
+                if app.cfg.sync.placement == .Alternate {
+                    v.row("sync-alt-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        v.field("sync-alt-input", "Alternate folder path, e.g. ~/Sync", app.f_sync_alt, field_style(mut v), { move s => donor.ui_app.Msg.SyncAltPath(s) })
+                        browse_btn(mut v, "sync-alt-browse", app.icons.folder_open, .BrowseOpenFolder(.SyncAlternate))
+                    }
+                } else {
+                    muted(mut v, "orig-d", "Incoming files are written to the original paths advertised by the primary source.")
+                }
+                ui.kit.divider_h(mut v, "ls-dv", .Dark)
+                h3(mut v, "ls-t", "Local store retention")
+                muted(mut v, "ls-d", "Replaced or deleted files are moved under the data folder's trash before overwrite. 0 keeps them forever.")
+                v.row("ret-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.field("sync-retention", "Retention days", app.f_sync_retention, field_style(mut v), { move s => donor.ui_app.Msg.SyncRetentionInput(s) })
+                    secondary_icon_btn(mut v, "sync-retention-apply", "Apply retention", app.icons.check, false, .SyncRetentionApply)
+                }
+                ui.kit.divider_h(mut v, "pr-dv", .Dark)
+                h3(mut v, "pr-t", "Primary sync source")
+                muted(mut v, "pr-d", "Machine id of the one publisher whose sync catalog this machine follows. Empty auto-selects when one trusted publisher is available.")
+                v.row("pr-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.field("sync-primary", "Primary machine id (optional)", app.f_sync_primary, field_style(mut v), { move s => donor.ui_app.Msg.SyncPrimaryInput(s) })
+                    secondary_icon_btn(mut v, "sync-primary-apply", "Apply primary source", app.icons.check, false, .SyncPrimaryApply)
+                }
             }
         }
         .Automation => {

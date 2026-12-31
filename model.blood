@@ -2,9 +2,11 @@
 /// sync state. All of them are plain data with `std.Json` derives so tests can round-trip them.
 namespace donor.model
 
-/// How this machine takes part.
-/// - Backup: full backups of its sources, and two-way sync of enabled paths.
-/// - Sync: two-way sync of enabled paths; backs up only when `backup_source` is set.
+/// Machine-local limits on what sync does for this machine. The publisher chooses paths with
+/// `enabled`; sync-only receivers also use `enabled` as their subscription list.
+/// - Backup: full backups of its sources plus sync according to `sync.direction`.
+/// - Sync: sync according to `sync.direction`; backs up and publishes a catalog only when
+///   `backup_source` is set. Without it the machine is a receive-only sync client.
 /// - Restore: receives synced data and restores; never publishes a backup or a sync change.
 @derive(Copy, Eq, Show, std.Json)
 pub enum MachineMode {
@@ -71,15 +73,32 @@ pub enum SyncPlacement {
     Alternate
 }
 
+/// Machine-wide direction for sync replication.
+/// - TwoWay publishes local enabled paths and pulls peer changes with conflict copies.
+/// - SendOnly publishes local enabled paths and never applies remote changes.
+/// - ReceiveOnly applies the primary source's enabled paths authoritatively and never publishes.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SyncDirection {
+    TwoWay
+    SendOnly
+    ReceiveOnly
+}
+
 /// Which paths sync, as `root_label/relative/path` keys, and which were explicitly promoted to
 /// become the active data set on every machine.
 @derive(Eq, Show, std.Json)
 pub struct SyncSettings {
     pub enabled: Vec<str> = []
     pub active: Vec<str> = []
+    /// Machine-wide sync direction (sync-only clients are always ReceiveOnly).
+    pub direction: SyncDirection = SyncDirection.TwoWay
     /// Sync-only destination choice: keep data in original locations or use `alternate_path`.
     pub placement: SyncPlacement = SyncPlacement.Original
     pub alternate_path: str = ""
+    /// Days to retain locally replaced/deleted files under `<data_dir>/trash`. 0 keeps forever.
+    pub retention_days: u64 = 30
+    /// Optional machine id of the primary publisher; empty auto-selects the only trusted publisher.
+    pub primary_machine_id: str = ""
 }
 
 /// Automatic backup cadence used by the daemon.
@@ -307,6 +326,11 @@ pub struct ManifestBody {
     pub snapshots: Vec<SnapshotInfo> = []
     /// Latest synced revision of every sync-enabled path on this machine, tombstones included.
     pub sync: Vec<SyncEntry> = []
+    /// Signed list of sync policy keys the publisher currently makes available.
+    pub sync_catalog: Vec<str> = []
+    /// Source label -> original path mapping published with the catalog, so receivers can place
+    /// files at original locations without sharing local source configuration.
+    pub sync_roots: Vec<SourceRef> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -476,6 +500,18 @@ pub fn is_sync_enabled(policies: [str], root: str, path: str) -> bool {
     false
 }
 
+/// Effective machine-wide sync direction. Sync-only machines and Restore mode are always
+/// receive-only, regardless of the stored default, so they never seed old data into sync.
+pub fn sync_direction(cfg: MachineConfig) -> SyncDirection {
+    if cfg.receive_only || cfg.mode == .Restore {
+        return .ReceiveOnly
+    }
+    if cfg.mode == .Sync && !cfg.backup_source {
+        return .ReceiveOnly
+    }
+    cfg.sync.direction
+}
+
 /// Whether this machine may publish sync changes or promoted datasets.
 pub fn can_publish(cfg: MachineConfig) -> bool {
     if cfg.receive_only {
@@ -483,8 +519,22 @@ pub fn can_publish(cfg: MachineConfig) -> bool {
     }
     match cfg.mode {
         .Restore => false,
-        .Backup => true,
-        .Sync => true,
+        .Backup => match sync_direction(cfg) {
+            .ReceiveOnly => false,
+            _ => true,
+        },
+        .Sync => match sync_direction(cfg) {
+            .ReceiveOnly => false,
+            _ => true,
+        },
+    }
+}
+
+/// Whether this machine should apply remote sync changes.
+pub fn can_pull(cfg: MachineConfig) -> bool {
+    match sync_direction(cfg) {
+        .SendOnly => false,
+        _ => true,
     }
 }
 

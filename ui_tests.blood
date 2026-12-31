@@ -737,9 +737,101 @@ test "sync-only alternate location routes synced data to the chosen folder" {
         donor.ui_app.handle(mut app, .DestField(6, bucket.clone()))
         donor.ui_app.handle(mut app, .FinishSetup)
         assert app.cfg.onboarded && app.notice_kind == 1
-        assert app.cfg.sources.len() == 1 && app.cfg.sources[0].path == std.path.normalize(alt.clone())
+        // Sync-only placement no longer rewrites local sources; the receiver maps advertised
+        // roots under the alternate folder at sync time.
+        assert app.cfg.sources.len() == 1 && app.cfg.sources[0].path == home.clone()
         let saved = donor.config.load(data)?
         assert saved.sync.placement == .Alternate && saved.sync.alternate_path == std.path.normalize(alt.clone())
+    }
+}
+
+test "sync-only machines start on Sync, hide Backup and persist machine-wide sync settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-synconly")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.Fs.make_dir_all(bucket.clone())?
+        let ident = donor.identity.create(data.clone(), "sync-client")?
+        let cfg = donor.model.MachineConfig {
+            machine_id: ident.machine_id.clone()
+            name: "sync-client"
+            mode: .Sync
+            backup_source: false
+            onboarded: true
+            destination: donor.model.Destination { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
+        }
+        donor.config.save(data.clone(), cfg.clone())?
+        let app = donor.ui_app.init_app_at(data.clone())
+        assert app.page == .Sync && app.page_ix == 1
+        assert !donor.model.does_backups(app.cfg) && !donor.model.can_publish(app.cfg)
+        // Settings handlers persist direction, retention, placement and primary source.
+        donor.ui_app.handle(mut app, .Nav(3))
+        app.settings_section = .Machine
+        donor.ui_app.handle(mut app, .SyncRetentionInput("7"))
+        donor.ui_app.handle(mut app, .SyncRetentionApply)
+        assert app.cfg.sync.retention_days == 7u64
+        donor.ui_app.handle(mut app, .SyncPrimaryInput("m_primary"))
+        donor.ui_app.handle(mut app, .SyncPrimaryApply)
+        assert app.cfg.sync.primary_machine_id == "m_primary"
+        donor.ui_app.handle(mut app, .SyncPlacementPick(1))
+        app.cfg.sync.alternate_path = t.join("Incoming")?
+        // Refresh receives an empty advertised catalog without scanning local sources.
+        donor.ui_app.handle(mut app, .RefreshSyncRows)
+        assert app.sync_catalog_keys.len() == 0u64
+        assert !app.sync_scan_fresh && app.sync_catalog_fresh
+        let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
+    }
+}
+
+test "sync-only client lists advertised catalog paths and enables them one by one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-catalog")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        let pub_data = t.join("pub-data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.Fs.make_dir_all(bucket.clone())?
+        let ident = donor.identity.create(data.clone(), "client")?
+        let pub_ident = donor.identity.create(pub_data.clone(), "publisher")?
+        let body = donor.model.ManifestBody {
+            machine_id: pub_ident.machine_id.clone()
+            name: "publisher"
+            ed25519_pub: pub_ident.ed25519_pub.clone()
+            mode: .Backup
+            backup_source: true
+            sync_catalog: ["home/Documents", "home/Pictures"]
+        }
+        let signed = donor.manifest.sign_manifest(pub_ident, body)?
+        let manifest_path = std.path.join(bucket.clone(), "machines/${signed.body.machine_id}/manifest.json")
+        let parent = std.path.parent(manifest_path.clone()) ?? ""
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(manifest_path, std.bytes.of_str(std.json.encode(signed)))?
+        let cfg = donor.model.MachineConfig {
+            machine_id: ident.machine_id.clone()
+            name: "client"
+            mode: .Sync
+            backup_source: false
+            onboarded: true
+            trusted_keys: [donor.identity.trust_line(pub_ident.machine_id.clone(), pub_ident.ed25519_pub.clone())]
+            destination: donor.model.Destination { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
+        }
+        let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), cfg, page: .Sync, page_ix: 1 }
+        donor.ui_app.handle(mut app, .RefreshSyncRows)
+        assert app.sync_catalog_keys.len() == 2u64
+        assert app.sync_catalog_name == "publisher"
+        assert app.sync_rows.len() == 2u64
+        assert app.sync_rows[0].key == "home/Documents" && !app.sync_rows[0].enabled
+        donor.ui_app.handle(mut app, .SyncToggle(0))
+        assert app.cfg.sync.enabled.len() == 1 && app.cfg.sync.enabled[0] == "home/Documents"
+        assert app.sync_rows.len() == 2u64 && app.sync_rows[0].enabled
+        assert !app.sync_rows[1].enabled
+        // Refresh sync list does not need local sources or a filesystem scan.
+        assert !app.sync_scan_fresh
     }
 }
 

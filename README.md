@@ -199,17 +199,20 @@ comes first and chooses **Backup**, **Sync** (with an optional "also a backup so
 
 Progress is saved as each step is edited, so closing and reopening resumes at the same step;
 credentials and passphrases are never written to `config.json`. Finishing creates the machine
-identity, seals credentials in the vault and opens the main window with four pages:
+identity, seals credentials in the vault and opens the main window with up to four pages:
 
-- **Backup** — run a backup now (closing the app leaves it running and reopens back into it, or
-  auto-resumes an interrupted run), see the most recent report, cached protected/pending data
-  sizes, snapshot history, and switch the machine mode between Backup / Sync / Restore.
-- **Sync** — browse your source folders to enable sync per folder or file, run a sync, see the
-  report, and use **Make active** / **Clear active** per path.
+- **Backup** (only for backup sources) — run a backup now (closing the app leaves it running and
+  reopens back into it, or auto-resumes an interrupted run), see the most recent report, cached
+  protected/pending data sizes and snapshot history.
+- **Sync** — backup sources browse their source folders to enable sync per folder or file; sync-only
+  clients see the catalog advertised by the primary backup source and click **Enable sync** on
+  each advertised path they want. Run a sync, see the report, and use **Make active** /
+  **Clear active** per path on publishing machines.
 - **Restore** — pick a machine (pin an untrusted key after comparing its fingerprint), pick a
   snapshot, browse to a target folder, choose options, and restore.
-- **Settings** — automation card for the daemon (service status/install/start/stop, backup
-  schedule, sync frequency/timing, last/next run), sources, exclusions, destination editor with
+- **Settings** — machine mode and sync direction/placement/retention/primary source
+  controls, automation card for the daemon (service status/install/start/stop, backup schedule,
+  sync frequency/timing, last/next run), sources, exclusions, destination editor with
   *Save destination* / *Test connection*, recovery passphrase (set/clear), **Export recovery
   kit** and **Import recovery kit** (camera QR, code paste or manual fields), plus pinned keys.
 
@@ -326,12 +329,22 @@ Logs go to journald (`journalctl --user -u donor.service`).
 
 - Sync is **off by default**. Only paths you enable (`root_label/path`, or `root_label/.` for a
   whole source) participate; backups still cover everything not excluded.
-- Each machine publishes a signed manifest with its latest revision per synced path. Chunks are
-  content-addressed and shared with backups.
+- **Sync direction is machine-wide**: `TwoWay` publishes and pulls, `SendOnly` publishes only, and
+  `ReceiveOnly` applies only from the primary publisher. Sync-only clients and Restore mode are
+  always `ReceiveOnly`, so adding the app to an old machine cannot publish old data first.
+- A backup source publishes a signed catalog of its enabled sync paths and source mappings in its
+  manifest. Sync-only clients list that advertised catalog and must click **Enable sync** per path
+  to subscribe. Incoming data uses **original paths** by default or an **alternate folder**
+  (`<alternate>/<root>/<path>`).
+- Receive-only replication is authoritative: replaced or deleted local files are moved under
+  `<data_dir>/trash/<timestamp>/...` first, and trash older than the configurable retention window
+  is purged (`0` keeps it forever).
+- Each publishing machine publishes a signed manifest with its latest revision per synced path.
+  Chunks are content-addressed and shared with backups.
 - A machine in **Restore** mode (or any machine with "receive only") never uploads chunks or
   publishes a manifest; it only pulls and restores.
-- One-sided changes fast-forward. If both sides changed away from their shared baseline, the
-  local file stays and the remote version is saved as `<name>.conflict-<machine6>-<hash8>` next
+- One-sided changes fast-forward. If both sides changed away from their shared baseline (TwoWay),
+  the local file stays and the remote version is saved as `<name>.conflict-<machine6>-<hash8>` next
   to it; the path is marked conflicted until it converges or is promoted. A remote deletion
   against a locally edited file keeps the local file. A local deletion against a remote edit
   resurrects the edited file and reports a conflict.

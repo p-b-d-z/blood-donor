@@ -132,10 +132,12 @@ pub fn compute(
         res.snapshots = entries
     }
     let st = donor.state.load(dir.clone(), cfg.machine_id.clone())
-    let scan = donor.scan.scan(cfg.clone(), dir.clone(), 0)
-    res.pending_bytes = donor.backup.pending_bytes_for_state(st, scan.files.view_of())
-    let source_bytes = scan.stats.bytes
-    res.protected_bytes = if source_bytes > res.pending_bytes { source_bytes - res.pending_bytes } else { 0u64 }
+    if donor.model.does_backups(cfg.clone()) {
+        let scan = donor.scan.scan(cfg.clone(), dir.clone(), 0)
+        res.pending_bytes = donor.backup.pending_bytes_for_state(st.clone(), scan.files.view_of())
+        let source_bytes = scan.stats.bytes
+        res.protected_bytes = if source_bytes > res.pending_bytes { source_bytes - res.pending_bytes } else { 0u64 }
+    }
     for c in st.conflicts {
         res.conflict_keys.push(c.key.clone())
     }

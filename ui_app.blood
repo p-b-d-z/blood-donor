@@ -38,6 +38,11 @@ pub enum Msg {
     BackupSourceToggle,
     SyncPlacementPick(u64),
     SyncAltPath(str),
+    SyncDirectionPick(u64),
+    SyncRetentionInput(str),
+    SyncRetentionApply,
+    SyncPrimaryInput(str),
+    SyncPrimaryApply,
     DestKind(u64),
     DestField(u64, str),
     CredField(u64, ui.FieldChange),
@@ -337,6 +342,8 @@ pub struct App {
     pub f_target: str = ""
     pub f_only: str = ""
     pub f_sync_alt: str = ""
+    pub f_sync_retention: str = "30"
+    pub f_sync_primary: str = ""
     // automation / daemon
     pub daemon_status: donor.daemon.DaemonStatus = donor.daemon.DaemonStatus {}
     pub daemon_live: bool = false
@@ -346,6 +353,11 @@ pub struct App {
     pub f_sync_delay: str = "30"
     pub f_sync_poll: str = "5"
     pub f_sync_reconcile: str = "60"
+    // sync receiver catalog (advertised by the primary publisher)
+    pub sync_catalog_keys: Vec<str> = []
+    pub sync_catalog_name: str = ""
+    pub sync_catalog_error: str = ""
+    pub sync_catalog_fresh: bool = false
     // preview
     pub has_preview: bool = false
     pub preview: PreviewData = PreviewData {}
@@ -456,6 +468,22 @@ pub fn mode_of_ix(ix: u64) -> donor.model.MachineMode {
         1 => .Sync,
         2 => .Restore,
         _ => .Backup,
+    }
+}
+
+pub fn sync_direction_of_ix(ix: u64) -> donor.model.SyncDirection {
+    match ix {
+        1 => .SendOnly,
+        2 => .ReceiveOnly,
+        _ => .TwoWay,
+    }
+}
+
+pub fn sync_direction_ix(d: donor.model.SyncDirection) -> u64 {
+    match d {
+        .TwoWay => 0,
+        .SendOnly => 1,
+        .ReceiveOnly => 2,
     }
 }
 
@@ -604,6 +632,8 @@ fn load_dest_fields(mut app: App) {
     app.f_external = d.external_id.clone()
     app.f_prefix = d.prefix.clone()
     app.f_sync_alt = app.cfg.sync.alternate_path.clone()
+    app.f_sync_retention = "${app.cfg.sync.retention_days}"
+    app.f_sync_primary = app.cfg.sync.primary_machine_id.clone()
 }
 
 const NOTICE_TOAST_DELAY_MS: i64 = 5000i64
@@ -1047,6 +1077,13 @@ fn refresh_snapshots(mut app: App) needs { std.os.Libc, std.sys.Host, std.tasks.
 /// Recomputes the backup dashboard's pending (local) and cloud (destination) data sizes.
 /// The local tree walk is cached for the Sync page so switching pages does not scan twice.
 fn refresh_backup_sizes(mut app: App) needs { std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    if !donor.model.does_backups(app.cfg) {
+        app.pending_bytes = 0u64
+        app.protected_bytes = 0u64
+        app.backup_sizes_fresh = true
+        app.startup_refreshing = false
+        return
+    }
     let st = donor.state.load(app.data_dir, app.cfg.machine_id)
     let scan = donor.scan.scan(app.cfg, app.data_dir, 0)
     app.pending_bytes = donor.backup.pending_bytes_for_state(st, scan.files.view_of())
@@ -1463,7 +1500,7 @@ fn refresh_sync_matches(mut app: App) {
 /// Rebuilds policy and suggestion rows from the last filesystem scan without touching disk.
 /// Search text stays lazy so page loads do not lowercase every path unless the user searches.
 fn rebuild_sync_rows(mut app: App) {
-    let rows: Vec<SyncRow> = Vec.with_capacity(app.cfg.sync.enabled.len() + app.sync_scan_files.len())
+    let rows: Vec<SyncRow> = Vec.with_capacity(app.cfg.sync.enabled.len() + app.sync_catalog_keys.len() + app.sync_scan_files.len())
     let conflicts: Set<str> = Set.new()
     for k in app.sync_conflict_keys {
         conflicts.insert(k.clone())
@@ -1480,6 +1517,29 @@ fn rebuild_sync_rows(mut app: App) {
             suggestion: false
             search: ""
         })
+    }
+    if donor.model.sync_direction(app.cfg) == .ReceiveOnly {
+        // Receiver catalog: show everything the primary publisher advertises. Enabling a row
+        // subscribes to it; no local source tree is scanned or browsed.
+        for k in app.sync_catalog_keys {
+            if app.cfg.sync.enabled.contains(k.clone()) {
+                continue
+            }
+            rows.push(SyncRow {
+                key: k.clone()
+                is_dir: true
+                enabled: false
+                active: false
+                conflicted: false
+                suggestion: false
+                search: ""
+            })
+        }
+        app.sync_rows = rows
+        app.sync_matches = []
+        app.sync_matches_query = ""
+        refresh_sync_matches(mut app)
+        return
     }
     // Suggestions: every path not yet covered by a policy.
     let has_policies = app.cfg.sync.enabled.len() > 0u64
@@ -1522,22 +1582,45 @@ fn refresh_conflict_view(mut app: App) needs { std.sys.Host } {
     app.sync_conflicts_fresh = true
 }
 
-fn refresh_sync_rows(mut app: App) needs { std.sys.Host } {
-    let st = donor.state.load(app.data_dir, app.cfg.machine_id)
+fn refresh_sync_rows(mut app: App) needs {
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls
+} {
+    let st = donor.state.load(app.data_dir.clone(), app.cfg.machine_id.clone())
     apply_conflict_view(mut app, st)
     app.sync_conflicts_fresh = true
-    let scan = donor.scan.scan(app.cfg, app.data_dir, 0)
+    if donor.model.sync_direction(app.cfg) == .ReceiveOnly {
+        let info = donor.dispatch.sync_catalog(app.data_dir.clone(), app.cfg.clone(), app.ident.clone())
+        app.sync_catalog_keys = info.keys.clone()
+        app.sync_catalog_name = if info.primary_name.is_empty() { info.primary_machine_id.clone() } else { info.primary_name.clone() }
+        app.sync_catalog_error = info.message.clone()
+        app.sync_catalog_fresh = true
+        app.sync_scan_files = []
+        app.sync_scan_fresh = false
+        app.sync_rows_fresh = true
+        rebuild_sync_rows(mut app)
+        return
+    }
+    let scan = donor.scan.scan(app.cfg.clone(), app.data_dir.clone(), 0)
     app.sync_scan_files = scan.files
     app.sync_scan_fresh = true
     app.sync_rows_fresh = true
-    if app.backup_sizes_fresh {
+    if app.backup_sizes_fresh && donor.model.does_backups(app.cfg) {
         app.pending_bytes = donor.backup.pending_bytes_for_state(st, app.sync_scan_files.view_of())
     }
     rebuild_sync_rows(mut app)
 }
 
 /// Builds the Sync list on demand, reusing a scan already computed for the Backup page.
-fn ensure_sync_rows(mut app: App) needs { std.sys.Host } {
+fn ensure_sync_rows(mut app: App) needs {
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls
+} {
+    if donor.model.sync_direction(app.cfg) == .ReceiveOnly {
+        if app.sync_rows_fresh && app.sync_catalog_fresh {
+            return
+        }
+        refresh_sync_rows(mut app)
+        return
+    }
     if app.sync_rows_fresh {
         return
     }
@@ -1553,7 +1636,9 @@ fn ensure_sync_rows(mut app: App) needs { std.sys.Host } {
 }
 
 /// Uses the cached scan for policy-only edits; rescans only when no list has been loaded yet.
-fn refresh_sync_rows_for_policy(mut app: App) needs { std.sys.Host } {
+fn refresh_sync_rows_for_policy(mut app: App) needs {
+    std.os.Libc, std.sys.Host, std.sys.Fs, std.tasks.Tasks, http.HostLookup, tls.Tls
+} {
     if app.sync_rows_fresh {
         rebuild_sync_rows(mut app)
     } else {
@@ -1566,6 +1651,7 @@ fn invalidate_sync_rows(mut app: App) {
     app.sync_scan_fresh = false
     app.sync_scan_files = []
     app.sync_conflicts_fresh = false
+    app.sync_catalog_fresh = false
 }
 
 // ── message handling ─────────────────────────────────────────────────────────
@@ -1808,7 +1894,21 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         },
         .ModePick(ix) => {
             donor.model.set_mode(mut app.cfg, mode_of_ix(ix))
+            if app.cfg.mode == .Sync && !app.cfg.backup_source {
+                app.cfg.sync.direction = .ReceiveOnly
+            }
             normalize_wizard_step(mut app)
+            invalidate_backup_sizes(mut app)
+            invalidate_sync_rows(mut app)
+            if !donor.model.does_backups(app.cfg) && app.page == .Backup {
+                if app.cfg.mode == .Restore {
+                    app.page = .Restore
+                    app.page_ix = 2
+                } else {
+                    app.page = .Sync
+                    app.page_ix = 1
+                }
+            }
             let _ = persist(mut app)
             if app.cfg.onboarded {
                 set_notice(mut app, 1, "Mode updated: ${donor.ui_draw.mode_title(app.cfg)}")
@@ -1817,7 +1917,14 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         .BackupSourceToggle => {
             if app.cfg.mode == .Sync {
                 app.cfg.backup_source = !app.cfg.backup_source
+                app.cfg.sync.direction = if app.cfg.backup_source { .TwoWay } else { .ReceiveOnly }
                 normalize_wizard_step(mut app)
+                invalidate_backup_sizes(mut app)
+                invalidate_sync_rows(mut app)
+                if !donor.model.does_backups(app.cfg) && app.page == .Backup {
+                    app.page = .Sync
+                    app.page_ix = 1
+                }
                 let _ = persist(mut app)
             }
         }
@@ -1829,6 +1936,38 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             app.f_sync_alt = s.clone()
             app.cfg.sync.alternate_path = s.trim().clone()
             let _ = persist(mut app)
+        }
+        .SyncDirectionPick(ix) => {
+            let can_choose = app.cfg.mode != .Restore && !(app.cfg.mode == .Sync && !app.cfg.backup_source)
+            if can_choose {
+                app.cfg.sync.direction = sync_direction_of_ix(ix)
+                invalidate_sync_rows(mut app)
+                let _ = persist(mut app)
+                set_notice(mut app, 1, "Sync direction updated")
+            }
+        }
+        .SyncRetentionInput(s) => app.f_sync_retention = s.clone(),
+        .SyncRetentionApply => {
+            let raw = app.f_sync_retention.trim().clone()
+            if raw.is_empty() {
+                set_notice(mut app, 2, "Enter retention days (0 keeps files forever)")
+                return
+            }
+            let parsed = donor.util.parse_u64(raw.clone()) ?? {
+                set_notice(mut app, 2, "Retention must be a whole number of days")
+                return
+            }
+            app.cfg.sync.retention_days = parsed
+            app.f_sync_retention = "${parsed}"
+            let _ = persist(mut app)
+            set_notice(mut app, 1, if parsed == 0u64 { "Local store keeps replaced files forever" } else { "Local store retention: $parsed day(s)" })
+        }
+        .SyncPrimaryInput(s) => app.f_sync_primary = s.clone(),
+        .SyncPrimaryApply => {
+            app.cfg.sync.primary_machine_id = app.f_sync_primary.trim().clone()
+            invalidate_sync_rows(mut app)
+            let _ = persist(mut app)
+            set_notice(mut app, 1, if app.cfg.sync.primary_machine_id.is_empty() { "Primary sync source: auto-select" } else { "Primary sync source: ${app.cfg.sync.primary_machine_id}" })
         }
         .DestKind(ix) => {
             app.dest_kind_ix = ix
@@ -1900,16 +2039,6 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 }
                 app.cfg.sync.alternate_path = alt.clone()
                 app.f_sync_alt = alt.clone()
-                // Route the sync roots at the alternate location so pulled data lands there.
-                if app.cfg.sources.len() == 0u64 {
-                    let _ = donor.config.add_source(mut app.cfg, alt.clone())
-                } else if app.cfg.sources.len() == 1u64 {
-                    app.cfg.sources[0].path = alt.clone()
-                } else {
-                    for i in 0..app.cfg.sources.len() {
-                        app.cfg.sources[i].path = std.path.join(alt.clone(), app.cfg.sources[i].label.clone())
-                    }
-                }
             }
             let problem = validate_dest(app)
             if !problem.is_empty() {
@@ -1965,10 +2094,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             hide_secret_field(app.f_access.clone(), mut app.sec_access)
             set_notice(mut app, 1, "Setup complete · ${app.cfg.machine_id}")
             invalidate_sync_rows(mut app)
-            refresh_snapshots(mut app)
-            if app.page == .Backup {
-                refresh_backup_sizes(mut app)
-            }
+            invalidate_backup_sizes(mut app)
         }
         // Synchronous fallback for direct callers/tests; the window loop intercepts this in
         // `runtime_handle` and runs it on a worker thread with live progress.
@@ -2005,7 +2131,9 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             app.sync_report = .Some(rep.clone())
             var_to_notice(mut app, rep, text)
             refresh_snapshots(mut app)
-            refresh_backup_sizes(mut app)
+            if donor.model.does_backups(app.cfg) {
+                refresh_backup_sizes(mut app)
+            }
             refresh_sync_rows(mut app)
         }
         .BrowseOpenSync => open_sync_browser(mut app),
@@ -3007,6 +3135,13 @@ pub fn runtime_handle(mut rt: Runtime, move message: Msg, mut cmds: ui.Cmds<Msg>
                 cmds.after(std.time.millis(STARTUP_REFRESH_POLL_MS), Msg.StartupRefreshTick)
             }
         },
+        .FinishSetup => {
+            let was_onboarded = rt.app.cfg.onboarded
+            handle(mut rt.app, .FinishSetup)
+            if !was_onboarded && rt.app.cfg.onboarded {
+                cmds.after(std.time.millis(1), Msg.StartupRefresh)
+            }
+        },
         .QuitApp => cmds.quit(),
         other => handle(mut rt.app, move other),
     }
@@ -3185,8 +3320,16 @@ pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.P
     refresh_vault_flags(mut app)
     refresh_daemon_view_fast(mut app)
     if app.cfg.onboarded {
-        app.page = .Backup
-        app.page_ix = 0
+        if donor.model.does_backups(app.cfg) {
+            app.page = .Backup
+            app.page_ix = 0
+        } else if app.cfg.mode == .Restore {
+            app.page = .Restore
+            app.page_ix = 2
+        } else {
+            app.page = .Sync
+            app.page_ix = 1
+        }
         app.selected_machine = app.cfg.machine_id.clone()
         if donor.refreshjob.read_cache(dir.clone(), app.cfg.clone()) is .Some(cached) {
             apply_startup_refresh(mut app, cached)
@@ -3219,7 +3362,9 @@ pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.P
 /// Startup refresh of destination data for an already configured machine.
 pub fn first_refresh(mut app: App) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     refresh_snapshots(mut app)
-    refresh_backup_sizes(mut app)
+    if donor.model.does_backups(app.cfg) {
+        refresh_backup_sizes(mut app)
+    }
 }
 
 /// Starts the non-blocking startup refresh worker. Returns false when no sibling `donor-cli`

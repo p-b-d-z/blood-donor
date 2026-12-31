@@ -295,7 +295,7 @@ test "local deletion versus remote edit resurrects the edited file" {
     }
 }
 
-test "receive-only machine pulls but never publishes, and protects its own edits" {
+test "receive-only machine pulls authoritatively, never publishes, and keeps replaced files" {
     provide { std.sys.Host, std.os.Libc } {
         let t = std.r#test.TempDir.with_prefix("donor-sync-ro")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -309,7 +309,7 @@ test "receive-only machine pulls but never publishes, and protects its own edits
             write(a.home, "one.txt", "v1")?
             write(a.home, "two.txt", "stable")?
             let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
-            // C (restore mode) pulls both files.
+            // C (restore/receive-only) pulls both files and advertises the publisher's catalog.
             let rc = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
             assert rc.pulled == 2 && rc.pushed == 0
             assert read(c.home, "one.txt")? == "v1" && read(c.home, "two.txt")? == "stable"
@@ -322,24 +322,42 @@ test "receive-only machine pulls but never publishes, and protects its own edits
             let rc2 = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
             assert rc2.pushed == 0 && !rc2.published_manifest && rc2.uploaded_chunks == 0
             assert donor.manifest.list_machines("")?.len() == 1
-            // A changes one.txt and two.txt.
+            // A changes both files. The receive-only replica adopts both authoritatively and
+            // moves C's locally edited one.txt into the local store instead of losing it.
             write(a.home, "one.txt", "v2")?
             write(a.home, "two.txt", "stable v2")?
             let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
-            // C pulls: the untouched file fast-forwards, the locally edited one conflicts safely.
             let rc3 = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
-            assert rc3.pulled == 1 && rc3.conflicts == 1 && rc3.pushed == 0
-            assert read(c.home, "two.txt")? == "stable v2"
-            assert read(c.home, "one.txt")? == "C local edit"
-            let entries = std.sys.Fs.list(c.home)?
-            let saw_v2 = false
-            for e in entries {
-                if e.name.starts_with("one.txt.conflict-") && read(c.home, e.name.clone())? == "v2" {
-                    saw_v2 = true
-                }
-            }
-            assert saw_v2
+            assert rc3.pulled == 2 && rc3.conflicts == 0 && rc3.pushed == 0
+            assert read(c.home, "one.txt")? == "v2" && read(c.home, "two.txt")? == "stable v2"
             assert read(c.home, "local.txt")? == "only on C"
+            let trashed: Vec<str> = Vec.new()
+            collect_trash_files(std.path.join(c.dir, "trash"), "", mut trashed)
+            let trash_text = ""
+            for p in trashed {
+                trash_text.push(p.clone())
+                trash_text.push("\n")
+            }
+            assert trash_text.contains("one.txt") && trash_text.contains("two.txt")
+            // A deletion propagates authoritatively; the receiver's copy is kept in the store.
+            std.sys.Fs.remove(std.path.join(a.home, "two.txt"))?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let rc4 = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            assert rc4.deletions == 1 && !exists(c.home, "two.txt")?
+        }
+    }
+}
+
+priv fn collect_trash_files(dir: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let here = if rel.is_empty() { dir.clone() } else { std.path.join(dir, rel) }
+    let entries = std.sys.Fs.list(here) catch { _ => return }
+    for e in entries {
+        let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        let st = std.sys.Fs.stat(std.path.join(dir, child)) catch { _ => continue }
+        if st.kind == .Dir {
+            collect_trash_files(dir, child.clone(), mut out)
+        } else {
+            out.push(child)
         }
     }
 }
@@ -365,6 +383,109 @@ test "untrusted peer manifests are ignored until pinned" {
             assert ra2.pulled == 1 && ra2.untrusted.len() == 0
             assert read(a.home, "from-b.txt")? == "hello"
         }
+    }
+}
+
+test "send-only publishes local changes and never pulls peer edits" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-sendonly")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        a.cfg.sync.direction = .SendOnly
+        assert donor.model.sync_direction(a.cfg) == .SendOnly && donor.model.can_publish(a.cfg) && !donor.model.can_pull(a.cfg)
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "from-a.txt", "a one")?
+            std.sys.Fs.write(std.path.join(a.home, "same.txt"), std.bytes.of_str("base"))?
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.pushed == 2 && ra.pulled == 0
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.pulled == 2 && read(b.home, "from-a.txt")? == "a one"
+            // B edits and publishes; A must not apply B's change in SendOnly mode.
+            write(b.home, "same.txt", "b edit")?
+            let rb2 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb2.pushed == 1
+            let ra2 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra2.pulled == 0 && ra2.pushed == 0 && ra2.conflicts == 0
+            assert read(a.home, "same.txt")? == "base"
+            // A's local edit still publishes one-way. B (two-way) sees the concurrent change as
+            // a conflict and preserves the incoming revision beside its own edit.
+            write(a.home, "same.txt", "a edit")?
+            let ra3 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra3.pushed == 1 && ra3.pulled == 0
+            let rb3 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb3.conflicts == 1 && read(b.home, "same.txt")? == "b edit"
+        }
+    }
+}
+
+test "publisher catalog and receiver subscriptions with alternate placement" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-catalog")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let c = make_machine(t.path(), "c", bucket.clone())?
+        trust(mut a, mut c)
+        a.cfg.sync.enabled = ["home/Documents"]
+        write(a.home, "Documents/plan.txt", "the plan")?
+        write(a.home, "private/secret.txt", "secret")?
+        // Old sync-only configs with the default direction still behave receive-only.
+        c.cfg.mode = .Sync
+        c.cfg.backup_source = false
+        c.cfg.receive_only = false
+        c.cfg.sync.direction = .TwoWay
+        assert donor.model.sync_direction(c.cfg) == .ReceiveOnly && !donor.model.can_publish(c.cfg)
+        c.cfg.sync.enabled = []
+        c.cfg.sources = []
+        let alt = t.join("Incoming")?
+        c.cfg.sync.placement = .Alternate
+        c.cfg.sync.alternate_path = alt.clone()
+        provide { donor.store.Dir(bucket.clone()) } {
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.pushed == 1
+            let ma = donor.manifest.get_manifest("", a.ident.machine_id)?
+            assert ma.body.sync_catalog.len() == 1 && ma.body.sync_catalog[0] == "home/Documents"
+            assert ma.body.sync_roots.len() == 1 && ma.body.sync_roots[0].label == "home"
+            // Receiver sees the advertised catalog but has not enabled it yet.
+            let rc0 = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            assert rc0.pulled == 0 && rc0.pushed == 0
+            assert !exists(c.home, "Documents/plan.txt")?
+            // Enabling the advertised key subscribes it; alternate placement writes under alt/home.
+            donor.config.enable_sync(mut c.cfg, "home/Documents")
+            let rc = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            assert rc.pulled == 1 && rc.pushed == 0 && rc.published_manifest == false
+            let under_alt = std.path.join(std.path.join(alt.clone(), "home"), "Documents/plan.txt")
+            assert std.sys.Fs.read_text(under_alt)? == "the plan"
+            assert !exists(c.home, "Documents/plan.txt")?
+        // The advertiser's manifest can be read directly by receivers.
+        let ma2 = donor.manifest.get_manifest("", a.ident.machine_id)?
+        assert ma2.body.sync_catalog.len() == 1 && ma2.body.sync_catalog[0] == "home/Documents"
+        // The remaining space is intentionally covered by the UI catalog refresh test.
+        }
+    }
+}
+
+test "local store retention purges old trash folders" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-retention")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let dir = t.join("data")?
+        let old = std.path.join(dir, "trash/20250101-000000/home/old.txt")
+        let parent = std.path.parent(old.clone()) ?? ""
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.Fs.write(old, std.bytes.of_str("old"))?
+        let now = std.sys.Clock.wall().ns
+        // Keep forever when retention is 0.
+        donor.sync.purge_trash(dir.clone(), 0u64, now + 400_000_000_000_000_000i64)
+        assert std.sys.Fs.exists(old.clone())?
+        // 30 days retention removes a store folder whose mtime is older than the cutoff.
+        donor.sync.purge_trash(dir.clone(), 30u64, now + 400_000_000_000_000_000i64)
+        assert !std.sys.Fs.exists(old)?
     }
 }
 

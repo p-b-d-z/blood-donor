@@ -92,17 +92,28 @@ can verify both the decoded length and the hash before writing.
 
 ## Modes
 
-| Mode | `backup_source` | `receive_only` | Backups | Publishes sync | Pulls sync / restores |
+| Mode | `backup_source` | Direction | Backups | Publishes sync | Pulls sync / restores |
 |---|---|---|---|---|---|
-| Backup | true | false | yes | yes | yes |
-| Sync | true by default (toggle) | false | only if `backup_source` | yes | yes |
-| Restore | false | true | no | **no** | yes |
+| Backup | true | `TwoWay` / `SendOnly` / `ReceiveOnly` | yes | unless direction is ReceiveOnly | unless direction is SendOnly |
+| Sync | true (backup source) | `TwoWay` / `SendOnly` / `ReceiveOnly` | yes | unless direction is ReceiveOnly | unless direction is SendOnly |
+| Sync | false (sync-only client) | forced `ReceiveOnly` | no | **no** | yes (advertised paths only) |
+| Restore | false | forced `ReceiveOnly` | no | **no** | yes |
 
-`donor.model.can_publish` is false for Restore mode: the machine never uploads chunks and never
-writes a manifest. `does_backups` decides whether "Run backup now" is allowed, and also gates the
-first-run wizard: Backup and Sync-with-backup configure sources, exclusions and preview; Sync-only
-and Restore skip straight from purpose to destination. Sync-only also records whether incoming
-data uses its original paths or an alternate local folder (`cfg.sync.placement`).
+`donor.model.sync_direction` resolves the effective machine-wide direction; Sync-only and Restore
+are always receive-only so they cannot publish stale local data first. `can_publish` is false for
+Restore/receive-only machines: they never upload chunks or write a manifest. `does_backups`
+decides whether the Backup tab and "Run backup now" exist, and gates the first-run wizard: Backup
+and Sync-with-backup configure sources, exclusions and preview; Sync-only and Restore skip
+straight from purpose to destination. The Backup tab is hidden and backup source scans are skipped
+whenever `does_backups` is false.
+
+Backup sources publish `sync_catalog` (enabled policy keys) and `sync_roots` (label -> path) in
+their signed manifest alongside sync entries. A receiver lists that advertised catalog and
+subscribes with **Enable sync** (`cfg.sync.enabled`); its placement is either original paths
+(default, preferring a matching local source label and otherwise the publisher's signed path) or
+an alternate folder (`<alternate>/<root>/<path>`). Receive-only applies are authoritative: local
+files replaced or deleted are moved under `<data_dir>/trash/<timestamp>/...` and timestamp folders
+older than `sync.retention_days` are purged (`0` keeps them forever).
 
 ## Daemon and schedules
 
@@ -240,8 +251,10 @@ destination endpoint is loopback/cleartext, which is allowed only for local emul
 ## Sync engine
 
 Only paths covered by `cfg.sync.enabled` (`"<root>/<path>"`, where a folder key covers its
-subtree and `"<root>/."` covers a whole source) take part. Every machine publishes its latest
-revision per enabled file/symlink in its signed manifest as a `SyncEntry`:
+subtree and `"<root>/."` covers a whole source) take part. On publishers, `cfg.sync.direction`
+selects `TwoWay` (publish + pull), `SendOnly` (publish only) or `ReceiveOnly` (pull only). Every
+publishing machine writes its latest revision per enabled file/symlink into its signed manifest as
+a `SyncEntry`, plus its enabled policy keys in `sync_catalog` and source roots in `sync_roots`:
 
 - `hash` is the file content id, or for symlinks `BLAKE3("symlink:" + target)`.
 - `deleted` is a tombstone after a local deletion.
@@ -288,10 +301,17 @@ A sync run:
      the local file and records a conflict.
 4. Publishes the manifest if anything changed, saves state and baselines.
 
-Concurrent edits therefore never overwrite each other: each side keeps its file and gains the
+Concurrent edits in TwoWay never overwrite each other: each side keeps its file and gains the
 other side's version as a conflict copy. Resolving means editing the file (or using
 `promote`/`Make active`), after which baselines converge. Conflict copies are ordinary
 files under synced folders, so they replicate too (and a folder promotion includes them).
+
+ReceiveOnly receivers skip publishing entirely: they fetch the primary trusted publisher's
+manifest (`sync.primary_machine_id`, or the single/first trusted publisher when unset), filter
+its entries by the receiver's subscribed `cfg.sync.enabled` keys, and mirror them authoritatively
+into the placement target. Unchanged cached files are skipped; replaced/deleted local files are
+moved into `trash/` before writing or removing, and old trash folders are purged by retention.
+SendOnly publishers skip the promote/pull steps and only build, publish and store their catalog.
 
 ### Trust model
 
