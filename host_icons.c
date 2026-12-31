@@ -589,8 +589,10 @@ static void append_menu_item_props(DBusMessageIter *props, int32_t id) {
         if (label) append_menu_string_prop(props, "label", label);
         if (id == DON_MENU_ID_SEP1 || id == DON_MENU_ID_SEP2) {
             append_menu_string_prop(props, "type", "separator");
+            append_menu_bool_prop(props, "enabled", FALSE);
+        } else {
+            append_menu_bool_prop(props, "enabled", TRUE);
         }
-        append_menu_bool_prop(props, "enabled", TRUE);
     }
     append_menu_bool_prop(props, "visible", TRUE);
     if (id == 0) append_menu_string_prop(props, "children-display", "submenu");
@@ -635,11 +637,10 @@ static void handle_menu_layout(DBusConnection *conn, DBusMessage *msg) {
     dbus_message_iter_init_append(reply, &out);
     dbus_uint32_t revision = current_menu_revision();
     dbus_message_iter_append_basic(&out, DBUS_TYPE_UINT32, &revision);
-    DBusMessageIter arr;
-    dbus_message_iter_open_container(&out, DBUS_TYPE_ARRAY, "(ia{sv}av)", &arr);
     bool expanded = parent == 0 && depth != 0;
-    append_menu_item(&arr, parent, expanded);
-    dbus_message_iter_close_container(&out, &arr);
+    // The standard DBusMenu GetLayout reply is (u(ia{sv}av)): one root tuple,
+    // not an array of tuples. GNOME's AppIndicator extension requires this exact shape.
+    append_menu_item(&out, parent, expanded);
     send_reply(conn, reply);
 }
 
@@ -701,7 +702,8 @@ static void handle_menu_get_property(DBusConnection *conn, DBusMessage *msg) {
         dbus_message_iter_close_container(&out, &v);
     } else if (strcmp(prop, "enabled") == 0 || strcmp(prop, "visible") == 0) {
         dbus_message_iter_open_container(&out, DBUS_TYPE_VARIANT, "b", &v);
-        dbus_bool_t yes = !(strcmp(prop, "enabled") == 0 && id == DON_MENU_ID_STATUS);
+        dbus_bool_t yes = !(strcmp(prop, "enabled") == 0 &&
+                            (id == DON_MENU_ID_STATUS || id == DON_MENU_ID_SEP1 || id == DON_MENU_ID_SEP2));
         dbus_message_iter_append_basic(&v, DBUS_TYPE_BOOLEAN, &yes);
         dbus_message_iter_close_container(&out, &v);
     } else {
@@ -793,7 +795,7 @@ static const char *INTROSPECT_SNI =
 static const char *INTROSPECT_MENU =
     "<node>"
     "<interface name='com.canonical.dbusmenu'>"
-    "<method name='GetLayout'><arg direction='in' type='i' name='parentId'/><arg direction='in' type='i' name='recursionDepth'/><arg direction='in' type='as' name='propertyNames'/><arg direction='out' type='u' name='revision'/><arg direction='out' type='a(ia{sv}av)' name='layout'/></method>"
+    "<method name='GetLayout'><arg direction='in' type='i' name='parentId'/><arg direction='in' type='i' name='recursionDepth'/><arg direction='in' type='as' name='propertyNames'/><arg direction='out' type='u' name='revision'/><arg direction='out' type='(ia{sv}av)' name='layout'/></method>"
     "<method name='GetGroupProperties'><arg direction='in' type='ai' name='ids'/><arg direction='in' type='as' name='propertyNames'/><arg direction='out' type='a(ia{sv})' name='properties'/></method>"
     "<method name='GetProperty'><arg direction='in' type='i' name='id'/><arg direction='in' type='s' name='name'/><arg direction='out' type='v' name='value'/></method>"
     "<method name='Event'><arg direction='in' type='i' name='id'/><arg direction='in' type='s' name='eventId'/><arg direction='in' type='v' name='data'/><arg direction='in' type='u' name='timestamp'/></method>"

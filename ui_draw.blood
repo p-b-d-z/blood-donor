@@ -640,6 +640,7 @@ fn browser_modal(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
             .Source => "Choose a source folder",
             .Destination => "Choose a destination folder",
             .RestoreTarget => "Choose a restore target folder",
+            .SyncAlternate => "Choose an alternate sync folder",
         }
     } else if exclude_folder {
         "Choose a folder to exclude"
@@ -991,12 +992,16 @@ fn page_crumb_title(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, par
 
 // ── wizard ───────────────────────────────────────────────────────────────────
 
-fn step_label(ix: u64) -> str {
-    match ix {
-        0 => "Sources",
-        1 => "Exclusions",
-        2 => "Preview",
-        _ => "Destination",
+pub fn step_label(ix: u64) -> str {
+    donor.ui_app.wizard_step_label(ix)
+}
+
+/// Heading for the destination/storage card, tailored to the machine's purpose.
+pub fn destination_heading(cfg: donor.model.MachineConfig) -> str {
+    match cfg.mode {
+        .Backup => "Where should snapshots live?",
+        .Sync => if cfg.backup_source { "Where should snapshots live?" } else { "Where are the snapshots stored?" },
+        .Restore => "Where are the snapshots stored?",
     }
 }
 
@@ -1064,42 +1069,48 @@ fn paint_drop(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, state: u64) {
 /// A bloodline stepper: numbered blood drops linked by a vein that fills crimson up to the
 /// current step. Completed drops are dried blood, the current one beats inside a soft halo, and
 /// upcoming drops are hollow outlines.
-fn wizard_stepper(step: u64, mut v: ui.View<donor.ui_app.Msg>) {
+fn wizard_stepper(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
+    let steps = donor.ui_app.wizard_steps(app.cfg)
+    let count = if steps.len() == 0u64 { 1u64 } else { steps.len() }
+    let pos = donor.ui_app.wizard_step_index(app.cfg, app.wizard_step) ?? 0u64
     let col_w: f32 = 96.0
+    let total_w = col_w * count.to_f32()
     v.col("steps", ui.Box { gap: 1.0, align: .Center }) { mut v =>
-        v.canvas("bloodline", ui.Size { w: col_w * 4.0, h: 38.0 }) { mut c, _ =>
+        v.canvas("bloodline", ui.Size { w: total_w, h: 38.0 }) { mut c, _ =>
             let cy: f32 = 19.0
             let r: f32 = 7.5
             // Connectors stop short of each node (and of the current step's halo) so a stroke
             // never crosses over a filled drop or outline.
-            for i in 0..3u64 {
-                let cx_a = col_w * 0.5 + col_w * i.to_f32()
-                let cx_b = cx_a + col_w
-                let reach_a = if i == step { 16.0 } else { r }
-                let reach_b = if i + 1u64 == step { 16.0 } else { r }
-                let ax = cx_a + reach_a + 3.0
-                let bx = cx_b - reach_b - 3.0
-                if bx > ax {
-                    let ink = if i < step { c_accent() } else { c_border() }
-                    let st = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
-                    c.line(ui.canvas.Pt.new(ax, cy), ui.canvas.Pt.new(bx, cy), st)
+            if count > 1u64 {
+                for i in 0..count - 1u64 {
+                    let cx_a = col_w * 0.5 + col_w * i.to_f32()
+                    let cx_b = cx_a + col_w
+                    let reach_a = if i == pos { 16.0 } else { r }
+                    let reach_b = if i + 1u64 == pos { 16.0 } else { r }
+                    let ax = cx_a + reach_a + 3.0
+                    let bx = cx_b - reach_b - 3.0
+                    if bx > ax {
+                        let ink = if i < pos { c_accent() } else { c_border() }
+                        let st = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
+                        c.line(ui.canvas.Pt.new(ax, cy), ui.canvas.Pt.new(bx, cy), st)
+                    }
                 }
             }
-            for i in 0..4u64 {
+            for i in 0..count {
                 let cx = col_w * 0.5 + col_w * i.to_f32()
-                if i == step {
+                if i == pos {
                     paint_halo(mut c, cx, cy)
                 }
-                let state = if i < step { 0u64 } else if i == step { 1u64 } else { 2u64 }
+                let state = if i < pos { 0u64 } else if i == pos { 1u64 } else { 2u64 }
                 paint_drop(mut c, cx, cy, r, state)
             }
         }
         v.decorative()
-        v.row("step-labels", ui.Box { w: .Fixed { pt: col_w * 4.0 } }) { mut v =>
-            for i in 0..4u64 {
-                let ink = if i == step { c_text() } else if i < step { c_muted() } else { c_faint() }
+        v.row("step-labels", ui.Box { w: .Fixed { pt: total_w } }) { mut v =>
+            for i in 0..count {
+                let ink = if i == pos { c_text() } else if i < pos { c_muted() } else { c_faint() }
                 v.col_ix(i, ui.Box { w: .Fixed { pt: col_w }, align: .Center }) { mut v =>
-                    v.text("l", step_label(i), v.style(ui.Style { color: .Some(ink), font: font_pt(0.84) }))
+                    v.text("l", step_label(steps[i]), v.style(ui.Style { color: .Some(ink), font: font_pt(0.84) }))
                 }
             }
         }
@@ -1158,6 +1169,8 @@ fn wizard_finish_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, ico
 
 fn draw_wizard(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     let step = app.wizard_step
+    let pos = donor.ui_app.wizard_step_index(app.cfg, step) ?? 0u64
+    let last = donor.ui_app.wizard_is_last_step(app.cfg, step)
     v.col("wizard", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.xy(34.0, 24.0) }) { mut v =>
         // Header: brand + step chips
         v.row("whead", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
@@ -1166,34 +1179,54 @@ fn draw_wizard(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                 v.text("n", "BLOOD DONOR", v.style(ui.Style { color: .Some(c_text()), font: font_bold(1.3) }))
                 v.text("s", "first-time setup · ${app.ident.machine_id}", v.style(ui.Style { color: .Some(c_faint()), font: font_pt(0.8) }))
             }
-            wizard_stepper(step, mut v)
+            wizard_stepper(app, mut v)
         }
         notice_view(mut v, app)
         v.scroll("wbody", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
             match step {
-                0 => wizard_sources(app, mut v),
-                1 => wizard_exclusions(app, mut v),
-                2 => wizard_preview(app, mut v),
+                donor.ui_app.WIZ_PURPOSE => wizard_purpose(app, mut v),
+                donor.ui_app.WIZ_SOURCES => wizard_sources(app, mut v),
+                donor.ui_app.WIZ_EXCLUSIONS => wizard_exclusions(app, mut v),
+                donor.ui_app.WIZ_PREVIEW => wizard_preview(app, mut v),
                 _ => wizard_destination(app, mut v),
             }
         }
         // Footer
         v.row("wfoot", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-            if step > 0 {
+            if pos > 0u64 {
                 wizard_arrow_btn(mut v, "back", "Back", app.icons.arrow_big_left, -1.0, .WizBack)
             }
-            if step == 2 {
+            if step == donor.ui_app.WIZ_PREVIEW {
                 wizard_round_btn(mut v, "rescan", "Rescan preview", app.icons.refresh, 28.0, 0.0, .RunPreview)
             }
             v.space()
-            if step == 1 && app.cfg.exclusions.len() > 0 {
+            if step == donor.ui_app.WIZ_EXCLUSIONS && app.cfg.exclusions.len() > 0 {
                 muted(mut v, "rules-count", "Rules (${app.cfg.exclusions.len()})")
             }
-            if step < 3 {
+            if !last {
                 wizard_arrow_btn(mut v, "next", "Continue", app.icons.arrow_big_right, 1.0, .WizNext)
             } else {
                 wizard_finish_btn(mut v, "finish", "Finish setup", app.icons.save_check, .FinishSetup)
             }
+        }
+    }
+}
+
+fn wizard_purpose(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
+    card(mut v, "mode-card", 12.0) { mut v =>
+        h2(mut v, "t", "How will this machine be used?")
+        ui.kit.segments(mut v, "mode-pick", ["Backup", "Sync", "Restore"], mode_ix(app.cfg.mode), 420.0, .Dark, { ix => donor.ui_app.Msg.ModePick(ix) })
+        muted(mut v, "md", match app.cfg.mode {
+            .Backup => "Backs up this machine's folders and can sync enabled paths. Next: choose what to back up."
+            .Sync => if app.cfg.backup_source {
+                "Syncs enabled paths and also publishes backups. Next: choose what to back up."
+            } else {
+                "Syncs enabled paths only. No source, exclusion or preview setup is needed. Next: where the data goes."
+            },
+            .Restore => "Receive-only: pulls and restores, never uploads. Next: where the snapshots are stored.",
+        })
+        if app.cfg.mode == .Sync {
+            ui.kit.switch(mut v, "backup-source", "Also use this machine as a backup source", app.cfg.backup_source, .BackupSourceToggle, .Dark)
         }
     }
 }
@@ -1900,20 +1933,28 @@ fn dest_fields(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, settings
 }
 
 fn wizard_destination(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
-    card(mut v, "mode-card", 10.0) { mut v =>
-        h2(mut v, "t", "How will this machine be used?")
-        ui.kit.segments(mut v, "mode-pick", ["Backup", "Sync", "Restore"], mode_ix(app.cfg.mode), 420.0, .Dark, { ix => donor.ui_app.Msg.ModePick(ix) })
-        muted(mut v, "md", match app.cfg.mode {
-            .Backup => "Backs up sources; two-way sync for enabled paths.",
-            .Sync => "Two-way sync for enabled paths. Snapshots stay signed.",
-            .Restore => "Receive-only: pulls and restores, never uploads.",
-        })
-        if app.cfg.mode == .Sync {
-            ui.kit.switch(mut v, "backup-source", "Also use this machine as a backup source", app.cfg.backup_source, .BackupSourceToggle, .Dark)
+    let sync_only = app.cfg.mode == .Sync && !app.cfg.backup_source
+    if sync_only {
+        card(mut v, "data-card", 10.0) { mut v =>
+            h2(mut v, "t", "Where should the data go?")
+            muted(mut v, "d", "Choose where incoming synced files are placed on this machine.")
+            ui.kit.segments(mut v, "sync-placement", ["Original location", "Alternate location"], if app.cfg.sync.placement == .Alternate { 1u64 } else { 0u64 }, 440.0, .Dark, { ix => donor.ui_app.Msg.SyncPlacementPick(ix) })
+            if app.cfg.sync.placement == .Alternate {
+                v.row("sync-alt-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.field("sync-alt-input", "Alternate folder path, e.g. ~/Sync", app.f_sync_alt, field_style(mut v), { move s => donor.ui_app.Msg.SyncAltPath(s) })
+                    browse_btn(mut v, "sync-alt-browse", app.icons.folder_open, .BrowseOpenFolder(.SyncAlternate))
+                }
+                muted(mut v, "alt-d", "Synced files are written under this folder instead of their original paths.")
+            } else {
+                muted(mut v, "orig-d", "Synced files stay in their original source folders on this machine.")
+            }
         }
     }
     card(mut v, "dest-card", 12.0) { mut v =>
-        h2(mut v, "t", "Where should snapshots live?")
+        h2(mut v, "t", destination_heading(app.cfg))
+        if app.cfg.mode != .Backup && !app.cfg.backup_source {
+            muted(mut v, "dd", "Synced data travels through this store; snapshots and signed manifests are kept here too.")
+        }
         dest_fields(app, mut v, false)
         v.row("pass-row-w", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
             v.text_field("pass-input", "Recovery passphrase (optional, 8+ chars)", app.sec_pass.field, field_style(mut v), { move c => donor.ui_app.Msg.PassInput(c) })
@@ -1997,7 +2038,7 @@ fn draw_backup(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     // Run card
     card(mut v, "run-card", 10.0) { mut v =>
         let loading = app.startup_refreshing && !app.backup_sizes_fresh
-        let (protected_bytes, pending_bytes) = donor.ui_app.live_data_bytes(app.cloud_bytes, app.pending_bytes, app.backup_live)
+        let (protected_bytes, pending_bytes) = donor.ui_app.live_data_bytes(app.protected_bytes, app.pending_bytes, app.backup_live)
         let (protected_frac, pending_frac) = donor.ui_app.data_share(protected_bytes, pending_bytes)
         let protected_level = if app.fluid_levels_ready { app.fluid_cloud_level } else { protected_frac }
         let pending_level = if app.fluid_levels_ready { app.fluid_pending_level } else { pending_frac }
@@ -2032,6 +2073,9 @@ fn draw_backup(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
         if app.backup_live.running {
             backup_progress_view(app, mut v)
         }
+        if !app.backup_error.is_empty() {
+            v.text("berr", app.backup_error, v.style(ui.Style { color: .Some(c_accent()), font: font_pt(0.88) }))
+        }
         if !donor.model.does_backups(app.cfg) {
             small(mut v, "nb", "Backups are off in ${mode_title(app.cfg)} mode. Switch mode below to enable.")
         }
@@ -2040,10 +2084,9 @@ fn draw_backup(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
             v.row("rep-tiles", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
                 stat_tile(mut v, "r1", "SNAPSHOT", donor.util.short(r.snapshot_id, 15), c_text())
                 stat_tile(mut v, "r2", "INCLUDED", donor.util.format_bytes(r.total_bytes), c_green())
-                stat_tile(mut v, "r3", "NEW DATA", donor.util.format_bytes(r.new_bytes), c_accent())
-                stat_tile(mut v, "r4", "TIME", "${r.elapsed_ms} ms", c_blue())
+                stat_tile(mut v, "r3", "NEW STORED", donor.util.format_bytes(r.new_bytes), c_accent())
+                stat_tile(mut v, "r4", "TIME", donor.util.format_elapsed_ms(r.elapsed_ms), c_blue())
             }
-            muted(mut v, "rep-line", "Chunks: ${r.chunk_refs} referenced · ${r.compressed_chunks} compressed · ${r.raw_chunks} stored raw")
             for e in r.errors {
                 v.text("rerr", "· $e", v.style(ui.Style { color: .Some(c_accent()), font: font_pt(0.85) }))
             }
@@ -2374,7 +2417,7 @@ fn draw_restore(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
             v.row("rr", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
                 stat_tile(mut v, "t1", "RESTORED", "${r.files} files", c_green())
                 stat_tile(mut v, "t2", "DATA", donor.util.format_bytes(r.bytes), c_text())
-                stat_tile(mut v, "t3", "TIME", "${r.elapsed_ms} ms", c_blue())
+                stat_tile(mut v, "t3", "TIME", donor.util.format_elapsed_ms(r.elapsed_ms), c_blue())
             }
             for e in r.errors {
                 v.text("rerr", "· $e", v.style(ui.Style { color: .Some(c_accent()), font: font_pt(0.85) }))

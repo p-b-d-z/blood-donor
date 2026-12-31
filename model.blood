@@ -63,12 +63,23 @@ pub struct BackupOptions {
     pub compression: CompressionMode = CompressionMode.Zstd
 }
 
+/// Where a sync-only machine places incoming synced data: in the original source folders or in
+/// an alternate local folder.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SyncPlacement {
+    Original
+    Alternate
+}
+
 /// Which paths sync, as `root_label/relative/path` keys, and which were explicitly promoted to
 /// become the active data set on every machine.
 @derive(Eq, Show, std.Json)
 pub struct SyncSettings {
     pub enabled: Vec<str> = []
     pub active: Vec<str> = []
+    /// Sync-only destination choice: keep data in original locations or use `alternate_path`.
+    pub placement: SyncPlacement = SyncPlacement.Original
+    pub alternate_path: str = ""
 }
 
 /// Automatic backup cadence used by the daemon.
@@ -207,7 +218,19 @@ pub struct SnapshotInfo {
     pub object_key: str = ""
 }
 
-/// A snapshot body. It is signed with the machine's Ed25519 key.
+/// One content-addressed metadata segment of a large snapshot. `hash` is BLAKE3 over the
+/// uncompressed JSON entry array; segments are immutable and shared between snapshots.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotSegment {
+    pub key: str = ""
+    pub hash: str = ""
+    pub entries: u64 = 0
+    pub bytes: u64 = 0
+}
+
+/// A snapshot body. It is signed with the machine's Ed25519 key. Version 2 stores entries in
+/// separate content-addressed segments (`segments`) and leaves `entries` empty; legacy version 1
+/// snapshots embed `entries` directly.
 @derive(Eq, Show, std.Json)
 pub struct SnapshotBody {
     pub version: u64 = 1
@@ -216,6 +239,7 @@ pub struct SnapshotBody {
     pub sources: Vec<SourceRef> = []
     pub entries: Vec<Entry> = []
     pub exclusions: Vec<donor.exclude.Rule> = []
+    pub segments: Vec<SnapshotSegment> = []
 }
 
 @derive(Eq, Show, std.Json)

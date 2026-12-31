@@ -188,6 +188,118 @@ pub fn chunk_with_options(data: [u8], opts: donor.model.BackupOptions, mut out: 
     }
 }
 
+/// Incremental chunker for bounded-memory file reads. Feed file blocks with [[feed]]; it emits
+/// complete chunk byte buffers and retains at most one pending chunk (`<= cdc_max`, or
+/// `fixed_chunk_size`) across calls. Boundaries match [[chunk_with_options]] exactly.
+pub struct StreamChunker {
+    pub fixed: bool = false,
+    pub fixed_size: u64 = 0,
+    pub lo: u64 = 0,
+    pub hi: u64 = 0,
+    pub normal: u64 = 0,
+    pub mask_s: u64 = 0,
+    pub mask_l: u64 = 0,
+    pub scan: u64 = 0,
+    pub hash: u64 = 0,
+    pub chunk: Vec<u8> = [],
+}
+
+pub fn stream_chunker(opts: donor.model.BackupOptions) -> StreamChunker {
+    match opts.chunking {
+        .Fixed => StreamChunker {
+            fixed: true
+            fixed_size: if opts.fixed_chunk_size == 0 { 1 } else { opts.fixed_chunk_size }
+        },
+        .FastCdc => {
+            let lo = if opts.cdc_min == 0 { 1 } else { opts.cdc_min }
+            let hi = if opts.cdc_max < lo { lo } else { opts.cdc_max }
+            let normal = if opts.cdc_avg < lo { lo } else if opts.cdc_avg > hi { hi } else { opts.cdc_avg }
+            let bits = bits_for_avg(normal)
+            StreamChunker {
+                lo
+                hi
+                normal
+                mask_s: top_mask(bits + 1)
+                mask_l: top_mask(bits - 1)
+                chunk: Vec.with_capacity(if hi > 0 { hi } else { 1 })
+                scan: 0
+                hash: 0
+            }
+        },
+    }
+}
+
+priv fn stream_emit_prefix(mut s: StreamChunker, n: u64, mut out: Vec<Vec<u8>>) {
+    let all = std.mem.take(mut s.chunk)
+    let total = all.len()
+    let take = if n < total { n } else { total }
+    let done = Vec.with_capacity<u8>(take)
+    if take > 0u64 {
+        done.push_bytes(all[0..take])
+    }
+    if take < total {
+        let rest = Vec.with_capacity<u8>(total - take)
+        rest.push_bytes(all[take..total])
+        s.chunk = rest
+    } else {
+        s.chunk = Vec.with_capacity<u8>(if s.fixed { s.fixed_size } else { s.hi })
+    }
+    out.push(done)
+    s.scan = 0
+    s.hash = 0
+}
+
+/// Feeds `data` into the chunker and appends every completed chunk to `out`. Pass `eof = true`
+/// on the final block to flush a partial tail chunk.
+@overflow(wrap)
+pub fn StreamChunker.feed(mut s: StreamChunker, data: [u8], eof: bool, mut out: Vec<Vec<u8>>) {
+    if data.len > 0u64 {
+        s.chunk.push_bytes(data)
+    }
+    if s.fixed {
+        let step = if s.fixed_size == 0 { 1 } else { s.fixed_size }
+        while s.chunk.len() >= step {
+            stream_emit_prefix(mut s, step, mut out)
+        }
+        if eof && s.chunk.len() > 0u64 {
+            let n = s.chunk.len()
+            stream_emit_prefix(mut s, n, mut out)
+        }
+        return
+    }
+    loop {
+        let len = s.chunk.len()
+        if s.scan < s.lo {
+            s.scan = if s.lo < len { s.lo } else { len }
+        }
+        let i = s.scan
+        let cut: u64 = 0
+        while i < len {
+            s.hash = (s.hash << 1) + GEAR[s.chunk[i]]
+            let mask = if i < s.normal { s.mask_s } else { s.mask_l }
+            i += 1u64
+            if (s.hash & mask) == 0u64 {
+                cut = i
+                break
+            }
+            if i >= s.hi {
+                cut = s.hi
+                break
+            }
+        }
+        s.scan = i
+        if cut > 0u64 {
+            stream_emit_prefix(mut s, cut, mut out)
+            continue
+        }
+        break
+    }
+    if eof && s.chunk.len() > 0u64 {
+        let n = s.chunk.len()
+        stream_emit_prefix(mut s, n, mut out)
+    }
+}
+
 /// BLAKE3 chunk id.
 pub fn hash_chunk(data: [u8]) -> [u8; 32] {
     std.hash.blake3(data)

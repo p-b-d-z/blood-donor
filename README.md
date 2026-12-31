@@ -18,7 +18,9 @@ from the [Blood Icons](https://bloodcode.dev/icons/) set. The same engines power
 
 ## Features
 
-- **First-run wizard** walks through sources -> exclusions -> preview -> destination (and mode).
+- **First-run wizard** starts with the machine's purpose (Backup, Sync or Restore). Backup and
+  sync-with-backup then walk sources -> exclusions -> preview -> destination; sync-only and
+  restore skip the backup source/exclusion/preview gates and only ask where data/snapshots go.
 - **Preview before the first backup**: files/size included, items/size excluded, and a clickable
   ncdu-style folder-size breakdown with a pie chart of the top folders; clicking a folder, bar,
   slice, or legend row drills into that path.
@@ -185,11 +187,19 @@ icon-theme files are what desktop panels and file managers use.
 dist/donor
 ```
 
-First run opens the wizard: **Sources -> Exclusions -> Preview -> Destination** (with the machine
-mode and destination editor on the last step). Progress is saved as each step is edited, so closing
-and reopening resumes at the same step; credentials and passphrases are never written to
-`config.json`. Finishing creates the machine identity, seals credentials in the vault and opens the
-main window with four pages:
+First run opens the wizard with **Purpose -> (conditional setup) -> Destination**. The purpose step
+comes first and chooses **Backup**, **Sync** (with an optional "also a backup source" switch) or
+**Restore**:
+
+- **Backup** and **Sync + backup source**: **Sources -> Exclusions -> Preview -> Destination**, where
+  the last step asks *Where should snapshots live?*
+- **Sync only**: skips sources, exclusions and preview. Its destination step asks *Where should the
+  data go?* (original location or alternate location) and *Where are the snapshots stored?*
+- **Restore**: skips backup setup and asks *Where are the snapshots stored?*
+
+Progress is saved as each step is edited, so closing and reopening resumes at the same step;
+credentials and passphrases are never written to `config.json`. Finishing creates the machine
+identity, seals credentials in the vault and opens the main window with four pages:
 
 - **Backup** — run a backup now (closing the app leaves it running and reopens back into it, or
   auto-resumes an interrupted run), see the most recent report, cached protected/pending data

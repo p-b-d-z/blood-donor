@@ -23,6 +23,40 @@ pub fn active_key(prefix: str) -> str {
     donor.store.with_prefix(prefix, "sync/active.json")
 }
 
+pub fn snapshot_segment_key(prefix: str, machine_id: str, hash: str) -> str {
+    donor.store.with_prefix(prefix, "machines/$machine_id/snapshot-segments/$hash")
+}
+
+/// Legacy snapshot body JSON (no `segments` field), for verifying snapshots signed before
+/// segmented metadata was introduced.
+@derive(std.Json)
+priv struct LegacySnapshotBody {
+    pub version: u64 = 1
+    pub machine_id: str = ""
+    pub info: donor.model.SnapshotInfo = donor.model.SnapshotInfo {}
+    pub sources: Vec<donor.model.SourceRef> = []
+    pub entries: Vec<donor.model.Entry> = []
+    pub exclusions: Vec<donor.exclude.Rule> = []
+}
+
+/// Canonical bytes covered by a snapshot signature. Segmented snapshots sign the small root
+/// (metadata + segment refs) with `entries` empty; expanded bodies still verify against it.
+fn snapshot_signing_text(body: donor.model.SnapshotBody) -> str {
+    if body.segments.len() > 0u64 {
+        let root = donor.model.SnapshotBody {
+            version: body.version
+            machine_id: body.machine_id.clone()
+            info: body.info.clone()
+            sources: body.sources.clone()
+            exclusions: body.exclusions.clone()
+            entries: []
+            segments: body.segments.clone()
+        }
+        return std.json.encode(root)
+    }
+    std.json.encode(body)
+}
+
 // ── signing ──────────────────────────────────────────────────────────────────
 
 /// Signs a manifest body with the machine's Ed25519 key.
@@ -62,7 +96,8 @@ pub fn trust_check(machine_id: str, pub_hex: str, self_id: str, self_pub: str, t
 
 /// Signs a snapshot body.
 pub fn sign_snapshot(ident: donor.model.Identity, move body: donor.model.SnapshotBody) -> donor.model.SignedSnapshot fails { donor.identity.IdentityError } {
-    let sig = donor.identity.sign(ident, std.json.encode(body))?
+    let text = snapshot_signing_text(body)
+    let sig = donor.identity.sign(ident, text)?
     donor.model.SignedSnapshot { body, signature: sig }
 }
 
@@ -71,7 +106,22 @@ pub fn snapshot_signature_ok(s: donor.model.SignedSnapshot, pub_hex: str) -> boo
     if s.body.machine_id.is_empty() {
         return false
     }
-    donor.identity.verify(pub_hex, std.json.encode(s.body), s.signature)
+    let text = snapshot_signing_text(s.body)
+    if donor.identity.verify(pub_hex, text, s.signature) {
+        return true
+    }
+    if s.body.segments.len() == 0u64 {
+        let legacy = LegacySnapshotBody {
+            version: s.body.version
+            machine_id: s.body.machine_id.clone()
+            info: s.body.info.clone()
+            sources: s.body.sources.clone()
+            entries: s.body.entries.clone()
+            exclusions: s.body.exclusions.clone()
+        }
+        return donor.identity.verify(pub_hex, std.json.encode(legacy), s.signature)
+    }
+    false
 }
 
 /// Serialized bytes of a promoted-dataset record without its signature, as signed.
@@ -148,19 +198,124 @@ pub fn list_machines(prefix: str) -> Vec<str> needs { donor.store.BlobStore } fa
     out
 }
 
+const SNAP_MAGIC: [u8; 4] = b"DNSZ"
+
+/// Generic compressed JSON envelope: `DNSZ` magic + u64 LE uncompressed length + zstd payload,
+/// or raw JSON when compression would not shrink it. `read_u64_le` decodes the header.
+fn encode_json_blob(raw: [u8]) -> Vec<u8> {
+    let packed = std.compress.zstd.compress(raw)
+    if packed.len() + 12u64 < raw.len() {
+        let out = Vec.with_capacity<u8>(12u64 + packed.len())
+        out.push_bytes(SNAP_MAGIC)
+        out.push_u64_le(raw.len())
+        out.push_bytes(packed)
+        return out
+    }
+    let out = Vec.with_capacity<u8>(raw.len())
+    out.push_bytes(raw)
+    out
+}
+
+fn read_u64_le(b: [u8]) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8u64 {
+        v |= b[i].to_u64() << (i * 8u64)
+        i += 1u64
+    }
+    v
+}
+
+fn decode_json_blob(bytes: [u8]) -> Vec<u8> fails { donor.store.StoreError } {
+    if bytes.len() >= 12u64 && bytes[0] == 'D' && bytes[1] == 'N' && bytes[2] == 'S' && bytes[3] == 'Z' {
+        let raw_len = read_u64_le(bytes[4..12])
+        let payload: [u8] = bytes[12..]
+        let raw = try { std.compress.zstd.decompress(payload, raw_len)? } catch {
+            std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt | std.compress.zstd.Error.OutputTooLarge | std.compress.zstd.Error.UnsupportedDict | std.compress.zstd.Error.DictMismatch | std.compress.zstd.Error.WindowTooLarge | std.compress.zstd.Error.ChecksumMismatch | std.compress.zstd.Error.Truncated => fail .BadResponse
+        }
+        if raw.len() != raw_len {
+            fail .BadResponse
+        }
+        return raw
+    }
+    let raw = Vec.with_capacity<u8>(bytes.len())
+    raw.push_bytes(bytes)
+    raw
+}
+
+/// Encodes and stores one immutable snapshot entry segment, deduplicating identical segments by
+/// content hash. Segments keep each object small so million-file snapshots never require one
+/// giant request or buffer.
+pub fn put_snapshot_segment(prefix: str, machine_id: str, entries: Vec<donor.model.Entry>) -> donor.model.SnapshotSegment needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    let count = entries.len()
+    let raw = std.bytes.of_str(std.json.encode(entries))
+    let hash = donor.chunker.hash_hex(raw)
+    let key = snapshot_segment_key(prefix, machine_id, hash.clone())
+    let exists = donor.store.BlobStore.head(key.clone())?
+    if !exists {
+        let encoded = encode_json_blob(raw)
+        let _ = donor.store.BlobStore.put_if_absent(key.clone(), encoded)?
+    }
+    donor.model.SnapshotSegment { key, hash, entries: count, bytes: raw.len() }
+}
+
+pub fn get_snapshot_segment_entries(prefix: str, seg: donor.model.SnapshotSegment) -> Vec<donor.model.Entry> needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    let _ = prefix
+    let bytes = donor.store.BlobStore.get(seg.key.clone())?
+    let raw = decode_json_blob(bytes)?
+    if !seg.hash.is_empty() && donor.chunker.hash_hex(raw) != seg.hash {
+        fail .BadResponse
+    }
+    if seg.entries > 0u64 && seg.bytes > 0u64 && raw.len() != seg.bytes {
+        fail .BadResponse
+    }
+    let text = std.text.from_utf8(raw) ?? fail .BadResponse
+    let entries = std.json.decode<Vec<donor.model.Entry>>(text) ?? fail .BadResponse
+    if seg.entries > 0u64 && entries.len() != seg.entries {
+        fail .BadResponse
+    }
+    entries
+}
+
+fn encode_snapshot_bytes(snap: donor.model.SignedSnapshot) -> Vec<u8> {
+    let raw = std.bytes.of_str(std.json.encode(snap))
+    encode_json_blob(raw)
+}
+
+/// Reads the signed snapshot root without expanding segmented entries.
+pub fn get_snapshot_root(prefix: str, machine_id: str, snapshot_id: str) -> donor.model.SignedSnapshot needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    let bytes = donor.store.BlobStore.get(snapshot_key(prefix, machine_id, snapshot_id))?
+    let raw = decode_json_blob(bytes)?
+    let text = std.text.from_utf8(raw) ?? fail .BadResponse
+    std.json.decode<donor.model.SignedSnapshot>(text) ?? fail .BadResponse
+}
+
 pub fn put_snapshot(prefix: str, machine_id: str, snap: donor.model.SignedSnapshot) needs { donor.store.BlobStore } fails { donor.store.StoreError } {
     let key = if snap.body.info.object_key.is_empty() {
         snapshot_key(prefix, machine_id, snap.body.info.id)
     } else {
         donor.store.with_prefix(prefix, snap.body.info.object_key)
     }
-    donor.store.BlobStore.put(key, std.json.encode(snap))?
+    let encoded = encode_snapshot_bytes(snap)
+    donor.store.BlobStore.put(key, encoded)?
 }
 
+/// Reads a snapshot and expands segmented entries into `body.entries` for callers that need the
+/// full metadata view. Restore uses [[get_snapshot_root]] + per-segment streaming instead.
 pub fn get_snapshot(prefix: str, machine_id: str, snapshot_id: str) -> donor.model.SignedSnapshot needs { donor.store.BlobStore } fails { donor.store.StoreError } {
-    let bytes = donor.store.BlobStore.get(snapshot_key(prefix, machine_id, snapshot_id))?
-    let text = std.text.from_utf8(bytes) ?? fail .BadResponse
-    std.json.decode<donor.model.SignedSnapshot>(text) ?? fail .BadResponse
+    let snap = get_snapshot_root(prefix, machine_id, snapshot_id)?
+    if snap.body.segments.len() == 0u64 {
+        return snap
+    }
+    let entries: Vec<donor.model.Entry> = Vec.with_capacity(snap.body.info.dirs + snap.body.info.files + snap.body.info.symlinks)
+    for seg in snap.body.segments {
+        let part = get_snapshot_segment_entries(prefix, seg)?
+        for e in part {
+            entries.push(e.clone())
+        }
+    }
+    snap.body.entries = entries
+    snap
 }
 
 pub fn put_active(prefix: str, doc: donor.model.ActiveDoc) needs { donor.store.BlobStore } fails { donor.store.StoreError } {

@@ -148,13 +148,21 @@ fn send_signed(
         "HEAD" => http.Method.Head,
         _ => http.Method.Get,
     }
-    let timeout = http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 300_000, idle_ms: 60_000 }
+    // The HTTP header deadline covers sending the entire request body too. Uploads need a much
+    // longer budget than small metadata calls; a multi-MB snapshot must not time out at 30s.
+    let upload = method == "PUT" || method == "POST"
+    let timeout = http.ClientTimeout {
+        connect_ms: 15_000
+        headers_ms: if upload { 600_000u64 } else { 90_000u64 }
+        total_ms: if upload { 1_200_000u64 } else { 300_000u64 }
+        idle_ms: 60_000
+    }
     let payload = Vec.with_capacity<u8>(body.len())
     payload.push_bytes(body)
     let req = http.ClientRequest.new(method_enum, url.clone())
         .with_timeout(timeout)
         .with_max_response_bytes(64 * 1024 * 1024)
-    let req = if method == "PUT" || method == "POST" {
+    let req = if upload {
         req.with_bytes_body(move payload)
     } else {
         req
@@ -416,7 +424,7 @@ fn s3_put_request(cfg: S3Config, key: str, bytes: [u8], extra: Vec<(str, str)>) 
     )
     let body = Vec.with_capacity<u8>(bytes.len())
     body.push_bytes(bytes)
-    let timeout = http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 300_000, idle_ms: 60_000 }
+    let timeout = http.ClientTimeout { connect_ms: 15_000, headers_ms: 120_000, total_ms: 300_000, idle_ms: 60_000 }
     let req = http.ClientRequest.new(http.Method.Put, signed.url)
         .with_timeout(timeout)
         .with_max_response_bytes(64 * 1024 * 1024)

@@ -5,6 +5,13 @@ priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.Io
     std.sys.Fs.write(path, std.bytes.of_str(text))?
 }
 
+priv fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "")?
+    let copy = Vec.with_capacity<u8>(bytes.len)
+    copy.push_bytes(bytes)
+    std.sys.Fs.write(path, copy)?
+}
+
 priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.read_text(path)?
 }
@@ -55,6 +62,22 @@ priv fn base_cfg(ident: donor.model.Identity, src: str) -> donor.model.MachineCo
         compression: .Zstd
     }
     cfg
+}
+
+@derive(std.Json)
+priv struct LegacySnapshotBody {
+    pub version: u64 = 1
+    pub machine_id: str = ""
+    pub info: donor.model.SnapshotInfo = donor.model.SnapshotInfo {}
+    pub sources: Vec<donor.model.SourceRef> = []
+    pub entries: Vec<donor.model.Entry> = []
+    pub exclusions: Vec<donor.exclude.Rule> = []
+}
+
+@derive(std.Json)
+priv struct LegacySignedSnapshot {
+    pub body: LegacySnapshotBody = LegacySnapshotBody {}
+    pub signature: str = ""
 }
 
 test "scan preview reports included and excluded files by rule" {
@@ -318,6 +341,148 @@ test "restore options filter by root and prefix and respect overwrite=false" {
             })?
             assert rr3.files == 2
             assert read_text("$to2/home/Documents/keep.txt")? == "keep"
+        }
+    }
+}
+
+test "snapshots compress on disk and still round-trip" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-snapshot-compress")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(bucket.clone())?
+        let entries: Vec<donor.model.Entry> = Vec.with_capacity(400u64)
+        for i in 0..400u64 {
+            entries.push(donor.model.Entry {
+                root: "home".clone()
+                path: "Documents/repeated-directory-name/file-$i.txt"
+                kind: .File
+                size: 1234u64
+                mtime_ns: 1_700_000_000_000_000_000i64
+                mode: 420u32
+                hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            })
+        }
+        let snap = donor.model.SignedSnapshot {
+            body: donor.model.SnapshotBody {
+                machine_id: "m_snap"
+                info: donor.model.SnapshotInfo { id: "s_snap" }
+                entries
+            }
+            signature: "sig"
+        }
+        provide { donor.store.Dir(bucket.clone()) } {
+            donor.manifest.put_snapshot("", "m_snap", snap)?
+            let loaded = donor.manifest.get_snapshot("", "m_snap", "s_snap")?
+            assert loaded.body.entries.len() == 400u64
+            assert loaded.signature == "sig"
+            let key = donor.manifest.snapshot_key("", "m_snap", "s_snap")
+            let st = std.sys.Fs.stat(std.path.join(bucket.clone(), key))?
+            assert st.len < 4096u64
+        }
+    }
+}
+
+test "segmented snapshots keep metadata bounded, reusable and restorable" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-segmented-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(std.path.join(src, "batch"))?
+        let ident = donor.identity.create(data.clone(), "seg")?
+        let cfg = base_cfg(ident.clone(), src.clone())
+        cfg.destination = donor.model.Destination { name: "bucket", kind: .LocalFolder, prefix: bucket.clone() }
+        for i in 0..2100u64 {
+            write_text(std.path.join(src.clone(), "batch/f$i.txt"), "payload $i")?
+        }
+        provide { donor.store.Dir(bucket.clone()) } {
+            let r = donor.backup.run_backup(data.clone(), cfg.clone(), ident.clone(), "first")?
+            let m = donor.manifest.get_manifest("", ident.machine_id)?
+            let root = donor.manifest.get_snapshot_root("", ident.machine_id, r.snapshot_id)?
+            assert root.body.version == 2u64
+            assert root.body.entries.len() == 0u64
+            assert root.body.segments.len() >= 2u64
+            assert donor.manifest.snapshot_signature_ok(root, ident.ed25519_pub)
+            let full = donor.manifest.get_snapshot("", ident.machine_id, r.snapshot_id)?
+            assert full.body.entries.len() == 2101u64
+            assert donor.manifest.snapshot_signature_ok(full, ident.ed25519_pub)
+            // Unchanged second backup reuses identical content-addressed segments.
+            let r2 = donor.backup.run_backup(data.clone(), cfg.clone(), ident.clone(), "second")?
+            let root2 = donor.manifest.get_snapshot_root("", ident.machine_id, r2.snapshot_id)?
+            assert root2.body.segments.len() == root.body.segments.len()
+            assert root2.body.segments[0u64].key == root.body.segments[0u64].key
+            // Restore from the verified root streams segments one at a time.
+            let verified = donor.restore.fetch_verified_snapshot_root(m, r.snapshot_id)?
+            let to = t.join("restore")?
+            let rr = donor.restore.restore_snapshot(data, verified, ident.ed25519_pub, donor.restore.RestoreOptions {
+                target: to.clone()
+                only_prefix: "batch/f2099.txt"
+            })?
+            assert rr.files == 1u64
+            assert read_text(std.path.join(to, "batch/f2099.txt"))? == "payload 2099"
+        }
+    }
+}
+
+test "legacy inline-entry snapshot signatures still verify" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-legacy-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.Fs.make_dir_all(bucket.clone())?
+        let ident = donor.identity.create(data.clone(), "legacy")?
+        let old = LegacySnapshotBody {
+            machine_id: ident.machine_id.clone()
+            info: donor.model.SnapshotInfo { id: "s_legacy" }
+        }
+        let sig = donor.identity.sign(ident, std.json.encode(old))?
+        let signed = LegacySignedSnapshot { body: old, signature: sig }
+        let path = std.path.join(bucket.clone(), donor.manifest.snapshot_key("", ident.machine_id.clone(), "s_legacy"))
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "") catch { _ => {} }
+        std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(signed)))?
+        provide { donor.store.Dir(bucket.clone()) } {
+            let loaded = donor.manifest.get_snapshot("", ident.machine_id, "s_legacy")?
+            assert loaded.body.entries.len() == 0u64 && loaded.body.segments.len() == 0u64
+            assert donor.manifest.snapshot_signature_ok(loaded, ident.ed25519_pub)
+        }
+    }
+}
+
+test "streaming backup reads files larger than the stream block" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-stream-file")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let src = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(src.clone())?
+        let ident = donor.identity.create(data.clone(), "stream")?
+        let cfg = base_cfg(ident.clone(), src.clone())
+        cfg.destination = donor.model.Destination { name: "bucket", kind: .LocalFolder, prefix: bucket.clone() }
+        cfg.backup = donor.model.BackupOptions {
+            chunking: .Fixed
+            fixed_chunk_size: 65_536u64
+            compression: .Zstd
+        }
+        let original = Vec.with_capacity<u8>(2_400_000u64)
+        for i in 0..2_400_000u64 {
+            original.push(((i * 31u64 + i / 997u64) % 251u64).to_u8())
+        }
+        write_bytes(std.path.join(src.clone(), "large.bin"), original)?
+        provide { donor.store.Dir(bucket.clone()) } {
+            let r = donor.backup.run_backup(data.clone(), cfg.clone(), ident.clone(), "stream")?
+            assert r.files == 1u64 && r.total_bytes == 2_400_000u64
+            let m = donor.manifest.get_manifest("", ident.machine_id)?
+            let snap = donor.restore.fetch_verified_snapshot_root(m, r.snapshot_id)?
+            let to = t.join("restore")?
+            let rr = donor.restore.restore_snapshot(data, snap, ident.ed25519_pub, donor.restore.RestoreOptions { target: to.clone() })?
+            assert rr.files == 1u64
+            let restored = std.sys.Fs.read(std.path.join(to, "large.bin"))?
+            assert restored.len() == original.len() && restored == original
         }
     }
 }

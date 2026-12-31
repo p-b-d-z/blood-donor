@@ -2,7 +2,7 @@
 namespace donor.ui_app
 
 @derive(Copy, Eq)
-pub enum FolderTarget { Source, Destination, RestoreTarget }
+pub enum FolderTarget { Source, Destination, RestoreTarget, SyncAlternate }
 
 @derive(Copy, Eq)
 pub enum BrowseMode { SyncPath, Folder, ExcludeFolder, ExcludeFile }
@@ -36,6 +36,8 @@ pub enum Msg {
     PreviewDrill(str),
     ModePick(u64),
     BackupSourceToggle,
+    SyncPlacementPick(u64),
+    SyncAltPath(str),
     DestKind(u64),
     DestField(u64, str),
     CredField(u64, ui.FieldChange),
@@ -45,6 +47,7 @@ pub enum Msg {
     BackupNow,
     TrayBackupNow,
     BackupTick,
+    BackupRetry(u64),
     FluidTick,
     RefreshSnapshots,
     StartupRefresh,
@@ -333,6 +336,7 @@ pub struct App {
     pub f_name: str = ""
     pub f_target: str = ""
     pub f_only: str = ""
+    pub f_sync_alt: str = ""
     // automation / daemon
     pub daemon_status: donor.daemon.DaemonStatus = donor.daemon.DaemonStatus {}
     pub daemon_live: bool = false
@@ -362,7 +366,14 @@ pub struct App {
     pub backup_report: Option<donor.backup.BackupReport> = .None
     pub backup_live: BackupLive = BackupLive {}
     pub pending_bytes: u64 = 0
+    /// Source bytes covered by the last completed snapshot (source size minus pending bytes).
+    pub protected_bytes: u64 = 0
+    /// Destination bytes used (reported diagnostics; not the protected source total).
     pub cloud_bytes: u64 = 0
+    /// Persistent failure message from the most recent backup run, cleared on the next run.
+    pub backup_error: str = ""
+    /// Bumped whenever dashboard data changes so in-flight background refreshes are ignored.
+    pub dashboard_epoch: u64 = 0
     /// True once existing bytes/pending sizes were computed for the current config.
     pub backup_sizes_fresh: bool = false
     /// True while the background startup refresh is still collecting dashboard data.
@@ -413,6 +424,9 @@ pub struct Runtime {
     pub refresh_result_path: str = ""
     pub refresh_token: u64 = 0
     pub refresh_cfg: str = ""
+    pub refresh_epoch: u64 = 0
+    pub backup_retries: u64 = 0
+    pub backup_retry_seq: u64 = 0
 }
 
 // ── small helpers ────────────────────────────────────────────────────────────
@@ -442,6 +456,58 @@ pub fn mode_of_ix(ix: u64) -> donor.model.MachineMode {
         1 => .Sync,
         2 => .Restore,
         _ => .Backup,
+    }
+}
+
+// Canonical wizard step ids. Conditional steps are skipped based on the machine's purpose.
+pub const WIZ_PURPOSE: u64 = 0u64
+pub const WIZ_SOURCES: u64 = 1u64
+pub const WIZ_EXCLUSIONS: u64 = 2u64
+pub const WIZ_PREVIEW: u64 = 3u64
+pub const WIZ_DESTINATION: u64 = 4u64
+
+pub fn wizard_step_label(step: u64) -> str {
+    match step {
+        WIZ_PURPOSE => "Purpose",
+        WIZ_SOURCES => "Sources",
+        WIZ_EXCLUSIONS => "Exclusions",
+        WIZ_PREVIEW => "Preview",
+        _ => "Destination",
+    }
+}
+
+/// Steps shown for this machine, after its purpose decides which setup gates apply.
+/// Backup and sync-with-backup configure sources, exclusions and preview. Sync-only, and
+/// receive-only restore, only configure where the data/snapshots are stored.
+pub fn wizard_steps(cfg: donor.model.MachineConfig) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(5u64)
+    out.push(WIZ_PURPOSE)
+    if donor.model.does_backups(cfg) {
+        out.push(WIZ_SOURCES)
+        out.push(WIZ_EXCLUSIONS)
+        out.push(WIZ_PREVIEW)
+    }
+    out.push(WIZ_DESTINATION)
+    out
+}
+
+pub fn wizard_step_index(cfg: donor.model.MachineConfig, step: u64) -> Option<u64> {
+    let steps = wizard_steps(cfg)
+    for i in 0..steps.len() {
+        if steps[i] == step {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn wizard_is_last_step(cfg: donor.model.MachineConfig, step: u64) -> bool {
+    wizard_step_index(cfg, step) is .Some(i) && i + 1u64 == wizard_steps(cfg).len()
+}
+
+fn normalize_wizard_step(mut app: App) {
+    if app.page == .Wizard && wizard_step_index(app.cfg, app.wizard_step) is .None {
+        app.wizard_step = WIZ_PURPOSE
     }
 }
 
@@ -537,10 +603,12 @@ fn load_dest_fields(mut app: App) {
     app.f_role = d.role_arn.clone()
     app.f_external = d.external_id.clone()
     app.f_prefix = d.prefix.clone()
+    app.f_sync_alt = app.cfg.sync.alternate_path.clone()
 }
 
 const NOTICE_TOAST_DELAY_MS: i64 = 5000i64
 const STARTUP_REFRESH_POLL_MS: i64 = 75i64
+const BACKUP_MAX_AUTO_RETRIES: u64 = 3u64
 
 fn set_notice(mut app: App, kind: u8, text: str) {
     app.notice = text.clone()
@@ -778,8 +846,8 @@ fn fluid_needs_tick(app: App) -> bool {
     if !app.fluid_levels_ready {
         return true
     }
-    let (cloud_now, pending_now) = live_data_bytes(app.cloud_bytes, app.pending_bytes, app.backup_live)
-    let (protected, pending) = data_share(cloud_now, pending_now)
+    let (protected_now, pending_now) = live_data_bytes(app.protected_bytes, app.pending_bytes, app.backup_live)
+    let (protected, pending) = data_share(protected_now, pending_now)
     (app.fluid_cloud_level - protected).abs() > 0.0005 || (app.fluid_pending_level - pending).abs() > 0.0005
 }
 
@@ -982,24 +1050,27 @@ fn refresh_backup_sizes(mut app: App) needs { std.os.Libc, std.sys.Host, std.sys
     let st = donor.state.load(app.data_dir, app.cfg.machine_id)
     let scan = donor.scan.scan(app.cfg, app.data_dir, 0)
     app.pending_bytes = donor.backup.pending_bytes_for_state(st, scan.files.view_of())
+    let source_bytes = scan.stats.bytes
+    app.protected_bytes = if source_bytes > app.pending_bytes { source_bytes - app.pending_bytes } else { 0u64 }
     apply_conflict_view(mut app, st)
     app.sync_conflicts_fresh = true
     app.sync_scan_files = scan.files
     app.sync_scan_fresh = true
     app.sync_rows_fresh = false
-    let (ok, bytes, _msg) = donor.dispatch.destination_used_bytes(app.data_dir.clone(), app.cfg.clone())
-    if ok {
-        app.cloud_bytes = bytes
-    }
     app.backup_sizes_fresh = true
     app.startup_refreshing = false
+    app.dashboard_epoch += 1
+    // Keep `cloud_bytes` as a legacy diagnostic field only; dashboard totals are source bytes and
+    // never require listing every chunk in the destination (minutes on large buckets).
     let cached = donor.refreshjob.StartupRefreshResult {
         snapshots_ok: true
         snapshots: app.snapshots.clone()
         pending_bytes: app.pending_bytes
-        cloud_ok: ok || app.cloud_bytes > 0u64
+        protected_bytes: app.protected_bytes
+        cloud_ok: false
         cloud_bytes: app.cloud_bytes
         conflict_keys: app.sync_conflict_keys.clone()
+        state_stamp: donor.state.stamp(app.data_dir.clone())
     }
     let _ = donor.refreshjob.save_cache(app.data_dir.clone(), app.cfg.clone(), cached)
 }
@@ -1007,6 +1078,7 @@ fn refresh_backup_sizes(mut app: App) needs { std.os.Libc, std.sys.Host, std.sys
 /// Invalidates cached backup totals after sources, exclusions or destination change.
 fn invalidate_backup_sizes(mut app: App) {
     app.backup_sizes_fresh = false
+    app.dashboard_epoch += 1
 }
 
 // ── sync path browser ────────────────────────────────────────────────────────
@@ -1194,6 +1266,7 @@ fn folder_start_dir(app: App, target: FolderTarget) -> str needs { std.sys.Env, 
         .Source => app.src_input.trim().clone(),
         .Destination => app.f_prefix.trim().clone(),
         .RestoreTarget => app.f_target.trim().clone(),
+        .SyncAlternate => app.f_sync_alt.trim().clone(),
     }
     let home = donor.util.home_dir()
     let picked = if raw.is_empty() { home.clone() } else { expand_folder_input(raw.clone()) }
@@ -1572,12 +1645,15 @@ fn enter_settings(mut app: App, section: SettingsSection) needs { std.os.Libc, s
 }
 
 fn apply_backup_outcome(mut app: App, outcome: donor.dispatch.BackupOutcome) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
+    app.dashboard_epoch += 1
     if !outcome.ok {
+        app.backup_error = outcome.message.clone()
         set_notice(mut app, 2, outcome.message)
         return
     }
     let rep = outcome.report
-    let lines = "Snapshot ${donor.util.short(rep.snapshot_id, 30)} · ${rep.files} files · ${donor.util.format_bytes(rep.total_bytes)} · ${rep.new_chunks} new chunks · ${rep.elapsed_ms} ms"
+    app.backup_error = ""
+    let lines = "Snapshot ${donor.util.short(rep.snapshot_id, 30)} · ${rep.files} files · ${donor.util.format_bytes(rep.total_bytes)} · ${rep.new_chunks} new chunks · ${donor.util.format_elapsed_ms(rep.elapsed_ms)}"
     app.backup_report = .Some(rep.clone())
     set_notice(mut app, 1, lines)
     refresh_snapshots(mut app)
@@ -1615,17 +1691,19 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         }
         .NavSettings(section) => enter_settings(mut app, section),
         .WizNext => {
-            if app.wizard_step < 3 {
-                app.wizard_step += 1
+            let steps = wizard_steps(app.cfg)
+            if wizard_step_index(app.cfg, app.wizard_step) is .Some(ix) && ix + 1u64 < steps.len() {
+                app.wizard_step = steps[ix + 1u64]
                 let _ = persist(mut app)
-                if app.wizard_step == 2 {
+                if app.wizard_step == WIZ_PREVIEW {
                     handle(mut app, .RunPreview)
                 }
             }
         }
         .WizBack => {
-            if app.wizard_step > 0 {
-                app.wizard_step -= 1
+            let steps = wizard_steps(app.cfg)
+            if wizard_step_index(app.cfg, app.wizard_step) is .Some(ix) && ix > 0u64 {
+                app.wizard_step = steps[ix - 1u64]
                 let _ = persist(mut app)
             }
         }
@@ -1730,6 +1808,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         },
         .ModePick(ix) => {
             donor.model.set_mode(mut app.cfg, mode_of_ix(ix))
+            normalize_wizard_step(mut app)
             let _ = persist(mut app)
             if app.cfg.onboarded {
                 set_notice(mut app, 1, "Mode updated: ${donor.ui_draw.mode_title(app.cfg)}")
@@ -1738,8 +1817,18 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         .BackupSourceToggle => {
             if app.cfg.mode == .Sync {
                 app.cfg.backup_source = !app.cfg.backup_source
+                normalize_wizard_step(mut app)
                 let _ = persist(mut app)
             }
+        }
+        .SyncPlacementPick(ix) => {
+            app.cfg.sync.placement = if ix == 1u64 { .Alternate } else { .Original }
+            let _ = persist(mut app)
+        }
+        .SyncAltPath(s) => {
+            app.f_sync_alt = s.clone()
+            app.cfg.sync.alternate_path = s.trim().clone()
+            let _ = persist(mut app)
         }
         .DestKind(ix) => {
             app.dest_kind_ix = ix
@@ -1785,11 +1874,42 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             }
         }
         .FinishSetup => {
-            if app.cfg.sources.len() == 0 {
-                app.wizard_step = 0
+            if donor.model.does_backups(app.cfg) && app.cfg.sources.len() == 0 {
+                app.wizard_step = WIZ_SOURCES
                 let _ = persist(mut app)
                 set_notice(mut app, 2, "Add at least one source folder")
                 return
+            }
+            let sync_only = app.cfg.mode == .Sync && !app.cfg.backup_source
+            if sync_only && app.cfg.sync.placement == .Alternate {
+                let raw = app.f_sync_alt.trim().clone()
+                if raw.is_empty() {
+                    set_notice(mut app, 2, "Enter the alternate sync folder path")
+                    return
+                }
+                let alt = std.path.normalize(expand_folder_input(raw.clone()))
+                if alt.is_empty() || alt == "." {
+                    set_notice(mut app, 2, "Enter the alternate sync folder path")
+                    return
+                }
+                std.sys.Fs.make_dir_all(alt.clone()) catch {
+                    std.sys.IoError { .. } => {
+                        set_notice(mut app, 2, "Cannot create the alternate sync folder")
+                        return
+                    }
+                }
+                app.cfg.sync.alternate_path = alt.clone()
+                app.f_sync_alt = alt.clone()
+                // Route the sync roots at the alternate location so pulled data lands there.
+                if app.cfg.sources.len() == 0u64 {
+                    let _ = donor.config.add_source(mut app.cfg, alt.clone())
+                } else if app.cfg.sources.len() == 1u64 {
+                    app.cfg.sources[0].path = alt.clone()
+                } else {
+                    for i in 0..app.cfg.sources.len() {
+                        app.cfg.sources[i].path = std.path.join(alt.clone(), app.cfg.sources[i].label.clone())
+                    }
+                }
             }
             let problem = validate_dest(app)
             if !problem.is_empty() {
@@ -1819,8 +1939,25 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             if !persist(mut app) {
                 return
             }
-            app.page = .Backup
-            app.page_ix = 0
+            match app.cfg.mode {
+                .Sync => {
+                    if app.cfg.backup_source {
+                        app.page = .Backup
+                        app.page_ix = 0
+                    } else {
+                        app.page = .Sync
+                        app.page_ix = 1
+                    }
+                },
+                .Restore => {
+                    app.page = .Restore
+                    app.page_ix = 2
+                },
+                _ => {
+                    app.page = .Backup
+                    app.page_ix = 0
+                },
+            }
             app.f_secret = ""
             app.f_pass = ""
             clear_secret_field(mut app.sec_secret)
@@ -1829,7 +1966,9 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
             set_notice(mut app, 1, "Setup complete · ${app.cfg.machine_id}")
             invalidate_sync_rows(mut app)
             refresh_snapshots(mut app)
-            refresh_backup_sizes(mut app)
+            if app.page == .Backup {
+                refresh_backup_sizes(mut app)
+            }
         }
         // Synchronous fallback for direct callers/tests; the window loop intercepts this in
         // `runtime_handle` and runs it on a worker thread with live progress.
@@ -1839,6 +1978,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
         }
         .TrayBackupNow => handle(mut app, .BackupNow),
         .BackupTick => {}
+        .BackupRetry(_) => {}
         .FluidTick => {}
         .RefreshSnapshots => {
             refresh_snapshots(mut app)
@@ -1861,7 +2001,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 set_notice(mut app, 2, msg)
                 return
             }
-            let text = "Sync done · pushed ${rep.pushed} · pulled ${rep.pulled} · conflicts ${rep.conflicts} · ${rep.elapsed_ms} ms"
+            let text = "Sync done · pushed ${rep.pushed} · pulled ${rep.pulled} · conflicts ${rep.conflicts} · ${donor.util.format_elapsed_ms(rep.elapsed_ms)}"
             app.sync_report = .Some(rep.clone())
             var_to_notice(mut app, rep, text)
             refresh_snapshots(mut app)
@@ -1971,6 +2111,11 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                         save_dest_draft(mut app)
                     }
                     .RestoreTarget => app.f_target = chosen,
+                    .SyncAlternate => {
+                        app.f_sync_alt = chosen.clone()
+                        app.cfg.sync.alternate_path = chosen
+                        let _ = persist(mut app)
+                    }
                 }
             }
         }
@@ -2066,7 +2211,7 @@ pub fn handle(mut app: App, move message: Msg) needs { std.os.Libc, std.sys.Host
                 set_notice(mut app, 2, msg)
                 return
             }
-            let text = "Restored ${rep.files} files (${donor.util.format_bytes(rep.bytes)}) to ${app.f_target.trim()} · ${rep.elapsed_ms} ms"
+            let text = "Restored ${rep.files} files (${donor.util.format_bytes(rep.bytes)}) to ${app.f_target.trim()} · ${donor.util.format_elapsed_ms(rep.elapsed_ms)}"
             app.restore_report = .Some(rep.clone())
             set_notice(mut app, 1, text)
         }
@@ -2492,11 +2637,13 @@ pub fn backup_progress_fraction(live: BackupLive) -> f32 {
     }
 }
 
-/// Bytes transferred so far during a live backup: protected gains what pending loses, keeping
-/// the two tanks' total constant while the worker runs.
-pub fn live_data_bytes(cloud_bytes: u64, pending_bytes: u64, live: BackupLive) -> (u64, u64) {
+/// Bytes covered so far during a live backup: protected gains what pending loses, keeping the
+/// two tanks' source-byte total constant while the worker runs. The baseline `protected_bytes`
+/// is source data covered by the last completed snapshot (never destination object bytes, which
+/// include deduplicated/compressed chunks and unreferenced uploads from failed runs).
+pub fn live_data_bytes(protected_bytes: u64, pending_bytes: u64, live: BackupLive) -> (u64, u64) {
     if !live.running || pending_bytes == 0u64 {
-        return (cloud_bytes, pending_bytes)
+        return (protected_bytes, pending_bytes)
     }
     let moved = if live.phase >= donor.backup.PROGRESS_FINALIZE {
         pending_bytes
@@ -2505,7 +2652,7 @@ pub fn live_data_bytes(cloud_bytes: u64, pending_bytes: u64, live: BackupLive) -
     } else {
         0u64
     }
-    (std.u64.saturating_add(cloud_bytes, moved), pending_bytes - moved)
+    (std.u64.saturating_add(protected_bytes, moved), pending_bytes - moved)
 }
 
 /// Share of known data that is protected vs still pending, as two complementary `[0, 1]` tank
@@ -2528,6 +2675,24 @@ fn fluid_approach(current: f32, target: f32, k: f32) -> f32 {
         return target
     }
     current + delta * k
+}
+
+/// Drops UI bookkeeping for an in-flight startup refresh; its result file is ignored and a
+/// later state/text refresh must be started explicitly.
+fn cancel_startup_refresh(mut rt: Runtime) {
+    rt.refresh_pid = 0u32
+    rt.refresh_result_path = ""
+    rt.refresh_token = 0u64
+    rt.refresh_cfg = ""
+    rt.refresh_epoch = 0u64
+    rt.app.startup_refreshing = false
+}
+
+/// Called when a backup worker is attached/started: any older dashboard refresh is stale.
+fn note_backup_started(mut rt: Runtime) {
+    rt.app.dashboard_epoch += 1
+    rt.app.backup_error = ""
+    cancel_startup_refresh(mut rt)
 }
 
 /// Reattaches to a detached worker already backing up this data directory (for example after
@@ -2553,6 +2718,7 @@ fn adopt_existing_backup(mut rt: Runtime) -> bool needs {
     if !rt.backup_control_path.is_empty() {
         rt.app.backup_live.paused = donor.jobfile.read_paused(rt.backup_control_path.clone())
     }
+    note_backup_started(mut rt)
     true
 }
 
@@ -2630,6 +2796,7 @@ fn start_backup_job(mut rt: Runtime) -> bool needs {
                 started_ns: std.sys.Clock.now()
             })
             rt.app.backup_live = BackupLive { running: true }
+            note_backup_started(mut rt)
             true
         },
         .Err(err) => {
@@ -2670,8 +2837,13 @@ fn worker_alive(pid: u32) -> bool needs { std.sys.Process, std.sys.Fs } {
     !(state == 'Z' || state == 'X')
 }
 
+/// Transient destination failures worth retrying automatically without user action.
+fn backup_failure_is_transient(message: str) -> bool {
+    message.contains("network error") || message.contains("server error") || message.contains("unexpected response")
+}
+
 /// Polls the background backup worker once. Returns `true` while it is still running.
-fn poll_backup_job(mut rt: Runtime) -> bool needs {
+fn poll_backup_job(mut rt: Runtime, mut cmds: ui.Cmds<Msg>) -> bool needs {
     std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Env, std.sys.Process,
     std.tasks.Tasks, http.HostLookup, tls.Tls
 } {
@@ -2693,12 +2865,31 @@ fn poll_backup_job(mut rt: Runtime) -> bool needs {
             report: donor.jobfile.report_from_result(res)
             message: res.message.clone()
         }
+        let failed = !res.ok
+        let failure_message = res.message.clone()
         rt.app.backup_live = BackupLive {}
         rt.backup_pid = 0
         rt.backup_progress_path = ""
         rt.backup_result_path = ""
         rt.backup_control_path = ""
+        cancel_startup_refresh(mut rt)
         apply_backup_outcome(mut rt.app, outcome)
+        if !failed {
+            rt.backup_retries = 0
+        } else if backup_failure_is_transient(failure_message.clone()) && rt.backup_retries < BACKUP_MAX_AUTO_RETRIES {
+            let delay_ms: i64 = match rt.backup_retries {
+                0u64 => 5_000i64,
+                1u64 => 15_000i64,
+                _ => 30_000i64,
+            }
+            rt.backup_retries += 1u64
+            let retry_label = "Backup failed: $failure_message · retrying automatically (${rt.backup_retries}/$BACKUP_MAX_AUTO_RETRIES)"
+            rt.app.backup_error = retry_label.clone()
+            set_notice(mut rt.app, 2, retry_label)
+            rt.backup_retry_seq += 1u64
+            let seq = rt.backup_retry_seq
+            cmds.after(std.time.millis(delay_ms), Msg.BackupRetry(seq))
+        }
         return false
     }
     if !worker_alive(rt.backup_pid) {
@@ -2707,6 +2898,9 @@ fn poll_backup_job(mut rt: Runtime) -> bool needs {
         rt.backup_progress_path = ""
         rt.backup_result_path = ""
         rt.backup_control_path = ""
+        rt.app.backup_error = "Backup worker stopped without a result".clone()
+        rt.app.dashboard_epoch += 1
+        cancel_startup_refresh(mut rt)
         set_notice(mut rt.app, 2, "Backup worker stopped without a result")
         return false
     }
@@ -2730,6 +2924,8 @@ pub fn runtime_handle(mut rt: Runtime, move message: Msg, mut cmds: ui.Cmds<Msg>
                 rt.app.backup_live.paused = next_paused
                 return
             }
+            rt.backup_retries = 0u64
+            rt.backup_retry_seq += 1u64
             if adopt_existing_backup(mut rt) {
                 cmds.after(std.time.millis(100), Msg.BackupTick)
                 return
@@ -2742,6 +2938,8 @@ pub fn runtime_handle(mut rt: Runtime, move message: Msg, mut cmds: ui.Cmds<Msg>
             if rt.backup_pid != 0 {
                 return
             }
+            rt.backup_retries = 0u64
+            rt.backup_retry_seq += 1u64
             if adopt_existing_backup(mut rt) {
                 cmds.after(std.time.millis(100), Msg.BackupTick)
                 return
@@ -2751,14 +2949,22 @@ pub fn runtime_handle(mut rt: Runtime, move message: Msg, mut cmds: ui.Cmds<Msg>
             }
         },
         .BackupTick => {
-            if poll_backup_job(mut rt) {
+            if poll_backup_job(mut rt, mut cmds) {
+                cmds.after(std.time.millis(100), Msg.BackupTick)
+            }
+        },
+        .BackupRetry(seq) => {
+            if seq != rt.backup_retry_seq || rt.backup_pid != 0 || rt.app.backup_live.running {
+                return
+            }
+            if start_backup_job(mut rt) {
                 cmds.after(std.time.millis(100), Msg.BackupTick)
             }
         },
         .FluidTick => {
             rt.app.fluid_tick_armed = false
-            let (cloud_now, pending_now) = live_data_bytes(rt.app.cloud_bytes, rt.app.pending_bytes, rt.app.backup_live)
-            let (protected, pending) = data_share(cloud_now, pending_now)
+            let (protected_now, pending_now) = live_data_bytes(rt.app.protected_bytes, rt.app.pending_bytes, rt.app.backup_live)
+            let (protected, pending) = data_share(protected_now, pending_now)
             if !rt.app.fluid_levels_ready {
                 rt.app.fluid_cloud_level = protected
                 rt.app.fluid_pending_level = pending
@@ -2773,15 +2979,22 @@ pub fn runtime_handle(mut rt: Runtime, move message: Msg, mut cmds: ui.Cmds<Msg>
             if resume_interrupted_backup(mut rt) {
                 cmds.after(std.time.millis(100), Msg.BackupTick)
             }
+            let backup_active = rt.app.backup_live.running || rt.backup_pid != 0
             let cached = donor.refreshjob.read_cache(rt.app.data_dir.clone(), rt.app.cfg.clone())
             if cached is .Some(res) {
                 if !rt.app.backup_sizes_fresh {
                     apply_startup_refresh(mut rt.app, res.clone())
                 }
-                if donor.refreshjob.cache_is_fresh(res, std.sys.Clock.wall().ns) {
-                    // Cached sizes/snapshots are still fresh; avoid a redundant scan and listing.
+                if backup_active || donor.refreshjob.cache_is_fresh(res, std.sys.Clock.wall().ns) {
+                    // Cached sizes/snapshots are still fresh (or a backup is already running);
+                    // avoid a redundant/racing scan and listing.
                     return
                 }
+            }
+            if backup_active {
+                // Do not race a running backup with a refresh computed from pre-backup state;
+                // apply_backup_outcome refreshes the dashboard when the worker finishes.
+                return
             }
             if start_startup_refresh(mut rt) {
                 cmds.after(std.time.millis(STARTUP_REFRESH_POLL_MS), Msg.StartupRefreshTick)
@@ -2980,7 +3193,6 @@ pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.P
         }
     } else {
         app.page = .Wizard
-        app.wizard_step = if app.cfg.wizard_step > 3u64 { 3u64 } else { app.cfg.wizard_step }
         // On a first run, start the wizard with the home directory as a suggested source.
         if first_run {
             let home = donor.util.home_dir()
@@ -2988,7 +3200,16 @@ pub fn init_app_at(dir: str) -> App needs { std.os.Libc, std.sys.Host, std.sys.P
                 let _ = donor.config.add_source(mut app.cfg, home)
             }
         }
-        if app.wizard_step == 2u64 {
+        let saved_step = app.cfg.wizard_step
+        if wizard_step_index(app.cfg, saved_step) is .Some(_) {
+            app.wizard_step = saved_step
+        } else if saved_step > WIZ_PURPOSE {
+            // A saved step from the old backup-first wizard maps to the destination gate.
+            app.wizard_step = WIZ_DESTINATION
+        } else {
+            app.wizard_step = WIZ_PURPOSE
+        }
+        if app.wizard_step == WIZ_PREVIEW {
             compute_preview(mut app)
         }
     }
@@ -3039,6 +3260,7 @@ pub fn start_startup_refresh(mut rt: Runtime) -> bool needs {
             rt.refresh_result_path = result_path.clone()
             rt.refresh_token = token
             rt.refresh_cfg = std.json.encode(rt.app.cfg)
+            rt.refresh_epoch = rt.app.dashboard_epoch
             rt.app.startup_refreshing = true
             true
         },
@@ -3057,6 +3279,7 @@ fn apply_startup_refresh(mut app: App, res: donor.refreshjob.StartupRefreshResul
         set_notice(mut app, 2, res.snapshots_message)
     }
     app.pending_bytes = res.pending_bytes
+    app.protected_bytes = res.protected_bytes
     if res.cloud_ok {
         app.cloud_bytes = res.cloud_bytes
     }
@@ -3077,15 +3300,22 @@ fn poll_startup_refresh(mut rt: Runtime) -> bool needs {
     std.tasks.Tasks, http.HostLookup, tls.Tls
 } {
     if rt.refresh_result_path.is_empty() {
+        rt.app.startup_refreshing = false
         return false
     }
     if donor.refreshjob.read(rt.refresh_result_path.clone()) is .Some(res) {
         if res.token == rt.refresh_token {
+            let stamp_ok = res.state_stamp.is_empty() || res.state_stamp == donor.state.stamp(rt.app.data_dir.clone())
             let still_same = std.json.encode(rt.app.cfg) == rt.refresh_cfg
+                && rt.app.dashboard_epoch == rt.refresh_epoch
+                && stamp_ok
+                && rt.backup_pid == 0u32
+                && !rt.app.backup_live.running
             rt.refresh_pid = 0u32
             rt.refresh_result_path = ""
             rt.refresh_token = 0u64
             rt.refresh_cfg = ""
+            rt.refresh_epoch = 0u64
             rt.app.startup_refreshing = false
             if still_same {
                 apply_startup_refresh(mut rt.app, res)
@@ -3100,6 +3330,7 @@ fn poll_startup_refresh(mut rt: Runtime) -> bool needs {
     rt.refresh_result_path = ""
     rt.refresh_token = 0u64
     rt.refresh_cfg = ""
+    rt.refresh_epoch = 0u64
     rt.app.startup_refreshing = false
     set_notice(mut rt.app, 2, "Background refresh stopped before reporting (use refresh to retry)")
     false

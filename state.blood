@@ -75,6 +75,15 @@ pub fn state_path(dir: str) -> str {
     std.path.join(dir, "state.json")
 }
 
+/// Cheap identity of the persisted state file (`state.json`). Dashboard refresh results and
+/// cached sizes are stamped with this so a worker that ran before a backup/sync state change
+/// cannot overwrite fresher values.
+pub fn stamp(dir: str) -> str needs { std.sys.Fs } {
+    let path = state_path(dir)
+    let st = std.sys.Fs.stat(path) catch { _ => return "none" }
+    "${st.modified.ns}:${st.len}"
+}
+
 /// Loads state; a missing or unreadable file starts fresh, and a changed machine id resets it.
 pub fn load(dir: str, machine_id: str) -> MachineState needs { std.sys.Fs } {
     let empty = MachineState { machine_id: machine_id.clone() }

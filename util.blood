@@ -172,6 +172,15 @@ pub fn format_duration(seconds: u64) -> str {
     "${secs}s"
 }
 
+/// Human elapsed time from milliseconds: keeps milliseconds for sub-second runs and uses the
+/// same `1m 39s` style as `format_duration` once a run reaches a full second.
+pub fn format_elapsed_ms(ms: u64) -> str {
+    if ms < 1_000u64 {
+        return "${ms} ms"
+    }
+    format_duration(ms / 1_000u64)
+}
+
 /// First `n` bytes of `s` (for hashes and machine ids; `s` is ASCII).
 pub fn short(s: str, n: u64) -> str {
     if s.len() <= n {

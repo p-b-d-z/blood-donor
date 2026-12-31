@@ -2,7 +2,7 @@
 /// used bytes and conflict keys in a `donor-cli` worker so the window can paint immediately.
 namespace donor.refreshjob
 
-pub const RESULT_VERSION: u64 = 1
+pub const RESULT_VERSION: u64 = 2
 pub const RESULT_LEAF: str = "startup-refresh.json"
 pub const CACHE_LEAF: str = "dashboard-cache.json"
 /// How long a cached dashboard result is reused without spawning a fresh startup refresh.
@@ -16,12 +16,16 @@ pub struct StartupRefreshResult {
     pub snapshots_message: str = ""
     pub snapshots: Vec<donor.dispatch.MachineEntry> = []
     pub pending_bytes: u64 = 0
+    /// Source bytes covered by the last completed snapshot (source size minus pending bytes).
+    pub protected_bytes: u64 = 0
     pub cloud_ok: bool = false
     pub cloud_bytes: u64 = 0
     pub conflict_keys: Vec<str> = []
     /// JSON of the config this result was computed for, so cached values are not reused after
     /// sources, exclusions, destination or mode change.
     pub config_key: str = ""
+    /// `donor.state.stamp(dir)` when computation started; stale workers are ignored.
+    pub state_stamp: str = ""
     pub computed_at: i64 = 0
 }
 
@@ -41,6 +45,13 @@ pub fn config_key(cfg: donor.model.MachineConfig) -> str {
 /// the next startup, so painting the dashboard does not require a scan or destination listing.
 pub fn save_cache(dir: str, cfg: donor.model.MachineConfig, res: StartupRefreshResult) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let cached = res.clone()
+    let current_stamp = donor.state.stamp(dir.clone())
+    if cached.state_stamp.is_empty() {
+        cached.state_stamp = current_stamp.clone()
+    }
+    if cached.state_stamp != current_stamp {
+        return false
+    }
     cached.config_key = config_key(cfg)
     if cached.computed_at <= 0i64 {
         cached.computed_at = std.sys.Clock.wall().ns
@@ -50,10 +61,18 @@ pub fn save_cache(dir: str, cfg: donor.model.MachineConfig, res: StartupRefreshR
     true
 }
 
-/// Loads cached dashboard data only when it was computed for the current config.
+/// Loads cached dashboard data only when it was computed for the current config. Version 1
+/// caches (from before protected source bytes were tracked) are migrated in place so an upgrade
+/// never throws away the cached pending/cloud/snapshot values and shows a blank loading screen.
 fn read_file(path: str) -> Option<StartupRefreshResult> needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) catch { _ => return .None }
     let r = std.json.decode<StartupRefreshResult>(text) ?? return .None
+    if r.version == 1u64 {
+        r.version = RESULT_VERSION
+        r.protected_bytes = 0u64
+        r.state_stamp = ""
+        return .Some(r)
+    }
     if r.version != RESULT_VERSION {
         return .None
     }
@@ -62,8 +81,9 @@ fn read_file(path: str) -> Option<StartupRefreshResult> needs { std.sys.Fs } {
 
 pub fn read_cache(dir: str, cfg: donor.model.MachineConfig) -> Option<StartupRefreshResult> needs { std.sys.Fs } {
     let want = config_key(cfg)
+    let stamp = donor.state.stamp(dir.clone())
     if read_file(cache_path(dir.clone())) is .Some(r) {
-        if r.config_key == want {
+        if r.config_key == want && (r.state_stamp.is_empty() || r.state_stamp == stamp) {
             return .Some(r)
         }
         return .None
@@ -71,7 +91,7 @@ pub fn read_cache(dir: str, cfg: donor.model.MachineConfig) -> Option<StartupRef
     // Also accept a legacy/manual result file when it carries no config key; real computed
     // results are stored in the dashboard cache with a key and validated above.
     if read_file(result_path(dir)) is .Some(r) {
-        if r.config_key.is_empty() {
+        if r.config_key.is_empty() && (r.state_stamp.is_empty() || r.state_stamp == stamp) {
             return .Some(r)
         }
     }
@@ -103,7 +123,8 @@ pub fn compute(
 ) -> StartupRefreshResult needs {
     std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.HostLookup, tls.Tls
 } {
-    let res = StartupRefreshResult { token }
+    let state_stamp = donor.state.stamp(dir.clone())
+    let res = StartupRefreshResult { token, state_stamp: state_stamp.clone() }
     let (snap_ok, entries, msg) = donor.dispatch.machines(dir.clone(), cfg.clone(), ident)
     res.snapshots_ok = snap_ok
     res.snapshots_message = msg
@@ -113,17 +134,20 @@ pub fn compute(
     let st = donor.state.load(dir.clone(), cfg.machine_id.clone())
     let scan = donor.scan.scan(cfg.clone(), dir.clone(), 0)
     res.pending_bytes = donor.backup.pending_bytes_for_state(st, scan.files.view_of())
+    let source_bytes = scan.stats.bytes
+    res.protected_bytes = if source_bytes > res.pending_bytes { source_bytes - res.pending_bytes } else { 0u64 }
     for c in st.conflicts {
         res.conflict_keys.push(c.key.clone())
     }
-    let (cloud_ok, cloud_bytes, _) = donor.dispatch.destination_used_bytes(dir.clone(), cfg.clone())
-    res.cloud_ok = cloud_ok
-    if cloud_ok {
-        res.cloud_bytes = cloud_bytes
-    }
+    // Protected/pending are source-byte totals now; listing every object in the destination just
+    // to fill the diagnostic cloud_bytes field made startup refresh take minutes on real buckets.
     res.computed_at = std.sys.Clock.wall().ns
     res.config_key = config_key(cfg.clone())
-    let _ = save_cache(dir, cfg, res.clone())
+    // Only persist when no state mutation raced this computation; the UI this result is written
+    // for is still stamped and revalidated before it is applied.
+    if donor.state.stamp(dir.clone()) == state_stamp {
+        let _ = save_cache(dir, cfg, res.clone())
+    }
     res
 }
 
@@ -133,10 +157,5 @@ pub fn write(path: str, r: StartupRefreshResult) -> bool needs { std.sys.Fs } {
 }
 
 pub fn read(path: str) -> Option<StartupRefreshResult> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
-    let r = std.json.decode<StartupRefreshResult>(text) ?? return .None
-    if r.version != RESULT_VERSION {
-        return .None
-    }
-    .Some(r)
+    return read_file(path)
 }

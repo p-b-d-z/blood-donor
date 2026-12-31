@@ -163,3 +163,40 @@ test "chunk keys and masks" {
     assert donor.chunker.top_mask(4) == 0xF000000000000000
     assert donor.chunker.top_mask(0) == 0
 }
+
+test "streaming chunker matches in-memory boundaries with bounded buffers" {
+    let data = texty(1_200_000, 21)
+    let cdc_opts = donor.model.BackupOptions {
+        chunking: .FastCdc
+        cdc_min: 16_384
+        cdc_avg: 65_536
+        cdc_max: 262_144
+    }
+    let fixed_opts = donor.model.BackupOptions { chunking: .Fixed, fixed_chunk_size: 49_999 }
+    for opts in [cdc_opts, fixed_opts] {
+        let spans: Vec<donor.chunker.Span> = []
+        donor.chunker.chunk_with_options(data, opts, mut spans)
+        for block_size in [13u64, 4096u64, 200_000u64] {
+            let stream = donor.chunker.stream_chunker(opts)
+            let chunks: Vec<Vec<u8>> = []
+            let at: u64 = 0
+            while at < data.len() {
+                let end = if at + block_size < data.len() { at + block_size } else { data.len() }
+                let block: [u8] = data[at..end]
+                donor.chunker.StreamChunker.feed(mut stream, block, end == data.len(), mut chunks)
+                at = end
+            }
+            let flat = Vec.with_capacity<u8>(data.len())
+            let i: u64 = 0
+            for c in chunks {
+                if i < spans.len() {
+                    assert c.len() == spans[i].len
+                    assert c == data[spans[i].off..spans[i].off + spans[i].len]
+                }
+                flat.push_bytes(c)
+                i += 1
+            }
+            assert i == spans.len() && flat.len() == data.len()
+        }
+    }
+}

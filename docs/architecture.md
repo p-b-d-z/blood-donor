@@ -43,7 +43,7 @@ icons.blood         Renders Blood Icons SVG rows to RGBA8 with pkg/svg
 | `device.key` | ML-KEM-768 decapsulation key for this machine, hex (0600) |
 | `vault.json` | master-key envelopes + encrypted credentials blob (0600) |
 | `state.json` | scan cache (size+mtime -> hash/chunks), sync baselines, conflict records, last-run times |
-| `dashboard-cache.json` | last dashboard refresh keyed by the config JSON: protected/cloud bytes, pending bytes, conflicts and snapshots (invalidated by state changes) |
+| `dashboard-cache.json` | last dashboard refresh keyed by the config JSON and `state.json` stamp: protected source bytes, pending bytes, destination cloud bytes, conflicts and snapshots (invalidated by state changes) |
 | `backup-progress.txt` / `backup-result.txt` / `backup-control.txt` | live backup worker pid/phase/bytes, final result, and pause/resume flag; a non-DONE progress file without a result is auto-resumed on the next launch |
 | `daemon-status.json` | daemon pid/running, last/next backup and sync, watcher mode/dir count, errors/retries, sync fingerprints/pending settle, conflict count |
 | `.daemon.lock`, `.op.lock` | `flock` sentinels: singleton daemon and serialized mutating operations |
@@ -59,10 +59,11 @@ and state never end up in a snapshot.
 ## Object store layout (prefix is handled by the layer; keys are relative)
 
 ```
-machines/<machine_id>/manifest.json          signed ManifestBody, rewritten on each publish
-machines/<machine_id>/snapshots/<sid>.json   signed SnapshotBody with the full entry list
-chunks/<first two hex>/<blake3 hex>          self-describing chunk object
-sync/active.json                             signed promoted-dataset records (DesiredEntry)
+machines/<machine_id>/manifest.json                  signed ManifestBody, rewritten on each publish
+machines/<machine_id>/snapshots/<sid>.json           signed SnapshotBody root (v2 references segments)
+machines/<machine_id>/snapshot-segments/<blake3>     content-addressed compressed entry segment (v2)
+chunks/<first two hex>/<blake3 hex>                  self-describing chunk object
+sync/active.json                                     signed promoted-dataset records (DesiredEntry)
 ```
 
 The bucket is the hub for sync and off-site backup. A `LocalFolder` destination uses the same
@@ -79,7 +80,11 @@ can verify both the decoded length and the hash before writing.
 
 - `SnapshotBody` = machine id, `SnapshotInfo` stats, sources, every directory/file/symlink entry,
   and the exclusion rules in force. A file entry holds its ordered `ChunkRef`s and
-  `hash = BLAKE3(raw 32-byte chunk ids concatenated)`.
+  `hash = BLAKE3(raw 32-byte chunk ids concatenated)`. Version 2 snapshots flush entries into
+  immutable content-addressed segments (~2048 entries each, zstd-compressed) and sign a small
+  root listing segment keys/hashes; legacy v1 inline-entry snapshots remain readable and
+  verifiable. Restore streams segments one at a time, and file chunking reads bounded blocks
+  (1 MiB) through a streaming FastCDC state machine instead of loading whole files into memory.
 - `ManifestBody` = machine metadata, the newest 64 `SnapshotInfo` records, and the latest
   `SyncEntry` for every sync-enabled path (tombstones included).
 - Both are signed with the machine's Ed25519 key over the canonical JSON produced by
@@ -94,7 +99,10 @@ can verify both the decoded length and the hash before writing.
 | Restore | false | true | no | **no** | yes |
 
 `donor.model.can_publish` is false for Restore mode: the machine never uploads chunks and never
-writes a manifest. `does_backups` decides whether "Run backup now" is allowed.
+writes a manifest. `does_backups` decides whether "Run backup now" is allowed, and also gates the
+first-run wizard: Backup and Sync-with-backup configure sources, exclusions and preview; Sync-only
+and Restore skip straight from purpose to destination. Sync-only also records whether incoming
+data uses its original paths or an alternate local folder (`cfg.sync.placement`).
 
 ## Daemon and schedules
 
@@ -213,6 +221,8 @@ destination endpoint is loopback/cleartext, which is allowed only for local emul
 2. **Scan cache** (`state.blood`): files whose `(size, mtime_ns)` match the cached record reuse
    their chunk list and hash without reading the file. This makes a no-change backup take
    sub-millisecond CPU time.
+   Changed files are read in bounded 1 MiB blocks and chunked incrementally, so peak memory is
+   `O(read block + cdc_max)` rather than the file size.
 3. **Chunk + hash + compress**: changed files are read once, split with FastCDC (or fixed size),
    each chunk gets a BLAKE3 id; only chunks not already known in the destination cache (or queued
    in this run) are compressed and framed. On a fresh chunk cache the uploader lists the
@@ -319,8 +329,12 @@ while they run (see Limitations). The startup dashboard refresh is the exception
 `Msg.StartupRefresh` before the loop, the UI loads `dashboard-cache.json` (matched by config) so
 the first frame paints cached protected/pending sizes immediately, and reuses it without spawning
 a refresh while it is fresh (5 minutes). Otherwise it spawns a detached `donor-cli startup-refresh`
-worker, and a 75 ms UI timer polls its JSON result (`startup-refresh.json`, matched by token and
-by the current config). Backup/sync state changes invalidate the dashboard cache. `donor.refreshjob`
+worker, and a 75 ms UI timer polls its JSON result (`startup-refresh.json`, matched by token,
+current config, dashboard epoch and `state.json` stamp). Backup/sync state changes invalidate the
+dashboard cache and discard in-flight refresh results; a running backup also skips startup refresh
+so stale pre-backup numbers cannot overwrite live progress. Protected data is source bytes covered
+by the last completed snapshot (source total minus pending), not destination object bytes.
+`donor.refreshjob`
 owns the result schema, cache and computation shared by the worker and UI. A backup worker runs
 detached with progress files; closing the app leaves it running (and unpauses it), while the next
 launch auto-adopts a live worker or restarts an interrupted backup from its saved progress marker.

@@ -18,15 +18,97 @@ test "startup refresh computes dashboard data and round-trips through its result
         let res = donor.refreshjob.compute(data.clone(), cfg, ident, 7u64)
         assert res.token == 7u64
         assert res.snapshots_ok && res.snapshots.len() == 0u64
-        assert res.pending_bytes == 5u64
-        assert res.cloud_ok && res.cloud_bytes == 0u64
+        assert res.pending_bytes == 5u64 && res.protected_bytes == 0u64
+        assert !res.cloud_ok && res.cloud_bytes == 0u64
         let path = donor.refreshjob.result_path(data.clone())
         assert donor.refreshjob.write(path.clone(), res)
         let read = donor.refreshjob.read(path) ?? {
             assert false
             return
         }
-        assert read.token == 7u64 && read.pending_bytes == 5u64 && read.snapshots_ok && read.cloud_ok
+        assert read.token == 7u64 && read.pending_bytes == 5u64 && read.snapshots_ok && !read.cloud_ok
+    }
+}
+
+
+test "startup refresh reports protected source bytes after a completed backup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-refresh-protected")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Documents"))?
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.Fs.make_dir_all(bucket.clone())?
+        std.sys.Fs.write(std.path.join(home, "Documents/a.txt"), std.bytes.of_str("hello"))?
+        let ident = donor.identity.create(data.clone(), "ui")?
+        let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: "ui", onboarded: true }
+        let _ = donor.config.add_source(mut cfg, home.clone())
+        cfg.destination = donor.model.Destination { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
+        let before = donor.refreshjob.compute(data.clone(), cfg.clone(), ident.clone(), 1u64)
+        assert before.pending_bytes == 5u64 && before.protected_bytes == 0u64
+        let (ok, _, _) = donor.dispatch.backup(data.clone(), cfg.clone(), ident.clone())
+        assert ok
+        let after = donor.refreshjob.compute(data.clone(), cfg.clone(), ident.clone(), 2u64)
+        assert after.pending_bytes == 0u64 && after.protected_bytes == 5u64
+        assert after.snapshots_ok && after.snapshots.len() == 1u64
+        assert after.snapshots[0u64].snapshots.len() == 1u64
+    }
+}
+
+test "dashboard cache is rejected after persisted state changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-refresh-stamp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Documents"))?
+        std.sys.Fs.make_dir_all(data.clone())?
+        std.sys.Fs.make_dir_all(bucket.clone())?
+        std.sys.Fs.write(std.path.join(home, "Documents/a.txt"), std.bytes.of_str("hello"))?
+        let ident = donor.identity.create(data.clone(), "ui")?
+        let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: "ui", onboarded: true }
+        let _ = donor.config.add_source(mut cfg, home.clone())
+        cfg.destination = donor.model.Destination { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
+        let res = donor.refreshjob.compute(data.clone(), cfg.clone(), ident.clone(), 5u64)
+        assert donor.refreshjob.read_cache(data.clone(), cfg.clone()) is .Some(_)
+        let st = donor.state.MachineState { machine_id: ident.machine_id.clone(), seq: 1u64 }
+        assert donor.state.save(data.clone(), st)
+        assert donor.refreshjob.read_cache(data.clone(), cfg.clone()) is .None
+        // A stale snapshot result cannot recreate the cache after the state change.
+        assert !donor.refreshjob.save_cache(data.clone(), cfg.clone(), res)
+        assert donor.refreshjob.read_cache(data, cfg) is .None
+    }
+}
+
+test "legacy version 1 dashboard cache still paints cached values" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-refresh-legacy")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let ident = donor.identity.create(data.clone(), "legacy")?
+        let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: "legacy", onboarded: true }
+        donor.config.save(data.clone(), cfg.clone())?
+        let legacy = donor.refreshjob.StartupRefreshResult {
+            version: 1u64
+            pending_bytes: 123u64
+            cloud_ok: true
+            cloud_bytes: 456u64
+            config_key: donor.refreshjob.config_key(cfg.clone())
+        }
+        assert donor.refreshjob.write(donor.refreshjob.cache_path(data.clone()), legacy)
+        let cached = donor.refreshjob.read_cache(data.clone(), cfg.clone()) ?? {
+            assert false
+            return
+        }
+        assert cached.version == donor.refreshjob.RESULT_VERSION
+        assert cached.pending_bytes == 123u64 && cached.protected_bytes == 0u64
+        assert cached.cloud_ok && cached.cloud_bytes == 456u64
+        let app = donor.ui_app.init_app_at(data)
+        assert app.pending_bytes == 123u64 && app.backup_sizes_fresh
     }
 }
 
@@ -47,7 +129,7 @@ test "dashboard cache persists protected and pending sizes across launches" {
         cfg.destination = donor.model.Destination { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
         donor.config.save(data.clone(), cfg.clone())?
         let res = donor.refreshjob.compute(data.clone(), cfg.clone(), ident.clone(), 11u64)
-        assert res.pending_bytes == 5u64 && res.cloud_ok && res.cloud_bytes == 0u64
+        assert res.pending_bytes == 5u64 && !res.cloud_ok && res.cloud_bytes == 0u64
         assert donor.refreshjob.read_cache(data.clone(), cfg.clone()) is .Some(_)
         let app = donor.ui_app.init_app_at(data.clone())
         assert app.pending_bytes == 5u64 && app.backup_sizes_fresh && !app.startup_refreshing
@@ -210,5 +292,42 @@ test "runtime discards a background refresh result after the config changes" {
         assert rt.app.pending_bytes == 0u64 && rt.app.cloud_bytes == 0u64
         assert rt.app.snapshots.len() == 0u64 && !rt.app.backup_sizes_fresh && !rt.app.startup_refreshing
         assert rt.refresh_result_path.is_empty()
+    }
+}
+
+test "runtime discards a background refresh result after backup state advances" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-refresh-stale")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let cfg = donor.model.MachineConfig { machine_id: "m_epoch", name: "epoch", onboarded: true, mode: .Backup, backup_source: true }
+        let app = donor.ui_app.App { data_dir: data.clone(), cfg, ident: donor.model.Identity { machine_id: "m_epoch", name: "epoch" } }
+        let rt = donor.ui_app.Runtime { app, refresh_token: 77u64, refresh_result_path: donor.refreshjob.result_path(data.clone()), refresh_cfg: "x", refresh_epoch: 0u64 }
+        rt.app.startup_refreshing = true
+        rt.app.dashboard_epoch = 1u64
+        let res = donor.refreshjob.StartupRefreshResult { token: 77u64, snapshots_ok: true, pending_bytes: 999u64, protected_bytes: 0u64, cloud_ok: true, cloud_bytes: 888u64 }
+        assert donor.refreshjob.write(rt.refresh_result_path.clone(), res)
+        let cmds = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt, .StartupRefreshTick, mut cmds)
+        assert rt.app.pending_bytes == 0u64 && rt.app.protected_bytes == 0u64 && rt.app.cloud_bytes == 0u64
+        assert !rt.app.startup_refreshing && rt.refresh_result_path.is_empty()
+        assert cmds.is_empty()
+    }
+}
+
+test "runtime skips background refresh while a backup is already running" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-refresh-running")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let cfg = donor.model.MachineConfig { machine_id: "m_run", name: "run", onboarded: true, mode: .Backup, backup_source: true }
+        let app = donor.ui_app.App { data_dir: data.clone(), cfg, ident: donor.model.Identity { machine_id: "m_run", name: "run" } }
+        app.backup_live = donor.ui_app.BackupLive { running: true, phase: donor.backup.PROGRESS_BACKUP, total_bytes: 10u64 }
+        let rt = donor.ui_app.Runtime { app }
+        let cmds = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt, .StartupRefresh, mut cmds)
+        assert cmds.is_empty() && !rt.app.startup_refreshing
     }
 }

@@ -28,6 +28,25 @@ pub const PROGRESS_BACKUP: u64 = 1
 pub const PROGRESS_FINALIZE: u64 = 2
 pub const PROGRESS_DONE: u64 = 3
 
+/// Bounded file-read block for streaming chunking (memory is O(read block + cdc_max)).
+const STREAM_READ_BYTES: u64 = 1_048_576
+/// Entries per immutable snapshot segment; keeps metadata uploads small and bounded.
+const SNAPSHOT_SEGMENT_ENTRIES: u64 = 2048
+
+priv fn queue_snapshot_entry(
+    mut pending: Vec<donor.model.Entry>,
+    mut segments: Vec<donor.model.SnapshotSegment>,
+    machine_id: str,
+    move e: donor.model.Entry,
+) needs { donor.store.BlobStore } fails { donor.store.StoreError } {
+    pending.push(move e)
+    if pending.len() >= SNAPSHOT_SEGMENT_ENTRIES {
+        let batch = std.mem.take(mut pending)
+        let seg = donor.manifest.put_snapshot_segment("", machine_id.clone(), batch)?
+        segments.push(seg)
+    }
+}
+
 /// Live progress for a backup run, safe to read from the UI thread while the worker updates it.
 pub struct BackupProgress {
     pub phase: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
@@ -127,7 +146,8 @@ pub fn run_backup_with_progress(
     let processed_bytes: u64 = 0u64
     let files_done: u64 = 0u64
 
-    let entries: Vec<donor.model.Entry> = Vec.with_capacity(scan.files.len())
+    let pending_entries: Vec<donor.model.Entry> = Vec.with_capacity(SNAPSHOT_SEGMENT_ENTRIES)
+    let segments: Vec<donor.model.SnapshotSegment> = []
     let new_cache: Vec<donor.state.CachedFile> = Vec.with_capacity(scan.files.len())
     let spans: Vec<donor.chunker.Span> = []
     let stored: Vec<u8> = []
@@ -142,18 +162,18 @@ pub fn run_backup_with_progress(
         }
         match f.kind {
             .Dir => {
-                entries.push(donor.model.Entry {
+                queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id.clone(), move donor.model.Entry {
                     root: f.root.clone()
                     path: f.path.clone()
                     kind: .Dir
                     size: 0
                     mtime_ns: f.mtime_ns
                     mode: f.mode
-                })
+                })?
                 report.dirs += 1
             }
             .Symlink => {
-                entries.push(donor.model.Entry {
+                queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id.clone(), move donor.model.Entry {
                     root: f.root.clone()
                     path: f.path.clone()
                     kind: .Symlink
@@ -161,13 +181,13 @@ pub fn run_backup_with_progress(
                     mtime_ns: f.mtime_ns
                     mode: f.mode
                     target: f.target.clone()
-                })
+                })?
                 report.symlinks += 1
             }
             .File => {
                 // Empty files need neither a read nor a chunk.
                 if f.size == 0 {
-                    entries.push(donor.model.Entry {
+                    queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id.clone(), move donor.model.Entry {
                         root: f.root.clone()
                         path: f.path.clone()
                         kind: .File
@@ -175,7 +195,7 @@ pub fn run_backup_with_progress(
                         mtime_ns: f.mtime_ns
                         mode: f.mode
                         hash: empty_hash.clone()
-                    })
+                    })?
                     new_cache.push(donor.state.CachedFile {
                         root: f.root.clone()
                         path: f.path.clone()
@@ -192,7 +212,7 @@ pub fn run_backup_with_progress(
                 if cache_index.lookup("${f.root}/${f.path}") is .Some(ci) {
                     let c = st.files[ci]
                     if c.size == f.size && c.mtime_ns == f.mtime_ns && !c.hash.is_empty() {
-                        entries.push(donor.model.Entry {
+                        queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id.clone(), move donor.model.Entry {
                             root: f.root.clone()
                             path: f.path.clone()
                             kind: .File
@@ -201,7 +221,7 @@ pub fn run_backup_with_progress(
                             mode: f.mode
                             chunks: c.chunks.clone()
                             hash: c.hash.clone()
-                        })
+                        })?
                         new_cache.push(donor.state.CachedFile {
                             root: f.root.clone()
                             path: f.path.clone()
@@ -221,7 +241,7 @@ pub fn run_backup_with_progress(
                     }
                 }
                 let abs = std.path.join(abs_root, f.path)
-                let data = std.sys.Fs.read(abs) catch {
+                let fd = std.sys.Fs.open(abs, std.sys.OpenHow.Read) catch {
                     std.sys.IoError { .. } => {
                         report.errors.push("${f.root}/${f.path}: read failed, skipped")
                         processed_bytes += f.size
@@ -230,53 +250,106 @@ pub fn run_backup_with_progress(
                         continue
                     }
                 }
-                donor.chunker.chunk_with_options(data, cfg.backup, mut spans)
-                let refs: Vec<donor.model.ChunkRef> = Vec.with_capacity(spans.len())
-                for sp in spans {
+                defer std.sys.Fs.close_quiet(move fd)
+                let stream = donor.chunker.stream_chunker(cfg.backup)
+                let refs: Vec<donor.model.ChunkRef> = Vec.with_capacity(8u64)
+                let read_buf = std.bytes.Bytes.with_capacity(STREAM_READ_BYTES)
+                let file_bytes: u64 = 0u64
+                let processed_in_file: u64 = 0u64
+                let read_failed = false
+                let pos: u64 = 0u64
+                loop {
                     progress_wait_if_paused(progress)
-                    let raw: [u8] = data[sp.off..sp.off + sp.len]
-                    let h = donor.chunker.hash_hex(raw)
-                    donor.upload.offer(mut up, raw, h.clone(), cfg.backup.compression, mut stored)?
-                    refs.push(donor.model.ChunkRef { hash: h, size: sp.len })
-                    progress_processed(progress, processed_bytes + sp.off + sp.len, files_done)
+                    read_buf.clear()
+                    let n = std.sys.Fs.read_at(fd, pos, STREAM_READ_BYTES, mut read_buf) catch {
+                        std.sys.IoError { .. } => {
+                            read_failed = true
+                            break
+                        }
+                    }
+                    if n == 0u64 {
+                        break
+                    }
+                    pos += n
+                    file_bytes += n
+                    let emitted: Vec<Vec<u8>> = []
+                    donor.chunker.StreamChunker.feed(mut stream, read_buf.view_of(), false, mut emitted)
+                    for chunk in emitted {
+                        progress_wait_if_paused(progress)
+                        let raw: [u8] = chunk.view_of()
+                        let h = donor.chunker.hash_hex(raw)
+                        donor.upload.offer(mut up, raw, h.clone(), cfg.backup.compression, mut stored)?
+                        refs.push(donor.model.ChunkRef { hash: h, size: raw.len() })
+                        processed_in_file += raw.len()
+                        progress_processed(progress, processed_bytes + processed_in_file, files_done)
+                    }
                 }
-                processed_bytes += data.len()
+                if !read_failed {
+                    let tail: Vec<Vec<u8>> = []
+                    let done: [u8] = []
+                    donor.chunker.StreamChunker.feed(mut stream, done, true, mut tail)
+                    for chunk in tail {
+                        progress_wait_if_paused(progress)
+                        let raw: [u8] = chunk.view_of()
+                        let h = donor.chunker.hash_hex(raw)
+                        donor.upload.offer(mut up, raw, h.clone(), cfg.backup.compression, mut stored)?
+                        refs.push(donor.model.ChunkRef { hash: h, size: raw.len() })
+                        processed_in_file += raw.len()
+                        progress_processed(progress, processed_bytes + processed_in_file, files_done)
+                    }
+                }
+                if read_failed {
+                    report.errors.push("${f.root}/${f.path}: read failed, skipped")
+                    processed_bytes += f.size
+                    files_done += 1
+                    progress_processed(progress, processed_bytes, files_done)
+                    continue
+                }
+                processed_bytes += file_bytes
                 files_done += 1
                 progress_processed(progress, processed_bytes, files_done)
                 let fhash = donor.chunker.file_hash_from_chunks(refs)
-                entries.push(donor.model.Entry {
+                queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id.clone(), move donor.model.Entry {
                     root: f.root.clone()
                     path: f.path.clone()
                     kind: .File
-                    size: data.len()
+                    size: file_bytes
                     mtime_ns: f.mtime_ns
                     mode: f.mode
                     chunks: refs.clone()
                     hash: fhash.clone()
-                })
+                })?
                 new_cache.push(donor.state.CachedFile {
                     root: f.root.clone()
                     path: f.path.clone()
-                    size: data.len()
+                    size: file_bytes
                     mtime_ns: f.mtime_ns
                     hash: fhash.clone()
                     chunks: refs.clone()
                 })
                 report.files += 1
-                report.total_bytes += data.len()
+                report.total_bytes += file_bytes
                 report.chunk_refs += refs.len()
             }
         }
     }
+    if pending_entries.len() > 0u64 {
+        let tail = std.mem.take(mut pending_entries)
+        let seg = donor.manifest.put_snapshot_segment("", cfg.machine_id.clone(), tail)?
+        segments.push(seg)
+    }
     progress_wait_if_paused(progress)
     progress_processed(progress, total_bytes, total_files)
-    progress_phase(progress, PROGRESS_FINALIZE)
+    // Flush the last upload batch before entering the signing phase so "Signing snapshot" only
+    // covers signing and publishing metadata, not network uploads.
     donor.upload.finish(mut up, dir, now)?
     report.new_chunks = up.new_chunks
     report.new_bytes = up.new_bytes
     report.dedup_chunks = up.dedup_chunks
     report.compressed_chunks = up.compressed
     report.raw_chunks = up.raw
+    progress_wait_if_paused(progress)
+    progress_phase(progress, PROGRESS_FINALIZE)
 
     // Snapshot id from the wall clock plus 32 random bits.
     let rand_part = donor.util.random_hex(4) catch { std.os.Errno { .. } => "00000000" }
@@ -296,12 +369,13 @@ pub fn run_backup_with_progress(
         elapsed_ms: 0
     }
     let snap_body = donor.model.SnapshotBody {
-        version: 1
+        version: 2
         machine_id: cfg.machine_id.clone()
         info: info.clone()
         sources: cfg.sources.clone()
-        entries
+        entries: []
         exclusions: cfg.exclusions.clone()
+        segments
     }
     let snap = donor.manifest.sign_snapshot(ident, move snap_body)?
     donor.manifest.put_snapshot("", cfg.machine_id, snap)?

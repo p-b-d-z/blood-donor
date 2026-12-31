@@ -148,10 +148,13 @@ test "draw_app renders every page and wizard step without trapping" {
         let t = std.r#test.TempDir.with_prefix("donor-ui")?
         defer std.r#test.TempDir.close_quiet(move t)
         let app = sample_app(t.path())
-        let scenes: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
-        for step in scenes {
+        let scenes: [u64; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        for scene in scenes {
             app.page = donor.ui_app.Page.Wizard
-            app.wizard_step = step % 4
+            app.wizard_step = scene % 5
+            app.cfg.mode = if scene >= 5u64 { .Sync } else { .Backup }
+            app.cfg.backup_source = scene < 5u64
+            if scene >= 5u64 { app.cfg.sync.placement = if scene % 2u64 == 0u64 { .Original } else { .Alternate } }
             let w = ui.Scene.open<donor.ui_app.Msg>(64, 1200.0, 820.0)
             let sh = ui.FakeShell {}
             let _ = w.step_with(TestApp { inner: app.clone() }, mut sh, ui.OutlineText {}, { s, mut v => TestApp.draw(s, mut v) })
@@ -198,12 +201,12 @@ test "backup page reports pending and cloud data sizes" {
         cfg.destination = donor.model.Destination { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
         let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), cfg, page: .Backup }
         donor.ui_app.handle(mut app, .RefreshSnapshots)
-        assert app.pending_bytes == 12u64 && app.cloud_bytes == 0u64
+        assert app.pending_bytes == 12u64 && app.protected_bytes == 0u64
         donor.ui_app.handle(mut app, .BackupNow)
         assert app.notice_kind == 1
-        assert app.pending_bytes == 0u64 && app.cloud_bytes > 0u64
+        assert app.pending_bytes == 0u64 && app.protected_bytes == 12u64
         let (ok, used, _) = donor.dispatch.destination_used_bytes(data, app.cfg)
-        assert ok && used == app.cloud_bytes
+        assert ok && used > 0u64
     }
 }
 
@@ -252,7 +255,7 @@ test "draw_app handles empty states (no reports, no snapshots, no preview)" {
         defer std.r#test.TempDir.close_quiet(move t)
         let app = donor.ui_app.App { data_dir: t.path() }
         app.cfg = donor.model.MachineConfig { machine_id: "m_empty", name: "empty" }
-        let steps: [u64; 4] = [0, 1, 2, 3]
+        let steps: [u64; 5] = [0, 1, 2, 3, 4]
         for step in steps {
             app.page = .Wizard
             app.wizard_step = step
@@ -595,25 +598,27 @@ test "first-run setup progress persists and resumes after close" {
         let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), page: .Wizard }
         app.cfg = donor.config.default_config(ident.machine_id.clone(), "ui")
         app.cfg.machine_id = ident.machine_id.clone()
-        // Step 1: add a source, step 2: add an exclusion, step 3: preview.
+        // Purpose comes first; backup then asks for sources, exclusions and preview.
+        donor.ui_app.handle(mut app, .WizNext)
+        assert app.wizard_step == 1
         donor.ui_app.handle(mut app, .SourceInput(home.clone()))
         donor.ui_app.handle(mut app, .SourceAdd)
         donor.ui_app.handle(mut app, .WizNext)
-        assert app.wizard_step == 1
+        assert app.wizard_step == 2
         donor.ui_app.handle(mut app, .ExclInput(".cache"))
         donor.ui_app.handle(mut app, .ExclAdd)
         donor.ui_app.handle(mut app, .WizNext)
-        assert app.wizard_step == 2 && app.has_preview
+        assert app.wizard_step == 3 && app.has_preview
         // Reopen: sources, rules, step and preview are restored.
         let resumed = donor.ui_app.init_app_at(data.clone())
-        assert resumed.page == .Wizard && resumed.wizard_step == 2
+        assert resumed.page == .Wizard && resumed.wizard_step == 3
         assert resumed.cfg.sources.len() == 1
         assert resumed.cfg.sources[0].path == std.path.normalize(home.clone())
         assert resumed.cfg.exclusions.len() == donor.exclude.presets().len() + 1 && resumed.cfg.exclusions[0].pattern == ".cache"
         assert resumed.has_preview && resumed.preview.files == 1
         // Continue to the destination step and fill non-secret draft fields.
         donor.ui_app.handle(mut resumed, .WizNext)
-        assert resumed.wizard_step == 3
+        assert resumed.wizard_step == 4
         donor.ui_app.handle(mut resumed, .DestKind(4))
         donor.ui_app.handle(mut resumed, .DestField(6, bucket.clone()))
         resumed.f_pass = "recovery pass 123"
@@ -622,13 +627,13 @@ test "first-run setup progress persists and resumes after close" {
         donor.ui_app.handle(mut resumed, .TestDest)
         assert !resumed.cfg.onboarded && resumed.notice_kind == 1
         let saved = donor.config.load(data)?
-        assert !saved.onboarded && saved.wizard_step == 3
+        assert !saved.onboarded && saved.wizard_step == 4
         assert saved.destination.kind == .LocalFolder && saved.destination.prefix == std.path.normalize(bucket.clone())
         let raw = std.sys.Fs.read_text(donor.config.config_path(data))?
         assert !raw.contains("recovery pass 123") && !raw.contains("TOPSECRET123")
         // Reopen again: destination fields and setup step are restored.
         let resumed2 = donor.ui_app.init_app_at(data.clone())
-        assert resumed2.page == .Wizard && resumed2.wizard_step == 3
+        assert resumed2.page == .Wizard && resumed2.wizard_step == 4
         assert resumed2.dest_kind_ix == 4 && resumed2.f_prefix == std.path.normalize(bucket.clone())
     }
 }
@@ -663,6 +668,78 @@ test "wizard finish validates fields and completes setup with a local folder" {
         assert doc.passphrase is .Some(_)
         let raw = std.sys.Fs.read_text(donor.vault.vault_path(data))?
         assert !raw.contains("recovery pass 123")
+    }
+}
+
+test "wizard purpose gates setup steps and sync-only finishes without sources" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-purpose")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        let ident = donor.identity.create(data, "ui")?
+        let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), page: .Wizard }
+        app.cfg = donor.config.default_config(ident.machine_id.clone(), "ui")
+        // Backup needs every gate; Sync only skips backup-only steps.
+        assert donor.ui_app.wizard_steps(app.cfg).len() == 5
+        donor.ui_app.handle(mut app, .ModePick(1))
+        assert app.cfg.mode == .Sync && app.cfg.backup_source
+        assert donor.ui_app.wizard_steps(app.cfg).len() == 5
+        donor.ui_app.handle(mut app, .BackupSourceToggle)
+        assert !app.cfg.backup_source && donor.ui_app.wizard_steps(app.cfg).len() == 2
+        donor.ui_app.handle(mut app, .WizNext)
+        assert app.wizard_step == donor.ui_app.WIZ_DESTINATION
+        donor.ui_app.handle(mut app, .WizBack)
+        assert app.wizard_step == donor.ui_app.WIZ_PURPOSE
+        assert donor.ui_draw.destination_heading(app.cfg) == "Where are the snapshots stored?"
+        // A sync-only machine finishes without configuring any backup sources.
+        donor.ui_app.handle(mut app, .DestKind(4))
+        donor.ui_app.handle(mut app, .DestField(6, bucket.clone()))
+        donor.ui_app.handle(mut app, .FinishSetup)
+        assert app.cfg.onboarded && app.notice_kind == 1 && app.page == .Sync
+        assert app.cfg.sources.len() == 0
+        // Restore mode also only asks for purpose and destination.
+        let data2 = t.join("data2")?
+        let ident2 = donor.identity.create(data2, "ui2")?
+        let app2 = donor.ui_app.App { data_dir: data2.clone(), ident: ident2.clone(), page: .Wizard }
+        app2.cfg = donor.config.default_config(ident2.machine_id.clone(), "ui2")
+        donor.ui_app.handle(mut app2, .ModePick(2))
+        assert app2.cfg.mode == .Restore && donor.ui_app.wizard_steps(app2.cfg).len() == 2
+        donor.ui_app.handle(mut app2, .WizNext)
+        assert app2.wizard_step == donor.ui_app.WIZ_DESTINATION
+        app2.dest_kind_ix = 4
+        app2.f_prefix = bucket.clone()
+        donor.ui_app.handle(mut app2, .FinishSetup)
+        assert app2.cfg.onboarded && app2.page == .Restore
+    }
+}
+
+test "sync-only alternate location routes synced data to the chosen folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-sync-alt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let data = t.join("data")?
+        let bucket = t.join("bucket")?
+        let alt = t.join("Synced")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let ident = donor.identity.create(data.clone(), "ui")?
+        let app = donor.ui_app.App { data_dir: data.clone(), ident: ident.clone(), page: .Wizard }
+        app.cfg = donor.config.default_config(ident.machine_id.clone(), "ui")
+        let _ = donor.config.add_source(mut app.cfg, home.clone())
+        donor.ui_app.handle(mut app, .ModePick(1))
+        donor.ui_app.handle(mut app, .BackupSourceToggle)
+        donor.ui_app.handle(mut app, .WizNext)
+        donor.ui_app.handle(mut app, .SyncPlacementPick(1))
+        donor.ui_app.handle(mut app, .SyncAltPath(alt.clone()))
+        assert app.cfg.sync.placement == .Alternate
+        donor.ui_app.handle(mut app, .DestKind(4))
+        donor.ui_app.handle(mut app, .DestField(6, bucket.clone()))
+        donor.ui_app.handle(mut app, .FinishSetup)
+        assert app.cfg.onboarded && app.notice_kind == 1
+        assert app.cfg.sources.len() == 1 && app.cfg.sources[0].path == std.path.normalize(alt.clone())
+        let saved = donor.config.load(data)?
+        assert saved.sync.placement == .Alternate && saved.sync.alternate_path == std.path.normalize(alt.clone())
     }
 }
 
@@ -964,7 +1041,7 @@ test "fluid animation tick arms once only while the backup page is visible" {
     // Settled idle tanks rest; a running backup (or a level still easing) wakes the tick again.
     app.fluid_tick_armed = false
     app.fluid_levels_ready = true
-    app.cloud_bytes = 10u64
+    app.protected_bytes = 10u64
     app.pending_bytes = 90u64
     app.fluid_cloud_level = 0.1
     app.fluid_pending_level = 0.9
@@ -1098,6 +1175,7 @@ test "runtime polls progress files and finishes from a result file" {
         assert !rt.app.backup_live.running
         assert rt.backup_pid == 0u32
         assert rt.app.notice_kind == 2u8 && rt.app.notice == "boom"
+        assert rt.app.backup_error == "boom"
         assert cmds2.is_empty()
     }
 }
@@ -1150,5 +1228,82 @@ test "anti-slop: Refresh controls use icon buttons, never text buttons" {
             }
         }
         assert bad == 0u64
+    }
+}
+
+test "hiding to tray keeps background backup progress polling alive" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-hidden-poll")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let app = donor.ui_app.App {
+            data_dir: data.clone()
+            cfg: donor.model.MachineConfig { machine_id: "m_hidden", name: "hidden", onboarded: true, mode: .Backup, backup_source: true }
+            ident: donor.model.Identity { machine_id: "m_hidden", name: "hidden" }
+        }
+        let rt = donor.ui_app.Runtime {
+            app
+            backup_pid: std.os.current_pid()
+            backup_progress_path: donor.jobfile.progress_path(data.clone())
+            backup_result_path: donor.jobfile.result_path(data.clone())
+        }
+        let started = std.sys.Clock.now()
+        donor.jobfile.write_progress(rt.backup_progress_path.clone(), donor.jobfile.ProgressFile {
+            phase: donor.backup.PROGRESS_BACKUP
+            processed_bytes: 250u64
+            total_bytes: 1000u64
+            files_done: 1u64
+            files_total: 4u64
+            started_ns: started
+        })
+        let cmds = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt, .HideToTray, mut cmds)
+        assert rt.app.hidden_to_tray
+        donor.ui_app.runtime_handle(mut rt, .BackupTick, mut cmds)
+        assert rt.app.backup_live.running && rt.app.backup_live.processed_bytes == 250u64
+        assert cmds.len() == 1u64
+    }
+}
+
+test "transient backup failure schedules an automatic retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let t = std.r#test.TempDir.with_prefix("donor-ui-auto-retry")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let data = t.join("data")?
+        std.sys.Fs.make_dir_all(data.clone())?
+        let app = donor.ui_app.App {
+            data_dir: data.clone()
+            cfg: donor.model.MachineConfig { machine_id: "m_retry", name: "retry", onboarded: true, mode: .Backup, backup_source: true }
+            ident: donor.model.Identity { machine_id: "m_retry", name: "retry" }
+        }
+        let rt = donor.ui_app.Runtime {
+            app: app.clone()
+            backup_pid: std.os.current_pid()
+            backup_result_path: donor.jobfile.result_path(data.clone())
+        }
+        donor.jobfile.write_result(rt.backup_result_path.clone(), donor.jobfile.JobResult {
+            ok: false
+            message: "backup failed: network error talking to the destination"
+        })
+        let cmds = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt, .BackupTick, mut cmds)
+        assert rt.backup_pid == 0u32
+        assert rt.backup_retries == 1u64
+        assert rt.app.backup_error.contains("retrying automatically")
+        assert cmds.len() == 1u64
+        // Permanent errors do not schedule an automatic retry.
+        let rt2 = donor.ui_app.Runtime {
+            app: app.clone()
+            backup_pid: std.os.current_pid()
+            backup_result_path: donor.jobfile.result_path(data.clone())
+        }
+        donor.jobfile.write_result(rt2.backup_result_path.clone(), donor.jobfile.JobResult {
+            ok: false
+            message: "backup failed: destination refused access"
+        })
+        let cmds2 = ui.Cmds.new<donor.ui_app.Msg>()
+        donor.ui_app.runtime_handle(mut rt2, .BackupTick, mut cmds2)
+        assert rt2.backup_retries == 0u64 && cmds2.is_empty()
     }
 }

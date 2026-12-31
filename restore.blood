@@ -83,26 +83,13 @@ pub fn destination_path(e: donor.model.Entry, opts: RestoreOptions) -> str {
     }
 }
 
-/// Restores entries from `snap`. `signer_pub` must be the Ed25519 key of `snap.body.machine_id`
-/// taken from a verified manifest. Every chunk is authenticated against its BLAKE3 id.
-pub fn restore_snapshot(
-    dir: str,
-    snap: donor.model.SignedSnapshot,
-    signer_pub: str,
+priv fn restore_entries(
+    target: str,
+    entries: Vec<donor.model.Entry>,
     opts: RestoreOptions,
-) -> RestoreReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } fails { donor.store.StoreError, RestoreError } {
-    let start_ns = std.sys.Clock.now()
-    let report = RestoreReport {}
-    if snap.body.machine_id.is_empty() || !donor.manifest.snapshot_signature_ok(snap, signer_pub) {
-        fail .UntrustedManifest
-    }
-    if opts.target.trim().is_empty() {
-        fail RestoreError.Io
-    }
-    let target = std.path.normalize(opts.target)
-    std.sys.Fs.make_dir_all(target) catch { std.sys.IoError { .. } => fail RestoreError.Io }
-
-    for e in snap.body.entries {
+    mut report: RestoreReport,
+) needs { donor.store.BlobStore, std.sys.Fs } fails { donor.store.StoreError, RestoreError } {
+    for e in entries {
         if !selected(e, opts) {
             continue
         }
@@ -188,6 +175,35 @@ pub fn restore_snapshot(
             }
         }
     }
+}
+
+/// Restores entries from `snap`. For segmented snapshots entries are streamed one segment at a
+/// time, so restore memory is bounded by one segment rather than the whole file list.
+pub fn restore_snapshot(
+    dir: str,
+    snap: donor.model.SignedSnapshot,
+    signer_pub: str,
+    opts: RestoreOptions,
+) -> RestoreReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } fails { donor.store.StoreError, RestoreError } {
+    let _ = dir
+    let start_ns = std.sys.Clock.now()
+    let report = RestoreReport {}
+    if snap.body.machine_id.is_empty() || !donor.manifest.snapshot_signature_ok(snap, signer_pub) {
+        fail .UntrustedManifest
+    }
+    if opts.target.trim().is_empty() {
+        fail RestoreError.Io
+    }
+    let target = std.path.normalize(opts.target)
+    std.sys.Fs.make_dir_all(target.clone()) catch { std.sys.IoError { .. } => fail RestoreError.Io }
+    if snap.body.segments.len() > 0u64 {
+        for seg in snap.body.segments {
+            let entries = donor.manifest.get_snapshot_segment_entries("", seg)?
+            restore_entries(target.clone(), entries, opts, mut report)?
+        }
+    } else {
+        restore_entries(target.clone(), snap.body.entries.clone(), opts, mut report)?
+    }
     report.elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
     report
 }
@@ -201,6 +217,24 @@ pub fn fetch_verified_snapshot(
         fail .UntrustedManifest
     }
     let snap = donor.manifest.get_snapshot("", manifest.body.machine_id, snapshot_id)?
+    if snap.body.machine_id != manifest.body.machine_id {
+        fail .UntrustedManifest
+    }
+    if !donor.manifest.snapshot_signature_ok(snap, manifest.body.ed25519_pub) {
+        fail .UntrustedManifest
+    }
+    snap
+}
+
+/// Verifies the signed snapshot root without downloading/expanding segment entries.
+pub fn fetch_verified_snapshot_root(
+    manifest: donor.model.SignedManifest,
+    snapshot_id: str,
+) -> donor.model.SignedSnapshot needs { donor.store.BlobStore } fails { donor.store.StoreError, RestoreError } {
+    if !donor.manifest.manifest_signature_ok(manifest) {
+        fail .UntrustedManifest
+    }
+    let snap = donor.manifest.get_snapshot_root("", manifest.body.machine_id, snapshot_id)?
     if snap.body.machine_id != manifest.body.machine_id {
         fail .UntrustedManifest
     }

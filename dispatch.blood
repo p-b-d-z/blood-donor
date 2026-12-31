@@ -353,7 +353,7 @@ fn restore_with(
     if !donor.manifest.trust_check(m.body.machine_id, m.body.ed25519_pub, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys) {
         return (false, donor.restore.RestoreReport {}, "manifest is signed by a machine this one does not trust yet")
     }
-    let snap = donor.restore.fetch_verified_snapshot(m, snapshot_id) catch {
+    let snap = donor.restore.fetch_verified_snapshot_root(m, snapshot_id) catch {
         donor.store.StoreError.NotFound => return (false, donor.restore.RestoreReport {}, "snapshot was not found"),
         donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, donor.restore.RestoreReport {}, "cannot read the snapshot"),
         donor.restore.RestoreError.UntrustedManifest => return (false, donor.restore.RestoreReport {}, "snapshot is not signed by that machine's manifest key"),
