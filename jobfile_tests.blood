@@ -41,7 +41,7 @@ test "progress and result files round-trip" {
             raw_chunks: 1u64
             reused_files: 2u64
             elapsed_ms: 77u64
-            errors: ["one warning".clone(), "another".clone()]
+            errors: ["one warning", "another"]
         })
         let r = donor.jobfile.read_result(rp) ?? donor.jobfile.JobResult { elapsed_ms: 0u64 }
         assert r.ok

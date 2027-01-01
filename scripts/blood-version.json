@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "canonical": "workspace.blood",
+  "manifests": ["workspace.blood"],
+  "locks": [{ "path": "package.lock", "dir": "." }],
+  "checksums": "scripts/blood-checksums.txt",
+  "docker": [],
+  "rules": [
+    {
+      "file": "README.md",
+      "template": "Built with [Blood](https://github.com/anomalyco/blood) {version}.",
+      "reason": "README intro"
+    },
+    {
+      "file": "README.md",
+      "template": "> **Blood {version} is early pre-alpha.**",
+      "reason": "README pre-alpha warning"
+    },
+    {
+      "file": "README.md",
+      "template": "- Blood {version} (pinned)",
+      "reason": "README development environment pin"
+    },
+    {
+      "file": "README.md",
+      "template": "1. Install Blood {version}:",
+      "reason": "README install step"
+    },
+    {
+      "file": "README.md",
+      "template": "curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version {version}",
+      "reason": "README install command"
+    },
+    {
+      "file": "README.md",
+      "template": "# blood {version} ...",
+      "reason": "README install output example"
+    },
+    {
+      "file": "docs/architecture.md",
+      "template": "Caveats: Blood {version}'s",
+      "reason": "architecture security caveat"
+    },
+    {
+      "file": "scripts/build.sh",
+      "template": "# Needs Blood {version}+ on PATH",
+      "reason": "build prerequisite comment"
+    }
+  ],
+  "historical": [
+    {
+      "path": "README.md",
+      "reason": "historical benchmark run (0.0.26) and vendored UI snapshot (0.0.28)"
+    },
+    {
+      "path": "docs/benchmarks.md",
+      "reason": "historical benchmark run (0.0.26)"
+    },
+    {
+      "path": "vendor/",
+      "reason": "vendored third-party snapshots keep their upstream version notes"
+    }
+  ]
+}

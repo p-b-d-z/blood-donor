@@ -17,19 +17,22 @@ test "is_under respects path boundaries" {
     assert donor.util.is_under("anything", "")
 }
 
-test "clean_rel normalizes relative paths" {
-    assert donor.util.clean_rel("a//b/./c/") == "a/b/c"
-    assert donor.util.clean_rel("./a/b") == "a/b"
-    assert donor.util.clean_rel("") == "."
-    assert donor.util.clean_rel("a/../b") == "b"
-}
-
 test "byte and count formatting" {
     assert donor.util.format_bytes(512) == "512 B"
     assert donor.util.format_bytes(1536) == "1.5 KB"
     assert donor.util.format_bytes(1024 * 1024) == "1.0 MB"
     assert donor.util.format_count(1234567) == "1,234,567"
     assert donor.util.format_count(999) == "999"
+}
+
+test "snapshot delta formatting omits unchanged values" {
+    assert donor.util.format_delta_count(10, 10) == ""
+    assert donor.util.format_delta_count(11, 10) == " (+1)"
+    assert donor.util.format_delta_count(7, 10) == " (-3)"
+    assert donor.util.format_delta_count(1_001, 1_000) == " (+1)"
+    assert donor.util.format_delta_bytes(2048, 2048) == ""
+    assert donor.util.format_delta_bytes(2048 + 100 * 1024 * 1024, 2048) == " (+100.0 MB)"
+    assert donor.util.format_delta_bytes(1024, 2048) == " (-1.0 KB)"
 }
 
 test "duration formatting" {
@@ -54,16 +57,39 @@ test "time formatting" {
     assert donor.util.file_stamp(ts) == "20231114-221320"
 }
 
-test "short, parse_u64, sha256, ct_eq" {
+test "short, parse_u64, sha256" {
     assert donor.util.short("abcdef0123456789", 6) == "abcdef"
     assert donor.util.short("abc", 6) == "abc"
     assert donor.util.parse_u64(" 42 ").is_some() || donor.util.parse_u64(" 42 ") == .Some(42)
     assert donor.util.parse_u64("4x") == .None
     assert donor.util.parse_u64("") == .None
     assert donor.util.sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    assert donor.util.ct_eq(b"abc", b"abc")
-    assert !donor.util.ct_eq(b"abc", b"abd")
-    assert !donor.util.ct_eq(b"abc", b"ab")
+}
+
+test "quiet filesystem helpers handle missing paths and round-trip files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("donor-util-fs")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("nested/file.txt")?
+        assert !donor.util.exists_quiet(path)
+        assert !donor.util.remove_quiet(path)
+        let parent = std.path.parent(path) ?? ""
+        assert donor.util.make_dir_all_quiet(parent)
+        assert donor.util.write_atomic_quiet(path, std.bytes.of_str("hello"))
+        assert donor.util.exists_quiet(path)
+        assert (donor.util.read_text_opt(path) ?? "") == "hello"
+        assert (donor.util.read_bytes_opt(path) ?? Vec.new<u8>()) == std.bytes.of_str("hello")
+        assert donor.util.stat_opt(path) is .Some(_)
+        assert donor.util.lstat_opt(path) is .Some(_)
+        let entries = donor.util.list_opt(t.path()) ?? []
+        assert entries.len() == 1 && entries[0].name == "nested"
+        assert donor.util.remove_quiet(path)
+        assert !donor.util.exists_quiet(path)
+        assert donor.util.write_quiet(path, std.bytes.of_str("direct"))
+        assert (donor.util.read_text_opt(path) ?? "") == "direct"
+        assert donor.util.remove_tree_quiet(t.join("nested")?)
+        assert !donor.util.exists_quiet(t.join("nested")?)
+    }
 }
 
 test "host_name is non-empty and trimmed" {

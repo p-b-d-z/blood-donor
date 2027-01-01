@@ -6,7 +6,9 @@ into the ML-KEM-768 vault). The Secret Access Key was never captured in any scre
 credential is stored in this repository; the Access Key ID (an identifier, not the secret) is
 visible in the Remote Data and settings fields of two screenshots.
 
-Screenshots are in `screenshots/r2/`.
+Screenshots are in `screenshots/r2/`. (This run predates the per-path modes and manifest
+approvals; **Make active** is now the Sync row's cog → **Use this version everywhere**, and the
+machine-wide sync direction control was removed.)
 
 ## 1. Direct R2 connectivity probe (before the app)
 

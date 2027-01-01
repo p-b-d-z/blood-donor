@@ -45,7 +45,7 @@ pub fn config_key(cfg: donor.model.MachineConfig) -> str {
 /// the next startup, so painting the dashboard does not require a scan or remote data listing.
 pub fn save_cache(dir: str, cfg: donor.model.MachineConfig, res: StartupRefreshResult) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let cached = res.clone()
-    let current_stamp = donor.state.stamp(dir.clone())
+    let current_stamp = donor.state.stamp(dir)
     if cached.state_stamp.is_empty() {
         cached.state_stamp = current_stamp.clone()
     }
@@ -56,16 +56,17 @@ pub fn save_cache(dir: str, cfg: donor.model.MachineConfig, res: StartupRefreshR
     if cached.computed_at <= 0i64 {
         cached.computed_at = std.sys.Clock.wall().ns
     }
-    std.sys.Fs.make_dir_all(dir.clone()) catch { _ => return false }
-    std.sys.Fs.write_atomic(cache_path(dir), std.json.encode(cached)) catch { _ => return false }
-    true
+    if !donor.util.make_dir_all_quiet(dir) {
+        return false
+    }
+    donor.util.write_atomic_quiet(cache_path(dir), std.json.encode(cached))
 }
 
 /// Loads cached dashboard data only when it was computed for the current config. Version 1
 /// caches (from before protected Local Data bytes were tracked) are migrated in place so an upgrade
 /// never throws away the cached pending/cloud/snapshot values and shows a blank loading screen.
 fn read_file(path: str) -> Option<StartupRefreshResult> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let .Some(text) = donor.util.read_text_opt(path) else { return .None }
     let r = std.json.decode<StartupRefreshResult>(text) ?? return .None
     if r.version == 1u64 {
         r.version = RESULT_VERSION
@@ -81,8 +82,8 @@ fn read_file(path: str) -> Option<StartupRefreshResult> needs { std.sys.Fs } {
 
 pub fn read_cache(dir: str, cfg: donor.model.MachineConfig) -> Option<StartupRefreshResult> needs { std.sys.Fs } {
     let want = config_key(cfg)
-    let stamp = donor.state.stamp(dir.clone())
-    if read_file(cache_path(dir.clone())) is .Some(r) {
+    let stamp = donor.state.stamp(dir)
+    if read_file(cache_path(dir)) is .Some(r) {
         if r.config_key == want && (r.state_stamp.is_empty() || r.state_stamp == stamp) {
             return .Some(r)
         }
@@ -109,10 +110,6 @@ pub fn cache_is_fresh(r: StartupRefreshResult, now_ns: i64) -> bool {
     now_ns - r.computed_at < CACHE_TTL_NS
 }
 
-pub fn clear_cache(dir: str) needs { std.sys.Fs } {
-    std.sys.Fs.remove(cache_path(dir)) catch { std.sys.IoError { .. } => {} }
-}
-
 /// Runs the startup dashboard refresh. Every failure is captured in the result so the worker
 /// always leaves a readable file behind.
 pub fn compute(
@@ -123,18 +120,18 @@ pub fn compute(
 ) -> StartupRefreshResult needs {
     std.os.Libc, std.sys.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, http.HostLookup, tls.Tls
 } {
-    let state_stamp = donor.state.stamp(dir.clone())
+    let state_stamp = donor.state.stamp(dir)
     let res = StartupRefreshResult { token, state_stamp: state_stamp.clone() }
-    let (snap_ok, entries, msg) = donor.dispatch.machines(dir.clone(), cfg.clone(), ident)
+    let (snap_ok, entries, msg) = donor.dispatch.machines(dir, cfg, ident)
     res.snapshots_ok = snap_ok
     res.snapshots_message = msg
     if snap_ok {
         res.snapshots = entries
     }
-    let st = donor.state.load(dir.clone(), cfg.machine_id.clone())
-    if donor.model.does_backups(cfg.clone()) {
-        let scan = donor.scan.scan(cfg.clone(), dir.clone(), 0)
-        res.pending_bytes = donor.backup.pending_bytes_for_state(st.clone(), scan.files.view_of())
+    let st = donor.state.load(dir, cfg.machine_id)
+    if donor.model.does_backups(cfg) {
+        let scan = donor.scan.scan(cfg, dir, 0)
+        res.pending_bytes = donor.backup.pending_bytes_for_state(st, scan.files.view_of())
         let source_bytes = scan.stats.bytes
         res.protected_bytes = if source_bytes > res.pending_bytes { source_bytes - res.pending_bytes } else { 0u64 }
     }
@@ -144,18 +141,17 @@ pub fn compute(
     // Protected/pending are local-data-byte totals now; listing every object in remote data just
     // to fill the diagnostic cloud_bytes field made startup refresh take minutes on real buckets.
     res.computed_at = std.sys.Clock.wall().ns
-    res.config_key = config_key(cfg.clone())
+    res.config_key = config_key(cfg)
     // Only persist when no state mutation raced this computation; the UI this result is written
     // for is still stamped and revalidated before it is applied.
-    if donor.state.stamp(dir.clone()) == state_stamp {
+    if donor.state.stamp(dir) == state_stamp {
         let _ = save_cache(dir, cfg, res.clone())
     }
     res
 }
 
 pub fn write(path: str, r: StartupRefreshResult) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.write_atomic(path, std.json.encode(r)) catch { _ => return false }
-    true
+    donor.util.write_atomic_quiet(path, std.json.encode(r))
 }
 
 pub fn read(path: str) -> Option<StartupRefreshResult> needs { std.sys.Fs } {

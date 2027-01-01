@@ -63,14 +63,14 @@ fn flag_or_env(a: Args, name: str, env_name: str) -> Option<str> needs { std.sys
 }
 
 fn out(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(s) catch { _ => {} }
+    std.sys.Stdio.write_out(s) ?? ()
 }
 
 fn outln(s: str) needs { std.sys.Stdio } {
     out("$s\n")
 }
 
-fn err(s: str) needs { std.sys.Stdio } {
+fn report_err(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("donor: $s")
 }
 
@@ -103,10 +103,10 @@ fn usage() needs { std.sys.Stdio } {
     outln("                                       manage the systemd --user service")
     outln("  snapshots                            list machines and their snapshots")
     outln("  restore SNAPSHOT --target DIR        restore (needs --machine ID for peers)")
-    outln("         [--machine ID] [--no-overwrite] [--with-root] [--only PATH]")
+    outln("         [--machine ID] [--no-overwrite] [--no-permissions] [--with-root] [--only PATH]")
     outln("  machines                             list machines in remote data")
     outln("  trust MACHINE_ID PUBKEY_HEX          pin a peer's signing key")
-    outln("  sync-enable KEY   sync-disable KEY   toggle sync for '<root>/<path>'")
+    outln("  sync-enable KEY [receive|send|bidirectional]   sync-disable KEY   set a path sync mode")
     outln("  promote KEY       unpromote KEY      make local content the active set everywhere")
     outln("  passphrase set --passphrase P | clear")
     outln("  kit export FILE --passphrase P       write a recovery kit PDF")
@@ -118,12 +118,12 @@ fn usage() needs { std.sys.Stdio } {
 fn load_ctx() -> Option<(str, donor.model.MachineConfig, donor.model.Identity)> needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let dir = donor.util.data_dir()
     let cfg = donor.config.try_load(dir) ?? {
-        err("not set up yet: run `donor` (desktop UI) or `donor-cli init ...` first")
+        report_err("not set up yet: run `donor` (desktop UI) or `donor-cli init ...` first")
         return .None
     }
     let ident = donor.identity.load(dir) catch {
         _ => {
-            err("machine identity is missing or unreadable")
+            report_err("machine identity is missing or unreadable")
             return .None
         }
     }
@@ -133,7 +133,7 @@ fn load_ctx() -> Option<(str, donor.model.MachineConfig, donor.model.Identity)> 
 fn save_cfg(dir: str, cfg: donor.model.MachineConfig) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     donor.config.save(dir, cfg) catch {
         _ => {
-            err("cannot save configuration")
+            report_err("cannot save configuration")
             return false
         }
     }
@@ -146,7 +146,7 @@ fn cmd_status() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdi
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     outln("machine      ${cfg.machine_id} (${cfg.name})")
     outln("mode         ${mode_label(cfg.mode)}${mode_flags(cfg)}")
-    let vault_ok = donor.vault.exists(dir) catch { _ => false }
+    let vault_ok = donor.vault.exists(dir) ?? false
     outln("vault        ${if vault_ok { "present" } else { "missing" }} · data ${dir}")
     outln("local data   ${cfg.local_data.len()}")
     for s in cfg.local_data {
@@ -155,9 +155,24 @@ fn cmd_status() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdi
     outln("exclusions   ${cfg.exclusions.len()} rule(s)")
     outln("remote data  ${donor.config.remote_data_summary(cfg.remote_data)}")
     outln("             id ${donor.config.remote_data_id(cfg.remote_data)}")
-    outln("sync paths   ${cfg.sync.enabled.len()} enabled, ${cfg.sync.active.len()} active everywhere")
-    for k in cfg.sync.enabled {
-        outln("             ${k}${if cfg.sync.active.contains(k) { "  [active everywhere]" } else { "" }}")
+    outln("sync paths   ${cfg.sync.policies.len()} configured, ${cfg.sync.active.len()} published as current")
+    for p in cfg.sync.policies {
+        let m = match p.mode {
+            .ReceiveOnly => "receive only",
+            .SendOnly => "send only",
+            .Bidirectional => "bidirectional",
+        }
+        outln("             ${p.key}  [$m]${if cfg.sync.active.contains(p.key) { "  [published as current]" } else { "" }}")
+    }
+    if !donor.model.can_publish(cfg) {
+        let ap = match cfg.sync.approval {
+            .Automatic => "automatic",
+            .Manual => "require approval",
+        }
+        outln("receiver     $ap · ${cfg.sync.approved.len()} approved · ${cfg.sync.ignored.len()} ignored")
+        for k in cfg.sync.approved {
+            outln("             approved ${k}")
+        }
     }
     outln("backup sched ${donor.schedule.backup_summary(cfg.schedule.backup)}")
     outln("sync frequency ${donor.schedule.sync_summary(cfg.schedule.sync)}")
@@ -187,7 +202,8 @@ fn mode_flags(cfg: donor.model.MachineConfig) -> str {
 }
 
 fn parse_secs(text: str, min: u64) -> Option<u64> {
-    let n = std.num.parse_u64(text.trim()) catch { _ => return .None }
+    let n_opt: Option<u64> = try std.num.parse_u64(text.trim())
+    let .Some(n) = n_opt else { return .None }
     if n < min { return .None }
     .Some(n)
 }
@@ -251,7 +267,7 @@ fn apply_schedule_flags(mut cfg: donor.model.MachineConfig, a: Args) -> Option<s
 
 fn fmt_time_ns(ns: i64) -> str {
     if ns <= 0 {
-        return "never".clone()
+        return "never"
     }
     donor.util.format_time(std.time.Timestamp { ns })
 }
@@ -261,7 +277,7 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
     let name = flag(a, "name") ?? donor.util.host_name()
     let ident = donor.identity.load_or_create(dir, name) catch {
         _ => {
-            err("cannot create the machine identity")
+            report_err("cannot create the machine identity")
             return 1
         }
     }
@@ -290,7 +306,7 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
                     "ext" => donor.exclude.RuleKind.Extension,
                     _ => donor.exclude.RuleKind.Folder,
                 }
-                cfg.exclusions.push(donor.exclude.Rule { kind: k, pattern: pat.to_owned(), enabled: true })
+                cfg.exclusions.push(donor.exclude.rule(k, pat.to_owned()))
             }
         }
     }
@@ -305,7 +321,7 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
         cfg.backup_source = false
     }
     if apply_schedule_flags(mut cfg, a) is .Some(bad) {
-        err(bad)
+        report_err(bad)
         return 1
     }
     // Remote data
@@ -342,11 +358,11 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
             [donor.model.RemoteDataCreds { name: remote.name.clone(), access_key_id: ak.clone(), secret_access_key: sk.clone(), session_token: st.clone() }]
         }
     }
-    if donor.vault.exists(dir) catch { _ => false } {
+    if donor.vault.exists(dir) ?? false {
         if !ak.is_empty() {
             donor.vault.put_creds(dir, creds.creds[0].clone()) catch {
                 _ => {
-                    err("cannot update credentials in the vault")
+                    report_err("cannot update credentials in the vault")
                     return 1
                 }
             }
@@ -354,7 +370,7 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
     } else {
         donor.vault.initialize(dir, ident.machine_id, creds) catch {
             _ => {
-                err("cannot initialize the post-quantum vault")
+                report_err("cannot initialize the post-quantum vault")
                 return 1
             }
         }
@@ -363,7 +379,7 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
     if std.sys.Env.var("DONOR_PASSPHRASE") is .Some(p) {
         if !p.is_empty() {
             donor.vault.set_passphrase(dir, p) catch {
-                _ => err("warning: could not add the passphrase envelope")
+                _ => report_err("warning: could not add the passphrase envelope")
             }
         }
     }
@@ -379,7 +395,7 @@ fn cmd_init(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Stdio, std
         if ok {
             outln(msg)
         } else {
-            err(msg)
+            report_err(msg)
             return 1
         }
     } else {
@@ -400,13 +416,13 @@ fn progress_writer(move args: ProgressWriterArgs) needs { std.sys.Fs, std.tasks.
     let stopped = false
     while !stopped {
         if !control_file.is_empty() {
-            let paused = donor.jobfile.read_paused(control_file.clone())
+            let paused = donor.jobfile.read_paused(control_file)
             donor.backup.set_progress_paused(progress, paused)
         }
         let snap = donor.jobfile.snapshot_progress(progress)
         if snap.started_ns != 0u64 {
             snap.pid = std.os.current_pid()
-            donor.jobfile.write_progress(path.clone(), snap)
+            donor.jobfile.write_progress(path, snap)
         }
         let flag = std.sync.Shared.with(done) { d =>
             std.sync.Atomic.load(d, std.sync.Ordering.Acquire)
@@ -414,7 +430,7 @@ fn progress_writer(move args: ProgressWriterArgs) needs { std.sys.Fs, std.tasks.
         if flag {
             break
         }
-        std.tasks.sleep(std.time.millis(100)) catch { _ => {} }
+        std.tasks.sleep(std.time.millis(100)) ?? ()
     }
     std.sync.Shared.release(move progress)
     std.sync.Shared.release(move done)
@@ -426,7 +442,7 @@ fn cmd_backup_progressed(progress_file: str, result_file: str, control_file: str
 } {
     let ctx_opt = load_ctx()
     let .Some((dir, cfg, ident)) = ctx_opt else {
-        donor.jobfile.write_result(result_file.clone(), donor.jobfile.JobResult { ok: false, message: "not set up yet" })
+        donor.jobfile.write_result(result_file, donor.jobfile.JobResult { ok: false, message: "not set up yet" })
         return 1
     }
     let progress = std.sync.Shared.new<donor.backup.BackupProgress>(donor.backup.BackupProgress {})
@@ -448,7 +464,7 @@ fn cmd_backup_progressed(progress_file: str, result_file: str, control_file: str
             std.sync.Shared.release(move wd)
             std.sync.Shared.release(move progress)
             std.sync.Shared.release(move done)
-            donor.jobfile.write_result(result_file.clone(), donor.jobfile.JobResult { ok: false, message: "cannot start progress reporter" })
+            donor.jobfile.write_result(result_file, donor.jobfile.JobResult { ok: false, message: "cannot start progress reporter" })
             return 1
         },
     }
@@ -461,12 +477,12 @@ fn cmd_backup_progressed(progress_file: str, result_file: str, control_file: str
     let final_progress = donor.jobfile.snapshot_progress(progress)
     if final_progress.started_ns != 0u64 {
         final_progress.pid = std.os.current_pid()
-        donor.jobfile.write_progress(progress_file.clone(), final_progress)
+        donor.jobfile.write_progress(progress_file, final_progress)
     }
     std.sync.Shared.release(move progress)
     std.sync.Shared.release(move done)
     let result = donor.jobfile.result_from_report(ok, rep, msg)
-    donor.jobfile.write_result(result_file.clone(), result)
+    donor.jobfile.write_result(result_file, result)
     if ok { 0 } else { 1 }
 }
 
@@ -480,7 +496,7 @@ fn cmd_backup(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Threads,
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     let (ok, rep, msg) = donor.dispatch.backup(dir, cfg, ident)
     if !ok {
-        err(msg)
+        report_err(msg)
         return 1
     }
     outln("snapshot ${rep.snapshot_id}  (${rep.elapsed_ms} ms)")
@@ -488,7 +504,7 @@ fn cmd_backup(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Threads,
     outln("  chunks ${rep.chunk_refs}: ${rep.new_chunks} new (${donor.util.format_bytes(rep.new_bytes)} stored), ${rep.dedup_chunks} reused, ${rep.compressed_chunks} zstd / ${rep.raw_chunks} raw")
     outln("  files served from scan cache: ${rep.reused_files}")
     for e in rep.errors {
-        err("skipped: $e")
+        report_err("skipped: $e")
     }
     if rep.errors.len() > 0 {
         return 1
@@ -500,7 +516,7 @@ fn cmd_sync() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.Hos
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     let (ok, rep, msg) = donor.dispatch.sync(dir, cfg, ident)
     if !ok {
-        err(msg)
+        report_err(msg)
         return 1
     }
     outln("sync done  (${rep.elapsed_ms} ms)")
@@ -520,7 +536,7 @@ fn cmd_snapshots() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, htt
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     let (ok, entries, msg) = donor.dispatch.machines(dir, cfg, ident)
     if !ok {
-        err(msg)
+        report_err(msg)
         return 1
     }
     if entries.len() == 0 {
@@ -540,12 +556,12 @@ fn cmd_snapshots() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, htt
 fn cmd_restore(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     if a.positional.len() < 2 {
-        err("restore needs a snapshot id: donor-cli restore SNAPSHOT --target DIR")
+        report_err("restore needs a snapshot id: donor-cli restore SNAPSHOT --target DIR")
         return 1
     }
     let snapshot_id = a.positional[1].clone()
     let .Some(target) = flag(a, "target") else {
-        err("restore needs --target DIR")
+        report_err("restore needs --target DIR")
         return 1
     }
     let machine_id = flag(a, "machine") ?? cfg.machine_id.clone()
@@ -556,16 +572,17 @@ fn cmd_restore(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks
         only_root: flag(a, "root") ?? ""
         only_prefix: flag(a, "only") ?? ""
         strip_root: !has_flag(a, "with-root")
+        permissions: cfg.apply_permissions && !has_flag(a, "no-permissions")
     }
     let (ok, rep, msg) = donor.dispatch.restore(dir, cfg, ident, machine_id, snapshot_id, opts)
     if !ok {
-        err(msg)
+        report_err(msg)
         return 1
     }
     outln("restored to ${target}  (${rep.elapsed_ms} ms)")
     outln("  files ${rep.files}, dirs ${rep.dirs}, symlinks ${rep.symlinks}, ${donor.util.format_bytes(rep.bytes)}, chunks ${rep.chunks}, skipped ${rep.skipped}")
     for e in rep.errors {
-        err(e)
+        report_err(e)
     }
     if rep.errors.len() > 0 {
         return 1
@@ -577,7 +594,7 @@ fn cmd_machines() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     let (ok, entries, msg) = donor.dispatch.machines(dir, cfg, ident)
     if !ok {
-        err(msg)
+        report_err(msg)
         return 1
     }
     for e in entries {
@@ -605,13 +622,13 @@ fn cmd_startup_refresh(a: Args) -> u8 needs {
 fn cmd_trust(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     if a.positional.len() < 3 {
-        err("trust needs MACHINE_ID PUBKEY_HEX")
+        report_err("trust needs MACHINE_ID PUBKEY_HEX")
         return 1
     }
     let mid = a.positional[1].clone()
     let pk = a.positional[2].clone()
     if donor.identity.hex_to_32(pk) is .None {
-        err("public key must be 64 hex characters")
+        report_err("public key must be 64 hex characters")
         return 1
     }
     let _ = ident
@@ -627,16 +644,31 @@ fn cmd_sync_toggle(a: Args, enable: bool) -> u8 needs { std.os.Libc, std.sys.Env
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     let _ = ident
     if a.positional.len() < 2 {
-        err("expected a key like root_label/path or root_label/.")
+        report_err("expected a key like root_label/path or root_label/.")
         return 1
     }
     let key = a.positional[1].clone()
     if (try key.find("/")).ok() is .None {
-        err("key must look like '<root_label>/<path>' (use '<root_label>/.' for the whole local data folder)")
+        report_err("key must look like '<root_label>/<path>' (use '<root_label>/.' for the whole local data folder)")
         return 1
     }
+    let mode_arg = if a.positional.len() >= 3 { a.positional[2].clone() } else { "" }
     if enable {
-        donor.config.enable_sync(mut cfg, key)
+        if donor.model.can_publish(cfg) {
+            let mode = match mode_arg {
+                "" | "bidirectional" | "both" => donor.model.SyncMode.Bidirectional,
+                "send" | "send-only" | "sendonly" => donor.model.SyncMode.SendOnly,
+                "receive" | "receive-only" | "receiveonly" => donor.model.SyncMode.ReceiveOnly,
+                _ => {
+                    report_err("unknown sync mode: ${a.positional[2]} (use receive|send|bidirectional)")
+                    return 1
+                },
+            }
+            donor.config.set_sync_policy(mut cfg, key, .Some(mode))
+        } else {
+            let pub_id = cfg.sync.approval_publisher.clone()
+            donor.config.approve_sync_path(mut cfg, pub_id, key)
+        }
     } else {
         donor.config.disable_sync(mut cfg, key)
     }
@@ -650,31 +682,31 @@ fn cmd_sync_toggle(a: Args, enable: bool) -> u8 needs { std.os.Libc, std.sys.Env
 fn cmd_promote(a: Args, promote: bool) -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     if a.positional.len() < 2 {
-        err("expected a sync key like root_label/path")
+        report_err("expected a sync key like root_label/path")
         return 1
     }
     let key = a.positional[1].clone()
     if promote {
         let (ok, msg) = donor.dispatch.promote(dir, cfg, ident, key)
         if !ok {
-            err(msg)
+            report_err(msg)
             return 1
         }
-        donor.config.mark_active(mut cfg, key.clone())
+        donor.config.mark_active(mut cfg, key)
         let _ = save_cfg(dir, cfg)
-        outln("$key is now active everywhere")
+        outln("$key is now published as current everywhere")
     } else {
-        let (ok, msg) = donor.dispatch.unpromote(dir, cfg, key.clone())
+        let (ok, msg) = donor.dispatch.unpromote(dir, cfg, key)
         if !ok {
             // Still clear the local marker so the UI reflects the user's intent.
-            donor.config.clear_active(mut cfg, key.clone())
+            donor.config.clear_active(mut cfg, key)
             let _ = save_cfg(dir, cfg)
-            err(msg)
+            report_err(msg)
             return 1
         }
-        donor.config.clear_active(mut cfg, key.clone())
+        donor.config.clear_active(mut cfg, key)
         let _ = save_cfg(dir, cfg)
-        outln("$key is no longer active")
+        outln("$key is no longer published as current")
     }
     0
 }
@@ -682,14 +714,14 @@ fn cmd_promote(a: Args, promote: bool) -> u8 needs { std.os.Libc, std.sys.Host, 
 fn cmd_passphrase(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
     let dir = donor.util.data_dir()
     if a.positional.len() < 2 {
-        err("usage: passphrase set --passphrase P | clear")
+        report_err("usage: passphrase set --passphrase P | clear")
         return 1
     }
     let sub = a.positional[1].clone()
     if sub == "clear" {
         donor.vault.clear_passphrase(dir) catch {
             _ => {
-                err("cannot clear the passphrase envelope")
+                report_err("cannot clear the passphrase envelope")
                 return 1
             }
         }
@@ -697,16 +729,16 @@ fn cmd_passphrase(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
         return 0
     }
     let .Some(pass) = flag_or_env(a, "passphrase", "DONOR_PASSPHRASE") else {
-        err("passphrase set needs --passphrase P or DONOR_PASSPHRASE")
+        report_err("passphrase set needs --passphrase P or DONOR_PASSPHRASE")
         return 1
     }
     if pass.len() < 8 {
-        err("passphrase must be at least 8 characters")
+        report_err("passphrase must be at least 8 characters")
         return 1
     }
     donor.vault.set_passphrase(dir, pass) catch {
         _ => {
-            err("cannot add the passphrase envelope")
+            report_err("cannot add the passphrase envelope")
             return 1
         }
     }
@@ -716,17 +748,17 @@ fn cmd_passphrase(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
 
 fn cmd_kit(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
     if a.positional.len() < 3 {
-        err("usage: kit export FILE --passphrase P | kit import FILE --passphrase P")
+        report_err("usage: kit export FILE --passphrase P | kit import FILE --passphrase P")
         return 1
     }
     let sub = a.positional[1].clone()
     let path = a.positional[2].clone()
     let .Some(pass) = flag_or_env(a, "passphrase", "DONOR_PASSPHRASE") else {
-        err("kit needs --passphrase P or DONOR_PASSPHRASE")
+        report_err("kit needs --passphrase P or DONOR_PASSPHRASE")
         return 1
     }
     if pass.len() < 8 {
-        err("passphrase must be at least 8 characters")
+        report_err("passphrase must be at least 8 characters")
         return 1
     }
     let dir = donor.util.data_dir()
@@ -734,19 +766,19 @@ fn cmd_kit(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
         let .Some((_, cfg, ident)) = load_ctx() else { return 1 }
         let kit = donor.vault.export_recovery(dir, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys, pass) catch {
             _ => {
-                err("cannot build the recovery kit (is the vault unlocked by this device key?)")
+                report_err("cannot build the recovery kit (is the vault unlocked by this device key?)")
                 return 1
             }
         }
         let pdf = donor.kitpdf.render(kit, dir)
         if pdf.is_empty() {
-            err("cannot render the recovery kit PDF")
+            report_err("cannot render the recovery kit PDF")
             return 1
         }
         let kit_path = std.path.normalize(path)
         std.sys.Fs.write_atomic(kit_path, pdf) catch {
             _ => {
-                err("cannot write the recovery kit file")
+                report_err("cannot write the recovery kit file")
                 return 1
             }
         }
@@ -757,24 +789,24 @@ fn cmd_kit(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
     if sub == "import" {
         let bytes = std.sys.Fs.read(std.path.normalize(path)) catch {
             _ => {
-                err("cannot read the recovery kit file")
+                report_err("cannot read the recovery kit file")
                 return 1
             }
         }
         let kit = donor.kitpdf.parse_kit(bytes) ?? {
-            err("recovery kit file is malformed")
+            report_err("recovery kit file is malformed")
             return 1
         }
         let name = flag(a, "name") ?? donor.util.host_name()
         let ident = donor.identity.load_or_create(dir, name) catch {
             _ => {
-                err("cannot create the local machine identity")
+                report_err("cannot create the local machine identity")
                 return 1
             }
         }
         donor.vault.import_recovery(dir, kit, ident.machine_id, pass) catch {
             _ => {
-                err("cannot import the recovery kit (wrong passphrase or damaged file?)")
+                report_err("cannot import the recovery kit (wrong passphrase or damaged file?)")
                 return 1
             }
         }
@@ -791,7 +823,7 @@ fn cmd_kit(a: Args) -> u8 needs { std.os.Libc, std.sys.Host } {
         outln("configure local data and remote data in the app, then sync or restore")
         return 0
     }
-    err("unknown kit subcommand: $sub")
+    report_err("unknown kit subcommand: $sub")
     1
 }
 
@@ -803,7 +835,7 @@ fn cmd_check() -> u8 needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.Ho
         outln("ok: $msg")
         0
     } else {
-        err(msg)
+        report_err(msg)
         1
     }
 }
@@ -839,11 +871,11 @@ fn cmd_backup_schedule(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     let _ = ident
     if a.positional.len() < 2 {
-        err("usage: donor-cli backup-schedule manual|continuous|every|hourly|nightly [--minutes N] [--at HH:MM]")
+        report_err("usage: donor-cli backup-schedule manual|continuous|every|hourly|nightly [--minutes N] [--at HH:MM]")
         return 1
     }
     let .Some(mode) = donor.schedule.parse_backup_mode(a.positional[1].clone()) else {
-        err("unknown backup schedule mode: ${a.positional[1]} (use manual|continuous|every|hourly|nightly)")
+        report_err("unknown backup schedule mode: ${a.positional[1]} (use manual|continuous|every|hourly|nightly)")
         return 1
     }
     cfg.schedule.backup.mode = mode
@@ -851,7 +883,7 @@ fn cmd_backup_schedule(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.
         if parse_secs(v, 1) is .Some(n) {
             cfg.schedule.backup.interval_minutes = n
         } else {
-            err("--minutes must be a positive whole number")
+            report_err("--minutes must be a positive whole number")
             return 1
         }
     }
@@ -861,7 +893,7 @@ fn cmd_backup_schedule(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.
             cfg.schedule.backup.nightly_hour = h
             cfg.schedule.backup.nightly_minute = m
         } else {
-            err("--at must be HH:MM (24-hour)")
+            report_err("--at must be HH:MM (24-hour)")
             return 1
         }
     }
@@ -876,11 +908,11 @@ fn cmd_sync_frequency(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.F
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     let _ = ident
     if a.positional.len() < 2 {
-        err("usage: donor-cli sync-frequency manual|immediate|delayed [--delay-secs N] [--poll-secs N]")
+        report_err("usage: donor-cli sync-frequency manual|immediate|delayed [--delay-secs N] [--poll-secs N]")
         return 1
     }
     let .Some(freq) = donor.schedule.parse_sync_frequency(a.positional[1].clone()) else {
-        err("unknown sync frequency: ${a.positional[1]} (use manual|immediate|delayed)")
+        report_err("unknown sync frequency: ${a.positional[1]} (use manual|immediate|delayed)")
         return 1
     }
     cfg.schedule.sync.frequency = freq
@@ -888,7 +920,7 @@ fn cmd_sync_frequency(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.F
         if parse_secs(v, 1) is .Some(n) {
             cfg.schedule.sync.delay_secs = n
         } else {
-            err("--delay-secs must be a positive whole number")
+            report_err("--delay-secs must be a positive whole number")
             return 1
         }
     }
@@ -896,7 +928,7 @@ fn cmd_sync_frequency(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.F
         if parse_secs(v, 1) is .Some(n) {
             cfg.schedule.sync.poll_secs = n
         } else {
-            err("--poll-secs must be a positive whole number")
+            report_err("--poll-secs must be a positive whole number")
             return 1
         }
     }
@@ -904,7 +936,7 @@ fn cmd_sync_frequency(a: Args) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.F
         if parse_secs(v, 1) is .Some(n) {
             cfg.schedule.sync.reconcile_secs = n
         } else {
-            err("--reconcile-secs must be a positive whole number")
+            report_err("--reconcile-secs must be a positive whole number")
             return 1
         }
     }
@@ -928,7 +960,7 @@ fn cmd_daemon(a: Args) -> u8 needs {
     let rt = donor.daemon.load_runtime(dir)
     let ran = donor.daemon.tick(dir, cfg, ident, mut rt, now)
     rt.status.updated_at = now
-    let _ = donor.daemon.save_status(dir, rt.status.clone())
+    let _ = donor.daemon.save_status(dir, rt.status)
     outln(if ran { "daemon tick: ran due work" } else { "daemon tick: nothing due" })
     print_daemon_status(dir, cfg, rt.status)
     if !rt.status.last_backup_error.is_empty() || !rt.status.last_sync_error.is_empty() {
@@ -943,8 +975,8 @@ fn cmd_daemon_status() -> u8 needs {
     let .Some((dir, cfg, ident)) = load_ctx() else { return 1 }
     let _ = ident
     let unit = donor.service.unit_path()
-    let unit_ok = std.sys.Fs.exists(unit) catch { _ => false }
-    outln("unit             ${if unit_ok { unit.clone() } else { "not installed".clone() }}")
+    let unit_ok = donor.util.exists_quiet(unit)
+    outln("unit             ${if unit_ok { unit.clone() } else { "not installed" }}")
     if unit_ok {
         outln("service          ${donor.service.active_state()}")
     }
@@ -955,10 +987,10 @@ fn cmd_daemon_status() -> u8 needs {
 
 fn cmd_service(a: Args) -> u8 needs {
     std.os.Libc, std.sys.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process,
-    std.sys.Clock, std.tasks.Tasks, http.HostLookup
+    std.sys.Clock
 } {
     if a.positional.len() < 2 {
-        err("usage: donor-cli service install [--linger] | uninstall | start | stop | restart | status")
+        report_err("usage: donor-cli service install [--linger] | uninstall | start | stop | restart | status")
         return 1
     }
     let sub = a.positional[1].clone()
@@ -966,7 +998,7 @@ fn cmd_service(a: Args) -> u8 needs {
         "install" => {
             let exe = flag(a, "exe") ?? donor.service.resolve_cli_exe()
             if exe.trim().is_empty() {
-                err("cannot locate donor-cli; pass --exe /path/to/donor-cli")
+                report_err("cannot locate donor-cli; pass --exe /path/to/donor-cli")
                 return 1
             }
             let (ok, msg) = donor.service.install(exe, donor.util.data_dir(), has_flag(a, "linger"))
@@ -974,13 +1006,13 @@ fn cmd_service(a: Args) -> u8 needs {
                 outln(msg)
                 0
             } else {
-                err(msg)
+                report_err(msg)
                 1
             }
         },
         "uninstall" => {
             let (ok, msg) = donor.service.uninstall()
-            if ok { outln(msg); 0 } else { err(msg); 1 }
+            if ok { outln(msg); 0 } else { report_err(msg); 1 }
         },
         "start" | "stop" | "restart" => {
             let (ok, msg) = match sub {
@@ -988,11 +1020,11 @@ fn cmd_service(a: Args) -> u8 needs {
                 "stop" => donor.service.stop(),
                 _ => donor.service.restart(),
             }
-            if ok { outln("${sub}: $msg"); 0 } else { err("${sub} failed: $msg"); 1 }
+            if ok { outln("${sub}: $msg"); 0 } else { report_err("${sub} failed: $msg"); 1 }
         },
         "status" => cmd_daemon_status(),
         _ => {
-            err("unknown service subcommand: $sub")
+            report_err("unknown service subcommand: $sub")
             1
         },
     }
@@ -1038,7 +1070,7 @@ fn run(a: Args) -> u8 needs { std.os.Libc, std.sys.Host, std.sys.Threads, std.ta
             0
         }
         _ => {
-            err("unknown command: $cmd (run with --help)")
+            report_err("unknown command: $cmd (run with --help)")
             2
         }
     }

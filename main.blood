@@ -76,9 +76,6 @@ pub fn main() -> u8 {
                     .WindowDrag => {
                         let _ = HostIcons.begin_move()
                     },
-                    .WindowResize(edge) => {
-                        let _ = HostIcons.begin_resize(edge)
-                    },
                     .WindowMinimize => {
                         let _ = HostIcons.minimize()
                     },

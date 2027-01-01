@@ -28,16 +28,69 @@ pub fn load(dir: str) -> donor.model.MachineConfig needs { std.sys.Fs } fails { 
     if cfg.version != 1 || cfg.machine_id.is_empty() {
         fail .Malformed
     }
+    migrate_sync_settings(mut cfg)
     cfg
+}
+
+/// Migrates legacy binary `sync.enabled` + machine-wide `sync.direction` configs into per-path
+/// policies (publishers) or approved receiver paths (sync-only / Restore machines).
+pub fn migrate_sync_settings(mut cfg: donor.model.MachineConfig) {
+    if cfg.sync.policies.len() == 0u64 && cfg.sync.enabled.len() > 0u64 {
+        if donor.model.can_publish(cfg) {
+            let mode = match cfg.sync.direction {
+                "SendOnly" => donor.model.SyncMode.SendOnly,
+                "ReceiveOnly" => donor.model.SyncMode.ReceiveOnly,
+                _ => donor.model.SyncMode.Bidirectional,
+            }
+            for k in cfg.sync.enabled {
+                let exists = false
+                for p in cfg.sync.policies {
+                    if p.key == k {
+                        exists = true
+                    }
+                }
+                if !exists {
+                    cfg.sync.policies.push(donor.model.SyncPolicy { key: k.clone(), mode })
+                }
+            }
+        } else {
+            for k in cfg.sync.enabled {
+                add_unique_key(mut cfg.sync.approved, k.clone())
+            }
+            cfg.sync.approval = .Manual
+        }
+    }
+    cfg.sync.enabled = []
+    cfg.sync.direction = ""
+}
+
+fn add_unique_key(mut keys: Vec<str>, key: str) {
+    for k in keys {
+        if k == key {
+            return
+        }
+    }
+    keys.push(key.clone())
+}
+
+fn remove_key(mut keys: Vec<str>, key: str) {
+    let kept: Vec<str> = []
+    for k in keys {
+        if k != key {
+            kept.push(k.clone())
+        }
+    }
+    keys = kept
 }
 
 /// Loads the config or returns `None` when this is a first run.
 pub fn try_load(dir: str) -> Option<donor.model.MachineConfig> needs { std.sys.Fs } {
-    let present = exists(dir) catch { _ => return .None }
+    let present = exists(dir) ?? false
     if !present {
         return .None
     }
-    let cfg = load(dir) catch { _ => return .None }
+    let cfg_opt: Option<donor.model.MachineConfig> = try load(dir)
+    let .Some(cfg) = cfg_opt else { return .None }
     .Some(cfg)
 }
 
@@ -64,6 +117,7 @@ pub fn default_config(machine_id: str, name: str) -> donor.model.MachineConfig {
             backup: donor.model.BackupSchedule { mode: .Hourly }
             sync: donor.model.SyncSchedule { frequency: .Immediate }
         }
+        apply_permissions: true
     }
 }
 
@@ -113,13 +167,13 @@ pub fn remove_local_data(mut cfg: donor.model.MachineConfig, label: str) {
         }
     }
     cfg.local_data = kept
-    let kept_pol: Vec<str> = []
-    for k in cfg.sync.enabled {
-        if donor.model.key_root(k) != label {
-            kept_pol.push(k.clone())
+    let kept_pol: Vec<donor.model.SyncPolicy> = []
+    for p in cfg.sync.policies {
+        if donor.model.key_root(p.key) != label {
+            kept_pol.push(p.clone())
         }
     }
-    cfg.sync.enabled = kept_pol
+    cfg.sync.policies = kept_pol
     let kept_active: Vec<str> = []
     for k in cfg.sync.active {
         if donor.model.key_root(k) != label {
@@ -127,6 +181,20 @@ pub fn remove_local_data(mut cfg: donor.model.MachineConfig, label: str) {
         }
     }
     cfg.sync.active = kept_active
+    let kept_approved: Vec<str> = []
+    for k in cfg.sync.approved {
+        if donor.model.key_root(k) != label {
+            kept_approved.push(k.clone())
+        }
+    }
+    cfg.sync.approved = kept_approved
+    let kept_ignored: Vec<str> = []
+    for k in cfg.sync.ignored {
+        if donor.model.key_root(k) != label {
+            kept_ignored.push(k.clone())
+        }
+    }
+    cfg.sync.ignored = kept_ignored
 }
 
 /// Stable identifier for remote data, used to key local chunk caches.
@@ -161,25 +229,29 @@ pub fn remote_data_summary(dest: donor.model.RemoteData) -> str {
     }
 }
 
-/// Adds a sync policy for a folder or file key (`"<root>/<rel>"`, `"<root>/"` for all local data).
-pub fn enable_sync(mut cfg: donor.model.MachineConfig, key: str) {
-    for k in cfg.sync.enabled {
-        if k == key {
-            return
+/// Adds or replaces a per-path sync policy. `None` removes the exact policy (Not synced).
+pub fn set_sync_policy(mut cfg: donor.model.MachineConfig, key: str, mode: Option<donor.model.SyncMode>) {
+    if mode is .None {
+        disable_sync(mut cfg, key)
+        return
+    }
+    let .Some(m) = mode else { return }
+    let found = false
+    for i in 0..cfg.sync.policies.len() {
+        if cfg.sync.policies[i].key == key {
+            cfg.sync.policies[i].mode = m
+            found = true
         }
     }
-    cfg.sync.enabled.push(key.clone())
+    if !found {
+        cfg.sync.policies.push(donor.model.SyncPolicy { key: key.clone(), mode: m })
+    }
+    if !donor.model.mode_can_send(m) {
+        clear_active_for(mut cfg, key)
+    }
 }
 
-/// Removes a sync policy and any active marker beneath it.
-pub fn disable_sync(mut cfg: donor.model.MachineConfig, key: str) {
-    let kept: Vec<str> = []
-    for k in cfg.sync.enabled {
-        if k != key {
-            kept.push(k.clone())
-        }
-    }
-    cfg.sync.enabled = kept
+fn clear_active_for(mut cfg: donor.model.MachineConfig, key: str) {
     let kept_active: Vec<str> = []
     for k in cfg.sync.active {
         if k != key && !donor.model.policy_covers(key, donor.model.key_root(k), donor.model.key_path(k)) {
@@ -187,6 +259,89 @@ pub fn disable_sync(mut cfg: donor.model.MachineConfig, key: str) {
         }
     }
     cfg.sync.active = kept_active
+}
+
+/// Removes a sync policy and any active marker beneath it. On receive-only machines removes the
+/// approval instead.
+pub fn disable_sync(mut cfg: donor.model.MachineConfig, key: str) {
+    if !donor.model.can_publish(cfg) {
+        let kept: Vec<str> = []
+        for k in cfg.sync.approved {
+            if k != key {
+                kept.push(k.clone())
+            }
+        }
+        cfg.sync.approved = kept
+        return
+    }
+    let kept: Vec<donor.model.SyncPolicy> = []
+    for p in cfg.sync.policies {
+        if p.key != key {
+            kept.push(p.clone())
+        }
+    }
+    cfg.sync.policies = kept
+    clear_active_for(mut cfg, key)
+}
+
+/// Marks `key` as approved for the current publisher. Approving a folder also accepts future
+/// descendants. Removes an identical ignore entry.
+pub fn approve_sync_path(mut cfg: donor.model.MachineConfig, publisher_id: str, key: str) {
+    if cfg.sync.approval_publisher.is_empty() && !publisher_id.is_empty() {
+        cfg.sync.approval_publisher = publisher_id.clone()
+    }
+    remove_key(mut cfg.sync.ignored, key)
+    add_unique_key(mut cfg.sync.approved, key)
+}
+
+/// Ignores `key` (and descendants when it is a folder). Removes approvals it covers.
+pub fn ignore_sync_path(mut cfg: donor.model.MachineConfig, publisher_id: str, key: str) {
+    if cfg.sync.approval_publisher.is_empty() && !publisher_id.is_empty() {
+        cfg.sync.approval_publisher = publisher_id.clone()
+    }
+    let kept_approved: Vec<str> = []
+    for k in cfg.sync.approved {
+        if !donor.model.policy_covers(key, donor.model.key_root(k), donor.model.key_path(k)) {
+            kept_approved.push(k.clone())
+        }
+    }
+    cfg.sync.approved = kept_approved
+    add_unique_key(mut cfg.sync.ignored, key)
+}
+
+/// Removes an ignore entry, making the path pending again in Manual mode.
+pub fn restore_sync_path(mut cfg: donor.model.MachineConfig, key: str) {
+    remove_key(mut cfg.sync.ignored, key)
+}
+
+/// Records the primary publisher whose manifest approvals belong to. A different publisher
+/// clears the old approvals; the first observed publisher keeps migrated legacy approvals.
+pub fn note_sync_publisher(mut cfg: donor.model.MachineConfig, publisher_id: str) -> bool {
+    if publisher_id.is_empty() {
+        return false
+    }
+    if cfg.sync.approval_publisher == publisher_id {
+        return false
+    }
+    if !cfg.sync.approval_publisher.is_empty() {
+        cfg.sync.approved = []
+        cfg.sync.ignored = []
+    }
+    cfg.sync.approval_publisher = publisher_id.clone()
+    true
+}
+
+/// Snapshots every currently offered row key as approved (used when switching Automatic -> Manual
+/// so existing synced items do not suddenly stop).
+pub fn snapshot_sync_approvals(mut cfg: donor.model.MachineConfig, publisher_id: str, keys: [str]) {
+    if !publisher_id.is_empty() {
+        cfg.sync.approval_publisher = publisher_id.clone()
+    }
+    for k in keys {
+        if !donor.model.receiver_path_ignored(cfg.sync, donor.model.key_root(k), donor.model.key_path(k)) {
+            add_unique_key(mut cfg.sync.approved, k)
+        }
+    }
 }
 
 /// Marks a path as "active everywhere".

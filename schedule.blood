@@ -168,10 +168,10 @@ pub fn backoff_secs(failures: u64) -> u64 {
 /// Human-readable backup cadence for status, UI and CLI output.
 pub fn backup_summary(s: donor.model.BackupSchedule) -> str {
     match s.mode {
-        .Manual => "manual only".clone(),
+        .Manual => "manual only",
         .Continuous => "continuous (every ${backup_interval_secs(s) / 60} min)".clone(),
         .Every => "every ${backup_interval_secs(s) / 60} min".clone(),
-        .Hourly => "hourly".clone(),
+        .Hourly => "hourly",
         .Nightly => "nightly at ${format_hhmm(s.nightly_hour, s.nightly_minute)}".clone(),
     }
 }
@@ -179,7 +179,7 @@ pub fn backup_summary(s: donor.model.BackupSchedule) -> str {
 /// Human-readable sync cadence.
 pub fn sync_summary(s: donor.model.SyncSchedule) -> str {
     match s.frequency {
-        .Manual => "manual only".clone(),
+        .Manual => "manual only",
         .Immediate => "immediate (check every ${sync_poll_secs(s)}s, rescan every ${sync_reconcile_secs(s)}s)".clone(),
         .Delayed => "delayed (${if s.delay_secs < 1 { 1 } else { s.delay_secs }}s settle, check every ${sync_poll_secs(s)}s, rescan every ${sync_reconcile_secs(s)}s)".clone(),
     }
@@ -219,8 +219,10 @@ pub fn parse_hhmm(text: str) -> Option<(u8, u8)> {
     if colon == 0 || colon + 1 >= t.len() {
         return .None
     }
-    let h = std.num.parse_u64(t[0..colon].clone()) catch { _ => return .None }
-    let m = std.num.parse_u64(t[colon + 1..].clone()) catch { _ => return .None }
+    let h_opt: Option<u64> = try std.num.parse_u64(t[0..colon].clone())
+    let .Some(h) = h_opt else { return .None }
+    let m_opt: Option<u64> = try std.num.parse_u64(t[colon + 1..].clone())
+    let .Some(m) = m_opt else { return .None }
     if h > 23 || m > 59 {
         return .None
     }

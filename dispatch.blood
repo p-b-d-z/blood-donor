@@ -31,6 +31,9 @@ pub struct SyncCatalogInfo {
     pub primary_machine_id: str = ""
     pub primary_name: str = ""
     pub keys: Vec<str> = []
+    /// The primary publisher's signed sync tree (one entry per file/symlink), used by receivers
+    /// to show the available manifest before approval.
+    pub entries: Vec<donor.model.SyncEntry> = []
     pub message: str = ""
 }
 
@@ -44,36 +47,6 @@ fn store_err_text(e: donor.store.StoreError) -> str {
         .Io => "local I/O error"
         .Config => "remote data is not configured completely"
         .Unsupported => "unsupported operation",
-    }
-}
-
-fn identity_err_text(e: donor.identity.IdentityError) -> str {
-    match e {
-        .Io => "cannot read or write the machine identity"
-        .Malformed => "machine identity is malformed"
-        .Keygen => "cannot generate a key",
-    }
-}
-
-fn restore_err_text(e: donor.restore.RestoreError) -> str {
-    match e {
-        .UntrustedManifest => "the snapshot is not signed by a trusted machine key"
-        .Corrupt => "a chunk failed verification while restoring"
-        .UnsafePath => "the snapshot contains an unsafe path"
-        .Io => "cannot write the restored files",
-    }
-}
-
-fn vault_err_text(e: donor.vault.VaultError) -> str {
-    match e {
-        .Io => "cannot read or write the vault"
-        .Malformed => "vault file is malformed"
-        .Crypto => "vault cryptography failed"
-        .NotInitialized => "vault is not initialized"
-        .BadPassphrase => "wrong passphrase"
-        .BadDeviceKey => "the device key cannot open this vault"
-        .Kdf => "key derivation failed"
-        .Keygen => "key generation failed",
     }
 }
 
@@ -113,23 +86,15 @@ fn process_alive(pid: u32) -> bool needs { std.sys.Process } {
     if pid == 0 {
         return false
     }
-    try {
-        std.sys.Process.kill(pid.to_u64(), 0)?
-        true
-    } catch {
-        _ => false
-    }
+    let killed: Option<()> = try std.sys.Process.kill(pid.to_u64(), 0)
+    killed.is_some()
 }
 
 /// Reads the active operation marker. Missing, malformed or stale (dead holder) markers return
 /// `None` so a crash never leaves the UI stuck reporting an operation forever.
 pub fn load_operation(dir: str) -> Option<OperationStatus> needs { std.sys.Fs, std.sys.Process } {
     let path = operation_status_path(dir)
-    let present = std.sys.Fs.exists(path) catch { _ => false }
-    if !present {
-        return .None
-    }
-    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let .Some(text) = donor.util.read_text_opt(path) else { return .None }
     let st = std.json.decode<OperationStatus>(text) ?? return .None
     if st.version != OP_STATUS_VERSION || st.kind.is_empty() || !process_alive(st.pid) {
         return .None
@@ -140,12 +105,12 @@ pub fn load_operation(dir: str) -> Option<OperationStatus> needs { std.sys.Fs, s
 /// User-facing lowercase operation name.
 pub fn operation_title(kind: str) -> str {
     match kind {
-        "backup" => "backup".clone(),
-        "sync" => "sync".clone(),
-        "promote" => "promote".clone(),
-        "unpromote" => "unpromote".clone(),
-        "restore" => "restore".clone(),
-        _ => "operation".clone(),
+        "backup" => "backup",
+        "sync" => "sync",
+        "promote" => "promote",
+        "unpromote" => "unpromote",
+        "restore" => "restore",
+        _ => "operation",
     }
 }
 
@@ -174,8 +139,13 @@ fn busy_message(dir: str, action: str) -> str needs { std.sys.Fs, std.sys.Proces
 /// operations at once. Returns `None` when the lock cannot open or another operation already
 /// holds it, so duplicate workers fail fast instead of queueing behind a running operation.
 priv fn lock_op(dir: str, kind: str, origin: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    std.sys.Fs.make_dir_all(dir) catch { _ => return .None }
-    let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(dir, "op"), .Exclusive) catch { _ => return .None } else {
+    if !donor.util.make_dir_all_quiet(dir) {
+        return .None
+    }
+    let lock_opt = std.sys.Fs.try_lock_path(std.path.join(dir, "op"), .Exclusive) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let .Some(lock) = lock_opt else {
         return .None
     }
     let status = OperationStatus {
@@ -184,13 +154,13 @@ priv fn lock_op(dir: str, kind: str, origin: str) -> Option<std.sys.Fs.Lock> nee
         pid: std.sys.Process.pid()
         started_at: std.sys.Clock.wall().ns
     }
-    std.sys.Fs.write_atomic(operation_status_path(dir), std.json.encode(status)) catch { _ => {} }
+    let _ = donor.util.write_atomic_quiet(operation_status_path(dir), std.json.encode(status))
     .Some(lock)
 }
 
 /// Clears the active-operation marker while the lock is still held, then releases the lock.
 priv fn release_op(dir: str, move lock: std.sys.Fs.Lock) needs { std.sys.Fs } {
-    std.sys.Fs.remove(operation_status_path(dir)) catch { _ => {} }
+    let _ = donor.util.remove_quiet(operation_status_path(dir))
     std.sys.Fs.Lock.release(move lock)
 }
 
@@ -222,7 +192,7 @@ fn backup_impl(
     progress: std.sync.Shared<donor.backup.BackupProgress>,
 ) -> (bool, donor.backup.BackupReport, str) needs {
     std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks,
-    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Poll, std.sys.TlsRoots,
     http.HostLookup, tls.Tls
 } {
     if !donor.model.does_backups(cfg) {
@@ -273,7 +243,7 @@ pub fn backup_with_progress(
     progress: std.sync.Shared<donor.backup.BackupProgress>,
 ) -> (bool, donor.backup.BackupReport, str) needs {
     std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks,
-    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots,
+    std.sys.Net, std.sys.Poll, std.sys.TlsRoots,
     http.HostLookup, tls.Tls
 } {
     backup_impl(dir, cfg, ident, reason, env, progress)
@@ -286,7 +256,7 @@ pub fn backup(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Ident
 
 // ── sync ─────────────────────────────────────────────────────────────────────
 
-fn sync_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, donor.sync.SyncReport, str) needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } {
+fn sync_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> (bool, donor.sync.SyncReport, str) needs { donor.store.BlobStore, std.sys.Fs, std.os.Libc, std.sys.Clock } {
     let res = donor.sync.run_sync(dir, cfg, ident) catch {
         donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, donor.sync.SyncReport {}, "sync failed: remote data or local I/O error"),
     }
@@ -300,7 +270,7 @@ fn finish_sync(
     rep: donor.sync.SyncReport,
     msg: str,
     started_ns: u64,
-) -> (bool, donor.sync.SyncReport, str) needs { std.sys.Fs, std.sys.Clock } {
+) -> (bool, donor.sync.SyncReport, str) needs { std.sys.Fs } {
     let _ = started_ns
     if ok && rep.events.len() > 0u64 {
         let events = rep.events.clone()
@@ -419,14 +389,15 @@ pub fn unpromote(dir: str, cfg: donor.model.MachineConfig, key: str) -> (bool, s
 /// Fetches the primary publisher's advertised sync catalog for display on receiver machines.
 pub fn sync_catalog_with(cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> SyncCatalogInfo needs { donor.store.BlobStore } {
     let info = SyncCatalogInfo {}
-    let primary = donor.sync.primary_manifest(cfg.clone(), ident) ?? {
-        info.message = "No trusted primary publisher is available yet.".clone()
+    let primary = donor.sync.primary_manifest(cfg, ident) ?? {
+        info.message = "No trusted primary publisher is available yet."
         return info
     }
     info.ok = true
     info.primary_machine_id = primary.body.machine_id.clone()
     info.primary_name = primary.body.name.clone()
     info.keys = primary.body.sync_catalog.clone()
+    info.entries = primary.body.sync.clone()
     info
 }
 
@@ -462,9 +433,16 @@ fn machines_with(dir: str, cfg: donor.model.MachineConfig, ident: donor.model.Id
         donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, out, "cannot list machines in remote data"),
     }
     for pid in ids {
-        let got = donor.manifest.get_manifest("", pid) catch { _ => continue }
+        let got_opt: Option<donor.model.SignedManifest> = try donor.manifest.get_manifest("", pid)
+        let .Some(got) = got_opt else { continue }
         let sig_ok = got.body.machine_id == pid && donor.manifest.manifest_signature_ok(got)
-        let trusted = donor.manifest.trust_check(got.body.machine_id, got.body.ed25519_pub, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys)
+        let trusted = donor.manifest.trust_check(donor.manifest.TrustQuery {
+            machine_id: got.body.machine_id.clone()
+            pub_hex: got.body.ed25519_pub.clone()
+            self_id: cfg.machine_id.clone()
+            self_pub: ident.ed25519_pub.clone()
+            trusted_keys: cfg.trusted_keys.clone()
+        })
         out.push(MachineEntry {
             machine_id: pid.clone()
             name: got.body.name.clone()
@@ -516,7 +494,7 @@ fn restore_with(
     machine_id: str,
     snapshot_id: str,
     opts: donor.restore.RestoreOptions,
-) -> (bool, donor.restore.RestoreReport, str) needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } {
+) -> (bool, donor.restore.RestoreReport, str) needs { donor.store.BlobStore, std.sys.Fs, std.os.Libc, std.sys.Clock } {
     let m = donor.manifest.get_manifest("", machine_id) catch {
         donor.store.StoreError.NotFound => return (false, donor.restore.RestoreReport {}, "manifest for that machine was not found"),
         donor.store.StoreError.BadResponse => return (false, donor.restore.RestoreReport {}, "manifest for that machine is unreadable"),
@@ -525,7 +503,7 @@ fn restore_with(
     if m.body.machine_id != machine_id || !donor.manifest.manifest_signature_ok(m) {
         return (false, donor.restore.RestoreReport {}, "manifest signature is invalid")
     }
-    if !donor.manifest.trust_check(m.body.machine_id, m.body.ed25519_pub, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys) {
+    if !donor.manifest.manifest_trusted(m, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys) {
         return (false, donor.restore.RestoreReport {}, "manifest is signed by a machine this one does not trust yet")
     }
     let snap = donor.restore.fetch_verified_snapshot_root(m, snapshot_id) catch {
@@ -580,40 +558,6 @@ pub fn restore(
     }
 }
 
-/// Total bytes currently stored under the configured remote data prefix.
-pub fn remote_data_used_bytes(dir: str, cfg: donor.model.MachineConfig) -> (bool, u64, str) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
-    if cfg.remote_data.kind == .LocalFolder {
-        let folder = local_folder(cfg.remote_data)
-        if folder.is_empty() {
-            return (false, 0, "no local folder is configured")
-        }
-        provide { donor.store.Dir(folder) } {
-            return remote_data_used_bytes_with()
-        }
-    }
-    let rcfg = donor.s3.reactor_config(donor.s3.insecure_for(cfg.remote_data))
-    provide { http.Client.Reactor(rcfg) } {
-        let creds = donor.vault.get_creds(dir, cfg.remote_data.name)
-        let scfg = donor.s3.resolve_config(cfg.remote_data, creds, donor.s3.insecure_for(cfg.remote_data)) catch {
-            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, 0, "cannot resolve the remote data configuration or credentials"),
-        }
-        provide { donor.s3.S3(scfg) } {
-            return remote_data_used_bytes_with()
-        }
-    }
-}
-
-fn remote_data_used_bytes_with() -> (bool, u64, str) needs { donor.store.BlobStore } {
-    let objs = donor.store.BlobStore.list("") catch {
-        donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported | donor.store.StoreError.NotFound => return (false, 0, "cannot list remote data"),
-    }
-    let total: u64 = 0
-    for o in objs {
-        total += o.size
-    }
-    (true, total, "")
-}
-
 /// Tests that the configured remote data is reachable with the stored credentials.
 pub fn check_remote_data(dir: str, cfg: donor.model.MachineConfig) -> (bool, str) needs { std.os.Libc, std.sys.Host, std.tasks.Tasks, http.HostLookup, tls.Tls } {
     if cfg.remote_data.kind == .LocalFolder {
@@ -622,8 +566,10 @@ pub fn check_remote_data(dir: str, cfg: donor.model.MachineConfig) -> (bool, str
             return (false, "no local folder is configured")
         }
         provide { donor.store.Dir(folder) } {
-            let ok = donor.store.BlobStore.list("machines/") catch { _ => return (false, "cannot read the local folder") }
-            let _ = ok
+            let list_opt: Option<Vec<donor.store.ObjectInfo>> = try donor.store.BlobStore.list("machines/")
+            if list_opt is .None {
+                return (false, "cannot read the local folder")
+            }
             return (true, "local folder is writable")
         }
     }
@@ -634,7 +580,10 @@ pub fn check_remote_data(dir: str, cfg: donor.model.MachineConfig) -> (bool, str
             donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => return (false, "remote data configuration or credentials are incomplete"),
         }
         provide { donor.s3.S3(scfg) } {
-            let _ = donor.store.BlobStore.list("machines/") catch { _ => return (false, "remote data refused the request") }
+            let list_opt: Option<Vec<donor.store.ObjectInfo>> = try donor.store.BlobStore.list("machines/")
+            if list_opt is .None {
+                return (false, "remote data refused the request")
+            }
             return (true, "remote data is reachable")
         }
     }

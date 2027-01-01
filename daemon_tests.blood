@@ -30,6 +30,44 @@ priv fn base_cfg(ident: donor.model.Identity, src: str, bucket: str) -> donor.mo
     cfg
 }
 
+const OPEN_ATTEMPTS: u64 = 6u64
+const OPEN_RETRY_STEP_MS: i64 = 25i64
+const INSTANCE_LIMIT_GUIDANCE: str = "inotify instance limit reached: close other inotify watchers or raise fs.inotify.max_user_instances"
+
+priv fn is_instance_limit(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } if code == std.os.ENOSPC || code == std.os.EMFILE || code == std.os.ENFILE => true,
+        _ => false,
+    }
+}
+
+/// Returns actionable guidance when the per-user inotify instance limit is saturated, otherwise "".
+priv fn instance_limit_reason() -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let attempt = 0u64
+    let reason = ""
+    while attempt < OPEN_ATTEMPTS {
+        if attempt > 0u64 {
+            std.time.sleep(std.time.millis(OPEN_RETRY_STEP_MS * attempt.to_i64()))
+        }
+        let opened: Option<std.sys.LinuxWatchHandles> = try {
+            .Some(std.sys.pal_watch_linux_open()?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if is_instance_limit(kind) {
+                    reason = INSTANCE_LIMIT_GUIDANCE
+                }
+                .None
+            }
+        }
+        if opened is .Some(handles) {
+            std.sys.pal_watch_linux_close(handles.ifd, handles.ep)
+            return ""
+        }
+        attempt += 1
+    }
+    reason
+}
+
 test "backup schedules: manual, continuous, every, hourly and nightly due/next math" {
     let now: i64 = 500i64 * DAY_SEC * SEC + 12i64 * 3600i64 * SEC
     let hourly = donor.model.BackupSchedule { mode: .Hourly }
@@ -266,7 +304,7 @@ test "daemon tick delayed sync waits for the settle window; immediate syncs on n
         let cfg = base_cfg(ident, src, bucket)
         cfg.schedule.backup = donor.model.BackupSchedule { mode: .Manual }
         let root = cfg.local_data[0].label.clone()
-        cfg.sync.enabled = ["$root/."]
+        cfg.sync.policies = [donor.model.SyncPolicy { key: "$root/.", mode: .Bidirectional }]
         cfg.schedule.sync = donor.model.SyncSchedule { frequency: .Delayed, poll_secs: 1, delay_secs: 10 }
         let rt = donor.daemon.DaemonRuntime {}
 
@@ -360,6 +398,10 @@ test "UI schedule handlers persist backup cadence and sync frequency" {
 
 test "inotify watcher flags sync changes, ignores excluded/private paths, and rearms on new dirs" {
     provide { std.sys.Host, std.os.Libc } {
+        let unavailable = instance_limit_reason()
+        if !unavailable.is_empty() {
+            std.test.skip(unavailable)
+        }
         let t = std.r#test.TempDir.with_prefix("donor-watcher")?
         defer std.r#test.TempDir.close_quiet(move t)
         let src = t.join("src")?
@@ -370,10 +412,13 @@ test "inotify watcher flags sync changes, ignores excluded/private paths, and re
         write(std.path.join(src, "private/secret.txt"), "private")?
         let ident = donor.identity.create(data, "watch-machine")?
         let cfg = base_cfg(ident, src, bucket)
-        cfg.sync.enabled = ["src/Documents"]
+        cfg.sync.policies = [donor.model.SyncPolicy { key: "src/Documents", mode: .Bidirectional }]
         cfg.exclusions = [donor.exclude.Rule { kind: .Folder, pattern: ".cache", enabled: true }]
         let w = donor.watcher.Watcher {}
         donor.watcher.ensure(mut w, cfg, data)
+        if !w.active && w.resource_limited {
+            std.test.skip(w.unavailable_reason)
+        }
         assert w.active
         assert w.watch_count >= 1
         assert !donor.watcher.drain(mut w)
@@ -401,6 +446,10 @@ test "inotify watcher flags sync changes, ignores excluded/private paths, and re
 
 test "daemon tick uses inotify early and falls back to reconcile when an event is missed" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
+        let unavailable = instance_limit_reason()
+        if !unavailable.is_empty() {
+            std.test.skip(unavailable)
+        }
         let t = std.r#test.TempDir.with_prefix("donor-daemon-watch-tick")?
         defer std.r#test.TempDir.close_quiet(move t)
         let src = t.join("src")?
@@ -410,7 +459,7 @@ test "daemon tick uses inotify early and falls back to reconcile when an event i
         let ident = donor.identity.create(data, "watch-tick")?
         let cfg = base_cfg(ident, src, bucket)
         cfg.schedule.backup = donor.model.BackupSchedule { mode: .Manual }
-        cfg.sync.enabled = ["src/Documents"]
+        cfg.sync.policies = [donor.model.SyncPolicy { key: "src/Documents", mode: .Bidirectional }]
         cfg.schedule.sync = donor.model.SyncSchedule {
             frequency: .Immediate
             poll_secs: 5
@@ -421,6 +470,9 @@ test "daemon tick uses inotify early and falls back to reconcile when an event i
 
         let base = std.sys.Clock.wall().ns
         let _ = donor.daemon.tick(data, cfg, ident, mut rt, base)
+        if !rt.watcher.active && rt.watcher.resource_limited {
+            std.test.skip(rt.watcher.unavailable_reason)
+        }
         assert rt.watcher.active && rt.status.watcher_active
         assert rt.status.last_sync_attempt_at == base
         // Change a synced file; the watcher notices it long before the 1h reconcile timer.
@@ -466,7 +518,7 @@ test "sync fingerprint tracks only sync-enabled paths and detects edits/deletion
         write(std.path.join(src, "private/secret.txt"), "secret")?
         let ident = donor.identity.create(data, "fp-machine")?
         let cfg = base_cfg(ident, src, bucket)
-        cfg.sync.enabled = ["src/Documents"]
+        cfg.sync.policies = [donor.model.SyncPolicy { key: "src/Documents", mode: .Bidirectional }]
         let fp1 = donor.scan.sync_fingerprint(cfg, data)
         // A change outside the sync-enabled folder does not change the fingerprint.
         write(std.path.join(src, "private/secret.txt"), "different secret")?

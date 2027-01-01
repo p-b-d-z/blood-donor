@@ -127,12 +127,6 @@ fn now_amz_date() -> str needs { std.sys.Clock } {
     aws.format_amz_date(secs)
 }
 
-priv fn http_send(req: http.ClientRequest) -> (u16, Vec<u8>) needs { http.Client } fails { donor.store.StoreError } {
-    let resp = http.Client.execute(req) catch { _ => fail .Network }
-    let status = resp.status
-    (status, move resp.body)
-}
-
 /// Adds auth headers from a signed request and sends it with short retries on transient errors.
 fn send_signed(
     method: str,
@@ -159,7 +153,7 @@ fn send_signed(
     }
     let payload = Vec.with_capacity<u8>(body.len())
     payload.push_bytes(body)
-    let req = http.ClientRequest.new(method_enum, url.clone())
+    let req = http.ClientRequest.new(method_enum, url)
         .with_timeout(timeout)
         .with_max_response_bytes(64 * 1024 * 1024)
     let req = if upload {
@@ -169,7 +163,7 @@ fn send_signed(
     }
     let attempt: u64 = 0
     loop {
-        let attempt_req = build_http(req.clone(), headers, extra)?
+        let attempt_req = build_http(req, headers, extra)?
         let outcome: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(attempt_req)
         match move outcome {
             .Ok(resp) => {
@@ -197,28 +191,33 @@ fn send_signed(
 
 fn build_http(base: http.ClientRequest, headers: aws.SignedHeaders, extra: [(str, str)]) -> http.ClientRequest fails { donor.store.StoreError } {
     let r = base.clone()
-    r = r.with_header("Authorization", headers.authorization.clone()) catch { _ => fail .BadResponse }
-    r = r.with_header("X-Amz-Date", headers.x_amz_date.clone()) catch { _ => fail .BadResponse }
-    r = r.with_header("X-Amz-Content-Sha256", headers.x_amz_content_sha256.clone()) catch { _ => fail .BadResponse }
+    r = r.with_header("Authorization", headers.authorization) catch { _ => fail .BadResponse }
+    r = r.with_header("X-Amz-Date", headers.x_amz_date) catch { _ => fail .BadResponse }
+    r = r.with_header("X-Amz-Content-Sha256", headers.x_amz_content_sha256) catch { _ => fail .BadResponse }
     if !headers.x_amz_security_token.is_empty() {
-        r = r.with_header("X-Amz-Security-Token", headers.x_amz_security_token.clone()) catch { _ => fail .BadResponse }
+        r = r.with_header("X-Amz-Security-Token", headers.x_amz_security_token) catch { _ => fail .BadResponse }
     }
     for p in extra {
-        r = r.with_header(p.0.clone(), p.1.clone()) catch { _ => fail .BadResponse }
+        r = r.with_header(p.0, p.1) catch { _ => fail .BadResponse }
     }
     r
 }
 
+/// Endpoint, request and credential inputs for one signed STS exchange.
+priv struct StsExchange {
+    host: str
+    scheme: str
+    raw_path: str
+    method: str
+    aws_region: str
+    access_key: str
+    secret_key: str
+    session_token: str
+}
+
 /// One signed STS exchange (no query parameters).
 fn sts_exchange(
-    host: str,
-    scheme: str,
-    raw_path: str,
-    method: str,
-    aws_region: str,
-    access_key: str,
-    secret_key: str,
-    session_token: str,
+    req: StsExchange,
     body: [u8],
     extra: Vec<(str, str)>,
     allow_insecure: bool,
@@ -227,17 +226,17 @@ fn sts_exchange(
     let amz_date = now_amz_date()
     let payload_sha = if body.len() == 0 { aws.EMPTY_PAYLOAD_SHA256.clone() } else { aws.sha256_hex(body) }
     let creds = aws.Credentials {
-        access_key_id: access_key.clone()
-        secret_access_key: secret_key.clone()
-        session_token: session_token.clone()
+        access_key_id: req.access_key.clone()
+        secret_access_key: req.secret_key.clone()
+        session_token: req.session_token.clone()
     }
     let signed = aws.sign_v4(
         aws.SigV4Request {
-            method: method.clone()
+            method: req.method.clone()
             service: "sts"
-            aws_region: aws_region.clone()
-            host: host.clone()
-            path: raw_path.clone()
+            aws_region: req.aws_region.clone()
+            host: req.host.clone()
+            path: req.raw_path.clone()
             query: ""
             payload_sha256: payload_sha.clone()
             amz_date: amz_date.clone()
@@ -245,8 +244,8 @@ fn sts_exchange(
         },
         creds,
     )
-    let url = "$scheme://$host$raw_path"
-    send_signed(method, url, signed, extra.view_of(), body)?
+    let url = "${req.scheme}://${req.host}${req.raw_path}"
+    send_signed(req.method, url, signed, extra.view_of(), body)?
 }
 
 fn clone_pairs(xs: [(str, str)]) -> Vec<(str, str)> {
@@ -283,18 +282,26 @@ pub fn assume_role(
         split_endpoint(override.trim())
     }
     let session = if session_name.trim().is_empty() { "blood-donor" } else { session_name.trim().clone() }
-    let enc_role = aws.aws_uri_encode(role_arn.trim(), true)
-    let enc_session = aws.aws_uri_encode(session, true)
+    let enc_role = std.enc.percent_encode(role_arn.trim(), .Component)
+    let enc_session = std.enc.percent_encode(session, .Component)
     let body = if external_id.trim().is_empty() {
         "Action=AssumeRole&Version=2011-06-15&RoleArn=$enc_role&RoleSessionName=$enc_session"
     } else {
-        let enc_ext = aws.aws_uri_encode(external_id.trim(), true)
+        let enc_ext = std.enc.percent_encode(external_id.trim(), .Component)
         "Action=AssumeRole&Version=2011-06-15&RoleArn=$enc_role&RoleSessionName=$enc_session&ExternalId=$enc_ext"
     }
     let extra: Vec<(str, str)> = [("content-type", "application/x-www-form-urlencoded")]
     let (status, resp) = sts_exchange(
-        host, scheme, "/", "POST", reg,
-        base.access_key_id.trim(), base.secret_access_key.trim(), base.session_token.trim(),
+        StsExchange {
+            host
+            scheme
+            raw_path: "/"
+            method: "POST"
+            aws_region: reg
+            access_key: base.access_key_id.trim().clone()
+            secret_key: base.secret_access_key.trim().clone()
+            session_token: base.session_token.trim().clone()
+        },
         body, extra, allow_insecure,
     )?
     let text = std.text.from_utf8(resp) ?? fail .BadResponse
@@ -337,7 +344,7 @@ pub fn resolve_config_with_env(
         .Some(c) => c,
         .None => donor.model.RemoteDataCreds {},
     }
-    let base = if creds_present(from_vault) { from_vault } else { env_creds(env.clone()) }
+    let base = if creds_present(from_vault) { from_vault } else { env_creds(env) }
     let cfg = S3Config {
         endpoint
         aws_region: reg.clone()
@@ -365,7 +372,7 @@ pub fn resolve_config_with_env(
             cfg.session_token = base.session_token.trim().clone()
         }
         .AwsAssumeRole => {
-            let tmp = assume_role(reg, base, dest.role_arn, dest.external_id, dest.session_name, allow_insecure, env.sts_endpoint.clone())?
+            let tmp = assume_role(reg, base, dest.role_arn, dest.external_id, dest.session_name, allow_insecure, env.sts_endpoint)?
             cfg.access_key = tmp.access_key_id
             cfg.secret_key = tmp.secret_access_key
             cfg.session_token = tmp.session_token

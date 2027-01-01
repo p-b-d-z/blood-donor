@@ -1,0 +1,9 @@
+--- a/package.blood
++++ b/package.blood
+@@ -2,5 +2,5 @@
+ Package {
+     name: "ui.render_plan"
+     caps: []
+-    deps: [Dep { name: "gpu" }]
++    deps: [Dep { name: "gpu", source: .Blood }]
+ }

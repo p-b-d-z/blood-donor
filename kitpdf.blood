@@ -36,18 +36,19 @@ priv fn load_font(dir: str) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("DONOR_FONT") is .Some(p) {
         let path = p.trim()
         if !path.is_empty() {
-            let bytes = std.sys.Fs.read(path) catch { _ => return [] }
-            if !bytes.is_empty() {
-                return bytes
+            if donor.util.read_bytes_opt(path) is .Some(bytes) {
+                if !bytes.is_empty() {
+                    return bytes
+                }
             }
         }
     }
     let installed = std.path.join(std.path.join(dir, "assets"), "BloodMono.ttf")
-    let from_dir = std.sys.Fs.read(installed) catch { _ => Vec.new<u8>() }
+    let from_dir = donor.util.read_bytes_opt(installed) ?? Vec.new<u8>()
     if !from_dir.is_empty() {
         return from_dir
     }
-    let bundled = std.sys.Fs.read("assets/BloodMono.ttf") catch { _ => Vec.new<u8>() }
+    let bundled = donor.util.read_bytes_opt("assets/BloodMono.ttf") ?? Vec.new<u8>()
     bundled
 }
 
@@ -85,31 +86,21 @@ pub fn decode_code(raw: str) -> Option<donor.model.RecoveryKit> {
     if body.is_empty() {
         return .None
     }
-    let decoded: Option<Vec<u8>> = try {
-        .Some(std.enc.base64_decode_vec(body, std.enc.Base64.UrlNoPad)?)
-    } catch {
-        _ => .None
-    }
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(body, std.enc.Base64.UrlNoPad)
     let .Some(packed) = decoded else {
         return .None
     }
-    let unpacked = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options.default()) catch {
-        _ => return .None
-    }
+    let unpacked_opt: Option<Vec<u8>> = try std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options.default())
+    let .Some(unpacked) = unpacked_opt else { return .None }
     let text = std.text.from_utf8_lossy(unpacked)
-    let parsed: Option<donor.model.RecoveryKit> = try {
-        .Some(std.json.decode<donor.model.RecoveryKit>(text)?)
-    } catch {
-        _ => .None
-    }
+    let parsed: Option<donor.model.RecoveryKit> = try std.json.decode<donor.model.RecoveryKit>(text)
     parsed
 }
 
 /// Renders the compact recovery code as an inline SVG QR symbol. Empty on failure.
 pub fn qr_svg(code: str) -> str {
-    let qr = bqr.encode(code, bqr.Options.default().with_ecl(.M)) catch {
-        _ => return ""
-    }
+    let qr_opt: Option<bqr.QrCode> = try bqr.encode(code, bqr.Options.default().with_ecl(.M))
+    let .Some(qr) = qr_opt else { return "" }
     bqr.to_svg(qr, bqr.SvgOptions.default().with_margin(3u64))
 }
 
@@ -356,9 +347,9 @@ pub fn extract_pdf_payload(data: [u8]) -> Option<str> {
     let raw = data[start..end]
     let filtered = std.bytes.find(data, pos, kw, b"/FlateDecode") < kw
     let bytes = if filtered {
-        std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options.default()) catch {
-            _ => return .None
-        }
+        let inflated_opt: Option<Vec<u8>> = try std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options.default())
+        let .Some(inflated) = inflated_opt else { return .None }
+        inflated
     } else {
         let copied = Vec.with_capacity<u8>(raw.len())
         copied.push_bytes(raw)
@@ -379,11 +370,7 @@ pub fn parse_kit(data: [u8]) -> Option<donor.model.RecoveryKit> {
     if trimmed.starts_with(CODE_PREFIX) {
         return decode_code(trimmed)
     }
-    let parsed: Option<donor.model.RecoveryKit> = try {
-        .Some(std.json.decode<donor.model.RecoveryKit>(text)?)
-    } catch {
-        _ => .None
-    }
+    let parsed: Option<donor.model.RecoveryKit> = try std.json.decode<donor.model.RecoveryKit>(text)
     parsed
 }
 
@@ -409,7 +396,7 @@ pub fn decode_qr_pixels(gray: [u8], width: u64, height: u64) -> Option<str> {
 fn spawn_detached(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     for a in args {
-        std.sys.arg(mut cmd, a.clone())
+        std.sys.arg(mut cmd, a)
     }
     let opts = std.sys.SpawnOptions {
         stdin: .Null
@@ -419,7 +406,8 @@ fn spawn_detached(program: str, args: Vec<str>) -> bool needs { std.sys.Process 
         reset_sigpipe: true
         detached: true
     }
-    let child = std.sys.spawn_io(cmd, opts) catch { _ => return false }
+    let child_opt: Option<std.sys.IoChild> = try std.sys.spawn_io(cmd, opts)
+    let .Some(child) = child_opt else { return false }
     match child.detach() {
         .Ok(_pid) => true,
         .Err(err) => {
@@ -433,7 +421,7 @@ fn spawn_detached(program: str, args: Vec<str>) -> bool needs { std.sys.Process 
 /// Opens a file in the desktop's default viewer through xdg-open (or gio open as a fallback).
 /// Returns true when an opener process was launched; failure leaves the file in place.
 pub fn open_in_viewer(path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if !(std.sys.Fs.exists(path) catch { _ => false }) {
+    if !donor.util.exists_quiet(path) {
         return false
     }
     if std.sys.which("xdg-open", .BinaryOnly) is .Some(prog) {
@@ -443,7 +431,7 @@ pub fn open_in_viewer(path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sy
         }
     }
     if std.sys.which("gio", .BinaryOnly) is .Some(prog) {
-        let args: Vec<str> = ["open".clone(), path.clone()]
+        let args: Vec<str> = ["open", path.clone()]
         if spawn_detached(prog, args) {
             return true
         }
@@ -455,8 +443,8 @@ pub fn open_in_viewer(path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sy
 /// Camera input defaults to Linux V4L2 `/dev/video0`; override with `DONOR_CAMERA_FORMAT`
 /// (e.g. `avfoundation`) and `DONOR_CAMERA_DEVICE` (e.g. `0`).
 pub fn scan_camera() -> Option<str> needs { std.sys.Env, std.sys.Process } {
-    let format = std.sys.Env.var("DONOR_CAMERA_FORMAT") ?? "v4l2".clone()
-    let device = std.sys.Env.var("DONOR_CAMERA_DEVICE") ?? "/dev/video0".clone()
+    let format = std.sys.Env.var("DONOR_CAMERA_FORMAT") ?? "v4l2"
+    let device = std.sys.Env.var("DONOR_CAMERA_DEVICE") ?? "/dev/video0"
     let width: u64 = 800
     let height: u64 = 600
     let frames: u64 = 5
@@ -471,9 +459,8 @@ pub fn scan_camera() -> Option<str> needs { std.sys.Env, std.sys.Process } {
         "-f", "rawvideo", "-pix_fmt", "gray", "-",
     ]
     std.sys.timeout(mut cmd, 8_000_000_000u64)
-    let out = std.sys.run_bytes(cmd, frames * frame_bytes + 4096u64) catch {
-        _ => return .None
-    }
+    let out_opt: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, frames * frame_bytes + 4096u64)
+    let .Some(out) = out_opt else { return .None }
     if out.spawn is .Some(_) || out.truncated || out.status != (std.sys.Exit.Code { code: 0 }) {
         return .None
     }

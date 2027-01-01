@@ -27,6 +27,14 @@ pub struct RestoreOptions {
     pub only_prefix: str = ""
     /// When true (the default) files go directly under `target`; otherwise under `target/<root>/`.
     pub strip_root: bool = true
+    /// Preserve stored rwx permission bits (default true); false leaves OS defaults.
+    pub permissions: bool = true
+}
+
+struct DirMode {
+    pub path: str = ""
+    pub label: str = ""
+    pub mode: u32 = 0
 }
 
 @derive(Eq, Show)
@@ -88,7 +96,8 @@ priv fn restore_entries(
     entries: Vec<donor.model.Entry>,
     opts: RestoreOptions,
     mut report: RestoreReport,
-) needs { donor.store.BlobStore, std.sys.Fs } fails { donor.store.StoreError, RestoreError } {
+    mut dir_modes: Vec<DirMode>,
+) needs { donor.store.BlobStore, std.sys.Fs, std.os.Libc } fails { donor.store.StoreError, RestoreError } {
     for e in entries {
         if !selected(e, opts) {
             continue
@@ -105,6 +114,14 @@ priv fn restore_entries(
                         continue
                     }
                 }
+                let mode = donor.model.effective_mode(e.mode)
+                if opts.permissions && mode != 0u32 {
+                    dir_modes.push(DirMode {
+                        path: dest.clone()
+                        label: "${e.root}/${e.path}"
+                        mode
+                    })
+                }
                 report.dirs += 1
             }
             .Symlink => {
@@ -114,9 +131,9 @@ priv fn restore_entries(
                 }
                 let parent = std.path.parent(dest) ?? ""
                 if !parent.is_empty() {
-                    std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {} }
+                    let _ = donor.util.make_dir_all_quiet(parent)
                 }
-                let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
+                let exists = donor.util.exists_quiet(dest)
                 if exists {
                     if !opts.overwrite {
                         report.skipped += 1
@@ -140,9 +157,9 @@ priv fn restore_entries(
             .File => {
                 let parent = std.path.parent(dest) ?? ""
                 if !parent.is_empty() {
-                    std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {} }
+                    let _ = donor.util.make_dir_all_quiet(parent)
                 }
-                let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
+                let exists = donor.util.exists_quiet(dest)
                 if exists && !opts.overwrite {
                     report.skipped += 1
                     continue
@@ -164,11 +181,17 @@ priv fn restore_entries(
                 if !e.hash.is_empty() && donor.chunker.file_hash_from_chunks(e.chunks) != e.hash {
                     fail .Corrupt
                 }
-                std.sys.Fs.write_atomic(dest, data) catch {
-                    std.sys.IoError { .. } => {
-                        report.errors.push("${e.root}/${e.path}: write failed")
-                        continue
+                let mode = donor.model.effective_mode(e.mode)
+                let write_ok = if opts.permissions && mode != 0u32 {
+                    donor.secure.write_file_mode(dest.clone(), data, e.mode)
+                } else {
+                    try { std.sys.Fs.write_atomic(dest.clone(), data)?; true } catch {
+                        std.sys.IoError { .. } => false
                     }
+                }
+                if !write_ok {
+                    report.errors.push("${e.root}/${e.path}: write failed")
+                    continue
                 }
                 report.files += 1
                 report.bytes += e.size
@@ -184,7 +207,7 @@ pub fn restore_snapshot(
     snap: donor.model.SignedSnapshot,
     signer_pub: str,
     opts: RestoreOptions,
-) -> RestoreReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } fails { donor.store.StoreError, RestoreError } {
+) -> RestoreReport needs { donor.store.BlobStore, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { donor.store.StoreError, RestoreError } {
     let _ = dir
     let start_ns = std.sys.Clock.now()
     let report = RestoreReport {}
@@ -196,34 +219,42 @@ pub fn restore_snapshot(
     }
     let target = std.path.normalize(opts.target)
     std.sys.Fs.make_dir_all(target.clone()) catch { std.sys.IoError { .. } => fail RestoreError.Io }
+    let dir_modes: Vec<DirMode> = []
     if snap.body.segments.len() > 0u64 {
         for seg in snap.body.segments {
             let entries = donor.manifest.get_snapshot_segment_entries("", seg)?
-            restore_entries(target.clone(), entries, opts, mut report)?
+            restore_entries(target, entries, opts, mut report, mut dir_modes)?
         }
     } else {
-        restore_entries(target.clone(), snap.body.entries.clone(), opts, mut report)?
+        restore_entries(target.clone(), snap.body.entries, opts, mut report, mut dir_modes)?
     }
+    // Apply directory modes deepest-first, after all children exist, so restrictive parent
+    // modes never block child creation.
+    apply_dir_modes(mut dir_modes, mut report)
     report.elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
     report
 }
 
-/// Fetches a snapshot from the store and verifies it against the machine's manifest key.
-pub fn fetch_verified_snapshot(
-    manifest: donor.model.SignedManifest,
-    snapshot_id: str,
-) -> donor.model.SignedSnapshot needs { donor.store.BlobStore } fails { donor.store.StoreError, RestoreError } {
-    if !donor.manifest.manifest_signature_ok(manifest) {
-        fail .UntrustedManifest
+fn apply_dir_modes(mut dir_modes: Vec<DirMode>, mut report: RestoreReport) needs { std.sys.Fs, std.os.Libc } {
+    if dir_modes.len() == 0u64 {
+        return
     }
-    let snap = donor.manifest.get_snapshot("", manifest.body.machine_id, snapshot_id)?
-    if snap.body.machine_id != manifest.body.machine_id {
-        fail .UntrustedManifest
+    let i: u64 = 1u64
+    while i < dir_modes.len() {
+        let cur = dir_modes[i].clone()
+        let j = i
+        while j > 0u64 && dir_modes[j - 1u64].path.len() < cur.path.len() {
+            dir_modes[j] = dir_modes[j - 1u64].clone()
+            j -= 1u64
+        }
+        dir_modes[j] = cur
+        i += 1u64
     }
-    if !donor.manifest.snapshot_signature_ok(snap, manifest.body.ed25519_pub) {
-        fail .UntrustedManifest
+    for m in dir_modes {
+        if !donor.secure.apply_mode(m.path, m.mode) {
+            report.errors.push("${m.label}: cannot set directory permissions")
+        }
     }
-    snap
 }
 
 /// Verifies the signed snapshot root without downloading/expanding segment entries.
@@ -242,14 +273,4 @@ pub fn fetch_verified_snapshot_root(
         fail .UntrustedManifest
     }
     snap
-}
-
-/// Looks up a snapshot summary in a manifest by id.
-pub fn find_snapshot_info(manifest: donor.model.ManifestBody, snapshot_id: str) -> Option<donor.model.SnapshotInfo> {
-    for s in manifest.snapshots {
-        if s.id == snapshot_id {
-            return .Some(s.clone())
-        }
-    }
-    .None
 }

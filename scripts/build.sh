@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the Blood Donor desktop app and CLI into dist/.
-# Needs Blood 0.0.28+ on PATH (https://github.com/anomalyco/blood) and Clang 16+
+# Needs Blood 0.0.30+ on PATH (https://github.com/anomalyco/blood) and Clang 16+
 # (set BLOOD_CC=/path/to/clang if it is not the default clang).
 set -eu
 cd "$(dirname "$0")/.."

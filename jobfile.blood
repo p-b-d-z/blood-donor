@@ -2,7 +2,7 @@
 /// result from the `donor-cli` worker process back to the desktop UI.
 namespace donor.jobfile
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct ProgressFile {
     /// PID of the worker that owns this progress file; lets the UI reattach after reopening.
     pub pid: u32 = 0
@@ -62,19 +62,19 @@ pub fn backup_in_progress(dir: str) -> bool needs { std.sys.Fs } {
 
 /// Removes old progress/result files before a fresh backup worker starts.
 pub fn clear_job(dir: str) needs { std.sys.Fs } {
-    std.sys.Fs.remove(progress_path(dir)) catch { std.sys.IoError { .. } => {} }
-    std.sys.Fs.remove(result_path(dir)) catch { std.sys.IoError { .. } => {} }
+    let _ = donor.util.remove_quiet(progress_path(dir))
+    let _ = donor.util.remove_quiet(result_path(dir))
 }
 
 /// Writes the pause/resume flag polled by the backup worker.
 pub fn write_paused(path: str, paused: bool) needs { std.sys.Fs } {
     let text = "paused=${if paused { "1" } else { "0" }}\n"
-    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { _ => {} }
+    let _ = donor.util.write_atomic_quiet(path, std.bytes.of_str(text))
 }
 
 /// Whether the control file currently asks the worker to pause. Missing/unreadable means run.
 pub fn read_paused(path: str) -> bool needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch { _ => return false }
+    let .Some(text) = donor.util.read_text_opt(path) else { return false }
     for raw in text.lines() {
         if line_value(raw.trim(), "paused") is .Some(v) {
             return v == "1"
@@ -108,11 +108,11 @@ pub fn snapshot_progress(progress: std.sync.Shared<donor.backup.BackupProgress>)
 
 pub fn write_progress(path: str, p: ProgressFile) needs { std.sys.Fs } {
     let text = "pid=${p.pid}\nphase=${p.phase}\nprocessed_bytes=${p.processed_bytes}\ntotal_bytes=${p.total_bytes}\nfiles_done=${p.files_done}\nfiles_total=${p.files_total}\nstarted_ns=${p.started_ns}\npaused=${if p.paused { "1" } else { "0" }}\n"
-    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { _ => {} }
+    let _ = donor.util.write_atomic_quiet(path, std.bytes.of_str(text))
 }
 
 pub fn read_progress(path: str) -> Option<ProgressFile> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let .Some(text) = donor.util.read_text_opt(path) else { return .None }
     let p = ProgressFile {}
     for raw in text.lines() {
         let line = raw.trim()
@@ -182,11 +182,11 @@ pub fn write_result(path: str, r: JobResult) needs { std.sys.Fs } {
     for e in r.errors {
         out.push("error=$e\n")
     }
-    std.sys.Fs.write_atomic(path, std.bytes.of_str(out)) catch { _ => {} }
+    let _ = donor.util.write_atomic_quiet(path, std.bytes.of_str(out))
 }
 
 pub fn read_result(path: str) -> Option<JobResult> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let .Some(text) = donor.util.read_text_opt(path) else { return .None }
     let r = JobResult {}
     for raw in text.lines() {
         let line = raw.trim()

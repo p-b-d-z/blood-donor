@@ -1,5 +1,6 @@
 /// Owner-only permissions for secret files: the ML-KEM device key, machine seed, vault and
-/// recovery kits. Linux/POSIX only; on other targets `restrict` is a no-op that returns false.
+/// recovery kits. Also hosts the shared POSIX mode helpers used by restore and sync.
+/// Linux/POSIX only; on other targets `restrict` is a no-op that returns false.
 namespace donor.secure
 
 /// Mode for secret files: read and write for the owner only.
@@ -8,7 +9,10 @@ pub const PRIVATE: u32 = 0o600
 /// Restricts `path` to owner-only bits `mode` (default 0600). Opens the existing file read-only
 /// and applies `fchmod`, so it also repairs files created with looser permissions earlier.
 pub fn restrict(path: str, mode: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => return false }
+    if mode_bits(path) == .Some(mode & 0o777u32) {
+        return true
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => return false }
     defer std.sys.Fs.close_quiet(move fd)
     try { std.os.fchmod(fd.borrow().raw_fd(), mode)?; true } catch { std.os.Errno { .. } => false }
 }
@@ -22,4 +26,56 @@ pub fn restrict_private(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
 pub fn mode_bits(path: str) -> Option<u32> needs { std.os.Libc } {
     let st = std.os.lstat(path) catch { std.os.Errno { .. } => return .None }
     .Some((std.sys.stat_mode(st) & 0o777u16).to_u32())
+}
+
+/// Applies normalized rwx permission bits to an existing file or directory. Never follows a
+/// symlink and treats mode `0` as unknown (no-op success). Tries a read descriptor first, then
+/// write-only for owner-write-only files.
+pub fn apply_mode(path: str, raw_mode: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let mode = donor.model.effective_mode(raw_mode)
+    if mode == 0u32 {
+        return true
+    }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    if st.kind == .Symlink {
+        return false
+    }
+    if try_fchmod(path, std.sys.OpenHow.Read, mode) {
+        return true
+    }
+    try_fchmod(path, std.sys.OpenHow.WriteOnly, mode)
+}
+
+fn try_fchmod(path: str, how: std.sys.OpenHow, mode: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open(path, how) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.os.fchmod(fd.borrow().raw_fd(), mode)?; true } catch { std.os.Errno { .. } => false }
+}
+
+fn chmod_borrowed(fd: std.os.BorrowedFd, mode: u32) -> bool needs { std.os.Libc } {
+    try { std.os.fchmod(fd.raw_fd(), mode)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// Atomically writes `bytes` to `path` with explicit permission bits set on the staging file
+/// before any data is written, so a restricted mode never has a loose-permission window. Mode `0`
+/// falls back to default-permission atomic writes.
+pub fn write_file_mode(path: str, bytes: [u8], raw_mode: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let mode = donor.model.effective_mode(raw_mode)
+    if mode == 0u32 {
+        std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => return false }
+        return true
+    }
+    let f = std.sys.AtomicFile.create(path, mode) catch { std.sys.IoError { .. } => return false }
+    if !chmod_borrowed(std.sys.AtomicFile.borrow_fd(f), mode) {
+        std.sys.AtomicFile.abort(move f)
+        return false
+    }
+    std.sys.AtomicFile.write_all(f, bytes) catch {
+        std.sys.IoError { .. } => {
+            std.sys.AtomicFile.abort(move f)
+            return false
+        }
+    }
+    std.sys.AtomicFile.commit(move f) catch { std.sys.IoError { .. } => return false }
+    true
 }

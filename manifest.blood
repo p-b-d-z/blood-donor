@@ -2,14 +2,11 @@
 /// layout in the object store.
 namespace donor.manifest
 
-/// Layout in the store (all under the remote data prefix):
-///   machines/<machine_id>/manifest.json
-///   machines/<machine_id>/snapshots/<snapshot_id>.json
-///   chunks/<hh>/<blake3>
-///   sync/active.json
-pub fn machine_dir(prefix: str, machine_id: str) -> str {
-    donor.store.with_prefix(prefix, "machines/$machine_id")
-}
+// Layout in the store (all under the remote data prefix):
+//   machines/<machine_id>/manifest.json
+//   machines/<machine_id>/snapshots/<snapshot_id>.json
+//   chunks/<hh>/<blake3>
+//   sync/active.json
 
 pub fn manifest_key(prefix: str, machine_id: str) -> str {
     donor.store.with_prefix(prefix, "machines/$machine_id/manifest.json")
@@ -64,9 +61,18 @@ pub fn manifest_signature_ok(m: donor.model.SignedManifest) -> bool {
         if parsed != m.body {
             return false
         }
-        return donor.identity.verify(m.body.ed25519_pub, m.raw_body.clone(), m.signature)
+        return donor.identity.verify(m.body.ed25519_pub, m.raw_body, m.signature)
     }
     donor.identity.verify(m.body.ed25519_pub, std.json.encode(m.body), m.signature)
+}
+
+/// Inputs for deciding whether a machine's key is trusted by this machine.
+pub struct TrustQuery {
+    pub machine_id: str = ""
+    pub pub_hex: str = ""
+    pub self_id: str = ""
+    pub self_pub: str = ""
+    pub trusted_keys: [str] = []
 }
 
 /// Whether a manifest is signed correctly by a key this machine trusts (or by itself).
@@ -79,15 +85,21 @@ pub fn manifest_trusted(
     if !manifest_signature_ok(m) {
         return false
     }
-    trust_check(m.body.machine_id, m.body.ed25519_pub, self_id, self_pub, trusted_keys)
+    trust_check(TrustQuery {
+        machine_id: m.body.machine_id.clone()
+        pub_hex: m.body.ed25519_pub.clone()
+        self_id: self_id.clone()
+        self_pub: self_pub.clone()
+        trusted_keys: trusted_keys.clone()
+    })
 }
 
-/// Whether `pub_hex` is acceptable for `machine_id`: the machine itself, or a pinned peer key.
-pub fn trust_check(machine_id: str, pub_hex: str, self_id: str, self_pub: str, trusted_keys: [str]) -> bool {
-    if machine_id == self_id {
-        return pub_hex == self_pub
+/// Whether `query.pub_hex` is acceptable for `query.machine_id`: the machine itself, or a pinned peer key.
+pub fn trust_check(query: TrustQuery) -> bool {
+    if query.machine_id == query.self_id {
+        return query.pub_hex == query.self_pub
     }
-    donor.identity.is_trusted(trusted_keys, machine_id, pub_hex)
+    donor.identity.is_trusted(query.trusted_keys, query.machine_id, query.pub_hex)
 }
 
 /// Signs a snapshot body.
@@ -121,7 +133,7 @@ pub fn snapshot_signature_ok(s: donor.model.SignedSnapshot, pub_hex: str) -> boo
         if !snapshot_body_matches_raw(s) {
             return false
         }
-        return donor.identity.verify(pub_hex, s.raw_body.clone(), s.signature)
+        return donor.identity.verify(pub_hex, s.raw_body, s.signature)
     }
     let text = snapshot_signing_text(s.body)
     donor.identity.verify(pub_hex, text, s.signature)
@@ -160,7 +172,7 @@ pub fn desired_trusted(d: donor.model.DesiredEntry, known_keys: [str]) -> bool {
     }
     let pub_hex = donor.identity.pinned_key(known_keys, d.set_by) ?? return false
     if !d.raw_record.is_empty() {
-        let unsigned = blank_signature_field(std.bytes.of_str(d.raw_record.clone())) ?? return false
+        let unsigned = blank_signature_field(std.bytes.of_str(d.raw_record)) ?? return false
         let parsed = std.json.decode<donor.model.DesiredEntry>(unsigned.clone()) ?? return false
         let expected = d.clone()
         expected.signature = ""
@@ -276,7 +288,7 @@ pub fn put_snapshot_segment(prefix: str, machine_id: str, entries: Vec<donor.mod
 
 pub fn get_snapshot_segment_entries(prefix: str, seg: donor.model.SnapshotSegment) -> Vec<donor.model.Entry> needs { donor.store.BlobStore } fails { donor.store.StoreError } {
     let _ = prefix
-    let bytes = donor.store.BlobStore.get(seg.key.clone())?
+    let bytes = donor.store.BlobStore.get(seg.key)?
     let raw = decode_json_blob(bytes)?
     if !seg.hash.is_empty() && donor.chunker.hash_hex(raw) != seg.hash {
         fail .BadResponse
@@ -320,24 +332,6 @@ pub fn put_snapshot(prefix: str, machine_id: str, snap: donor.model.SignedSnapsh
     donor.store.BlobStore.put(key, encoded)?
 }
 
-/// Reads a snapshot and expands segmented entries into `body.entries` for callers that need the
-/// full metadata view. Restore uses [[get_snapshot_root]] + per-segment streaming instead.
-pub fn get_snapshot(prefix: str, machine_id: str, snapshot_id: str) -> donor.model.SignedSnapshot needs { donor.store.BlobStore } fails { donor.store.StoreError } {
-    let snap = get_snapshot_root(prefix, machine_id, snapshot_id)?
-    if snap.body.segments.len() == 0u64 {
-        return snap
-    }
-    let entries: Vec<donor.model.Entry> = Vec.with_capacity(snap.body.info.dirs + snap.body.info.files + snap.body.info.symlinks)
-    for seg in snap.body.segments {
-        let part = get_snapshot_segment_entries(prefix, seg)?
-        for e in part {
-            entries.push(e.clone())
-        }
-    }
-    snap.body.entries = entries
-    snap
-}
-
 /// Encodes the active document while splicing untouched records back byte-for-byte, so their
 /// signatures stay valid even after this build's structs gained fields.
 fn active_bytes(doc: donor.model.ActiveDoc) -> Vec<u8> {
@@ -351,7 +345,7 @@ fn active_bytes(doc: donor.model.ActiveDoc) -> Vec<u8> {
             out.push_str(",")
         }
         if !d.raw_record.is_empty() {
-            out.push_str(d.raw_record.clone())
+            out.push_str(d.raw_record)
         } else {
             let copy = d.clone()
             copy.raw_record = ""
@@ -415,17 +409,15 @@ pub fn local_manifest_path(dir: str) -> str {
 
 /// Saves this machine's manifest under its data directory.
 pub fn save_local_manifest(dir: str, m: donor.model.SignedManifest) needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(dir) catch { _ => return }
-    std.sys.Fs.write_atomic(local_manifest_path(dir), std.json.encode(manifest_wire(m))) catch { _ => return }
+    if !donor.util.make_dir_all_quiet(dir) {
+        return
+    }
+    let _ = donor.util.write_atomic_quiet(local_manifest_path(dir), std.json.encode(manifest_wire(m)))
 }
 
 /// Loads the locally cached manifest, if any.
 pub fn load_local_manifest(dir: str) -> Option<donor.model.SignedManifest> needs { std.sys.Fs } {
-    let present = std.sys.Fs.exists(local_manifest_path(dir)) catch { _ => return .None }
-    if !present {
-        return .None
-    }
-    let bytes = std.sys.Fs.read(local_manifest_path(dir)) catch { _ => return .None }
+    let .Some(bytes) = donor.util.read_bytes_opt(local_manifest_path(dir)) else { return .None }
     let m = std.json.decode_bytes<donor.model.SignedManifest>(bytes) ?? return .None
     m.raw_body = raw_signed_body(bytes) ?? ""
     .Some(m)
@@ -447,13 +439,10 @@ pub fn record_snapshot(mut body: donor.model.ManifestBody, info: donor.model.Sna
 
 /// Replaces a path's sync entry in a manifest body, or appends it.
 pub fn set_sync_entry(mut body: donor.model.ManifestBody, entry: donor.model.SyncEntry) {
-    let i: u64 = 0
-    while i < body.sync.len() {
-        if body.sync[i].root == entry.root && body.sync[i].path == entry.path {
-            body.sync[i] = entry.clone()
-            return
-        }
-        i += 1
+    let key = donor.model.sync_key(entry)
+    if donor.model.find_sync(body.sync, key) is .Some(i) {
+        body.sync[i] = entry.clone()
+        return
     }
     body.sync.push(entry.clone())
 }

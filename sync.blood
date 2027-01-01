@@ -1,17 +1,19 @@
 /// Sync engine: path-scoped replication between machines through the shared store.
 ///
 /// Rules:
-/// - Only paths covered by `cfg.sync.enabled` take part; everything else stays backup-only.
-/// - `cfg.sync.direction` is machine-wide: TwoWay publishes and pulls with conflict copies,
-///   SendOnly publishes without pulling, ReceiveOnly applies only the primary publisher's
-///   advertised paths authoritatively and never publishes.
-/// - Publishers initialize a signed catalog of enabled policy keys and their local data roots in
-///   their manifest; receivers list advertised keys and subscribe with `cfg.sync.enabled`.
-/// - Receive-only receivers move replaced/deleted local files into `<data_dir>/trash` and purge
+/// - Each folder or file policy in `cfg.sync.policies` chooses ReceiveOnly, SendOnly or
+///   Bidirectional. Absent paths are Not synced and stay backup-only.
+/// - SendOnly and Bidirectional publish local changes; Bidirectional also pulls peer changes with
+///   conflict copies. ReceiveOnly applies the primary publisher's updates authoritatively and
+///   never publishes local changes.
+/// - Publishers advertise only SendOnly/Bidirectional policy keys and their signed tree in the
+///   manifest; receive-only machines show that manifest and either sync all new items or require
+///   approval per file/folder.
+/// - Receive-only paths move replaced/deleted local files into `<data_dir>/trash` and purge
 ///   timestamp folders older than `cfg.sync.retention_days`.
 /// - A promoted dataset ("active everywhere", `sync/active.json`, signed) is applied once to
-///   machines whose baseline predates the promotion, keeping any differing local version as a
-///   conflict copy.
+///   bidirectional paths whose baseline predates the promotion, keeping any differing local
+///   version as a conflict copy.
 namespace donor.sync
 
 @derive(Eq, Show)
@@ -46,28 +48,47 @@ struct Peer {
     body: donor.model.ManifestBody = donor.model.ManifestBody {}
 }
 
+struct PendingDirMode {
+    pub path: str = ""
+    pub label: str = ""
+    pub mode: u32 = 0
+}
+
 /// Content id of a symlink target.
 pub fn symlink_hash(target: str) -> str {
     let raw = std.bytes.of_str("symlink:$target")
     donor.chunker.hash_hex(raw)
 }
 
-/// Whether two `(deleted, hash)` states are the same.
-pub fn same_state(del_a: bool, hash_a: str, del_b: bool, hash_b: str) -> bool {
-    if del_a || del_b {
-        del_a == del_b
-    } else {
-        hash_a == hash_b
-    }
+@derive(Copy, Eq)
+pub enum StatePresence {
+    Present
+    Deleted
 }
 
-/// Whether `(deleted, hash)` differs from the recorded common baseline. Without a baseline a
-/// live value counts as changed and an absent value (deletion/tombstone) does not.
-pub fn changed_from_base(deleted: bool, hash: str, base: donor.state.SyncBase) -> bool {
+fn state_presence(deleted: bool) -> StatePresence {
+    if deleted { .Deleted } else { .Present }
+}
+
+/// Whether two states match, including normalized modes. Mode `0` on either side is unknown and
+/// matches any mode (legacy entries and opt-out machines), so upgrades cause no chmod storms.
+pub fn same_state_mode(pres_a: StatePresence, hash_a: str, mode_a: u32, pres_b: StatePresence, hash_b: str, mode_b: u32) -> bool {
+    if pres_a is .Deleted || pres_b is .Deleted {
+        return pres_a == pres_b
+    }
+    if hash_a != hash_b {
+        return false
+    }
+    mode_a == 0u32 || mode_b == 0u32 || mode_a == mode_b
+}
+
+/// Whether a state differs from the recorded common baseline. Without a baseline a live value
+/// counts as changed and an absent value (deletion/tombstone) does not.
+pub fn changed_from_base(deleted: bool, hash: str, mode: u32, base: donor.state.SyncBase) -> bool {
     if !base.has_base {
         return !deleted
     }
-    !same_state(deleted, hash, base.base_deleted, base.base_hash)
+    !same_state_mode(state_presence(deleted), hash, mode, state_presence(base.base_deleted), base.base_hash, base.base_mode)
 }
 
 fn root_paths_of(cfg: donor.model.MachineConfig) -> Map<str, str> {
@@ -89,18 +110,19 @@ fn find_local(items: Vec<LocalItem>, key: str) -> Option<u64> {
     .None
 }
 
-fn local_state(items: Vec<LocalItem>, key: str) -> (bool, str) {
+fn local_state(items: Vec<LocalItem>, key: str) -> (bool, str, u32) {
     if find_local(items, key) is .Some(i) {
         if items[i].exists {
-            return (false, items[i].entry.hash.clone())
+            let e = items[i].entry
+            return (false, e.hash.clone(), donor.model.sync_mode_of(e.kind, e.mode))
         }
     }
-    (true, "")
+    (true, "", 0u32)
 }
 
 /// Refreshes the scan cache after a remote entry was written, so the next scan does not
 /// re-read or re-hash the applied file.
-fn cache_applied(mut st: donor.state.MachineState, roots: Map<str, str>, e: donor.model.SyncEntry) needs { std.sys.Fs } {
+fn cache_applied(mut st: donor.state.MachineState, roots: Map<str, str>, e: donor.model.SyncEntry, apply_permissions: bool) needs { std.sys.Fs } {
     if e.deleted {
         let kept: Vec<donor.state.CachedFile> = []
         for f in st.files {
@@ -129,6 +151,7 @@ fn cache_applied(mut st: donor.state.MachineState, roots: Map<str, str>, e: dono
         path: e.path.clone()
         size: e.size
         mtime_ns: mtime
+        mode: if apply_permissions { donor.model.sync_mode_of(e.kind, e.mode) } else { 0u32 }
         hash: e.hash.clone()
         chunks: e.chunks.clone()
     }
@@ -175,10 +198,23 @@ fn exists_path(path: str) -> bool needs { std.sys.Fs } {
     if stat_opt is .Some(_) { true } else { false }
 }
 
+/// A local path to move into the trash, with the data directory and sync root coordinates
+/// needed to preserve its relative location.
+priv struct TrashMove {
+    dir: str
+    root: str
+    rel: str
+    abs: str
+}
+
 /// Moves a local path into `<data_dir>/trash/<timestamp>/<root>/<path>` so deletions and
 /// authoritative replacements never destroy local data immediately. Returns true when moved.
-fn move_to_trash(dir: str, root: str, rel: str, abs: str, now: i64) -> bool needs { std.sys.Fs } {
-    if !exists_path(abs.clone()) {
+fn move_to_trash(target: TrashMove, now: i64) -> bool needs { std.sys.Fs } {
+    let dir = target.dir
+    let root = target.root
+    let rel = target.rel
+    let abs = target.abs
+    if !exists_path(abs) {
         return false
     }
     let stamp = donor.util.file_stamp(std.time.Timestamp { ns: now })
@@ -191,11 +227,11 @@ fn move_to_trash(dir: str, root: str, rel: str, abs: str, now: i64) -> bool need
     }
     let parent = std.path.parent(trash) ?? ""
     if !parent.is_empty() {
-        std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {} }
+        let _ = donor.util.make_dir_all_quiet(parent)
     }
-    std.sys.Fs.rename(abs.clone(), trash) catch {
+    std.sys.Fs.rename(abs, trash) catch {
         std.sys.IoError { .. } => {
-            std.sys.Fs.remove(abs.clone()) catch { std.sys.IoError { .. } => {} }
+            let _ = donor.util.remove_quiet(abs)
             return false
         }
     }
@@ -212,15 +248,13 @@ pub fn purge_trash(dir: str, retention_days: u64, now_ns: i64) needs { std.sys.F
         return
     }
     let trash_root = std.path.join(dir, "trash")
-    let entries = std.sys.Fs.list(trash_root) catch { _ => return }
+    let .Some(entries) = donor.util.list_opt(trash_root) else { return }
     for e in entries {
-        let path = std.path.join(trash_root.clone(), e.name.clone())
-        let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path.clone())?) } catch {
-            std.sys.IoError { .. } => .None
-        }
+        let path = std.path.join(trash_root, e.name)
+        let stat_opt = donor.util.lstat_opt(path.clone())
         if stat_opt is .Some(st) {
             if st.kind == .Dir && now_ns - st.modified.ns > ttl_ns {
-                std.sys.Fs.remove_tree(path) catch { _ => {} }
+                let _ = donor.util.remove_tree_quiet(path)
             }
         }
     }
@@ -229,7 +263,8 @@ pub fn purge_trash(dir: str, retention_days: u64, now_ns: i64) needs { std.sys.F
 /// Finds the primary sync publisher: the configured `sync.primary_machine_id`, or the only
 /// trusted publisher whose manifest carries a sync catalog (first sorted id when several).
 pub fn primary_manifest(cfg: donor.model.MachineConfig, ident: donor.model.Identity) -> Option<donor.model.SignedManifest> needs { donor.store.BlobStore } {
-    let ids = donor.manifest.list_machines("") catch { _ => return .None }
+    let ids_opt: Option<Vec<str>> = try donor.manifest.list_machines("")
+    let .Some(ids) = ids_opt else { return .None }
     let want = cfg.sync.primary_machine_id.trim().clone()
     let chosen: Option<donor.model.SignedManifest> = .None
     for pid in ids {
@@ -239,11 +274,12 @@ pub fn primary_manifest(cfg: donor.model.MachineConfig, ident: donor.model.Ident
         if !want.is_empty() && pid != want {
             continue
         }
-        let got = donor.manifest.get_manifest("", pid.clone()) catch { _ => continue }
+        let got_opt: Option<donor.model.SignedManifest> = try donor.manifest.get_manifest("", pid)
+        let .Some(got) = got_opt else { continue }
         if got.body.machine_id != pid || !donor.manifest.manifest_signature_ok(got) {
             continue
         }
-        if !donor.manifest.trust_check(got.body.machine_id, got.body.ed25519_pub, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys) {
+        if !donor.manifest.manifest_trusted(got, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys) {
             continue
         }
         if got.body.receive_only || got.body.mode == .Restore {
@@ -271,11 +307,11 @@ fn root_paths_with_primary(
     let alt_base = if alt.is_empty() { std.path.join("sync", "incoming") } else { alt }
     if cfg.sync.placement == .Alternate {
         for s in primary.sync_roots {
-            roots.insert(s.label.clone(), std.path.join(alt_base.clone(), s.label.clone()))
+            roots.insert(s.label.clone(), std.path.join(alt_base, s.label))
         }
         for e in primary.sync {
             if roots.lookup(e.root.clone()) is .None {
-                roots.insert(e.root.clone(), std.path.join(alt_base.clone(), e.root.clone()))
+                roots.insert(e.root.clone(), std.path.join(alt_base, e.root))
             }
         }
         return roots
@@ -307,45 +343,70 @@ fn receive_only_sync(
     cfg: donor.model.MachineConfig,
     ident: donor.model.Identity,
     now: i64,
-) -> SyncReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } {
+) -> SyncReport needs { donor.store.BlobStore, std.sys.Fs, std.os.Libc } {
     let report = SyncReport {}
-    let st = donor.state.load(dir.clone(), cfg.machine_id.clone())
-    let primary = primary_manifest(cfg.clone(), ident) ?? {
-        purge_trash(dir.clone(), cfg.sync.retention_days, now)
+    let dir_modes: Vec<PendingDirMode> = []
+    let st = donor.state.load(dir, cfg.machine_id)
+    let primary = primary_manifest(cfg, ident) ?? {
+        purge_trash(dir, cfg.sync.retention_days, now)
         st.last_sync_at = now
         let _ = donor.state.save(dir, st)
         return report
     }
-    let roots = root_paths_with_primary(cfg.clone(), primary.body.clone())
+    let roots = root_paths_with_primary(cfg, primary.body)
+    let publisher_id = primary.body.machine_id.clone()
     for r in primary.body.sync {
-        if r.kind == .Dir {
-            continue
-        }
-        if !donor.model.is_sync_enabled(cfg.sync.enabled, r.root.clone(), r.path.clone()) {
+        if !donor.model.receiver_path_accepted(cfg.sync, publisher_id, r.root, r.path) {
             continue
         }
         let root_dir = roots.lookup(r.root.clone()) ?? ""
         if root_dir.is_empty() {
             continue
         }
-        let dest = std.path.join(root_dir, r.path.clone())
-        let key = donor.model.sync_key(r.clone())
+        let dest = std.path.join(root_dir, r.path)
+        let key = donor.model.sync_key(r)
+        if r.kind == .Dir {
+            if r.deleted {
+                continue
+            }
+            let mode = donor.model.sync_mode_of(.Dir, r.mode)
+            let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest.clone())?) } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if existing is .Some(info) {
+                if info.kind == .Dir {
+                    if cfg.apply_permissions && mode != 0u32 && donor.model.effective_mode(info.mode.to_u32()) != mode {
+                        dir_modes.push(PendingDirMode { path: dest.clone(), label: key.clone(), mode })
+                    }
+                    continue
+                }
+            }
+            let _ = apply_local(dir, cfg, roots, r, now, mut dir_modes) catch {
+                donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => continue,
+            }
+            continue
+        }
         if r.deleted {
             let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest.clone())?) } catch {
                 std.sys.IoError { .. } => .None
             }
             if stat_opt is .Some(_) {
-                if move_to_trash(dir.clone(), r.root.clone(), r.path.clone(), dest.clone(), now) {
+                if move_to_trash(TrashMove {
+                    dir: dir.clone()
+                    root: r.root.clone()
+                    rel: r.path.clone()
+                    abs: dest.clone()
+                }, now) {
                     report.deletions += 1
                 }
             }
-            cache_applied(mut st, roots, r.clone())
+            cache_applied(mut st, roots, r, cfg.apply_permissions)
             donor.state.clear_conflict(mut st, key)
             continue
         }
         // Skip unchanged files already applied by an earlier authoritative pull.
         if r.kind == .File {
-            if donor.state.find_file_index(st.clone(), r.root.clone(), r.path.clone()) is .Some(ci) {
+            if donor.state.find_file_index(st, r.root, r.path) is .Some(ci) {
                 let c = st.files[ci]
                 if c.size == r.size && c.hash == r.hash {
                     let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest.clone())?) } catch {
@@ -353,27 +414,40 @@ fn receive_only_sync(
                     }
                     if stat_opt is .Some(info) {
                         if info.kind == .File && info.len == r.size && info.modified.ns == c.mtime_ns {
+                            let rmode = donor.model.sync_mode_of(r.kind, r.mode)
+                            let mode_ok = !cfg.apply_permissions || rmode == 0u32 || c.mode == rmode || donor.model.effective_mode(info.mode.to_u32()) == rmode
+                            if mode_ok {
+                                continue
+                            }
+                            if donor.secure.apply_mode(dest.clone(), rmode) {
+                                st.files[ci].mode = rmode
+                            } else {
+                                report.errors.push("$key: cannot set permissions")
+                            }
                             continue
                         }
                     }
                 }
             }
         } else if r.kind == .Symlink {
-            let target = std.sys.Fs.read_link(dest.clone()) catch { std.sys.IoError { .. } => "" }
+            let target = donor.util.read_link_opt(dest.clone()) ?? ""
             if target == r.target {
                 continue
             }
         }
-        let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest.clone())?) } catch {
-            std.sys.IoError { .. } => .None
-        }
+        let existing = donor.util.lstat_opt(dest.clone())
         if existing is .Some(_) {
-            let _ = move_to_trash(dir.clone(), r.root.clone(), r.path.clone(), dest.clone(), now)
+            let _ = move_to_trash(TrashMove {
+                    dir: dir.clone()
+                    root: r.root.clone()
+                    rel: r.path.clone()
+                    abs: dest.clone()
+                }, now)
         }
-        let written = apply_local(dir.clone(), cfg.clone(), roots, r.clone(), now) catch {
+        let written = apply_local(dir, cfg, roots, r, now, mut dir_modes) catch {
             donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => continue,
         }
-        cache_applied(mut st, roots, r.clone())
+        cache_applied(mut st, roots, r, cfg.apply_permissions)
         donor.state.clear_conflict(mut st, key)
         report.pulled += 1u64
         report.pulled_bytes += written
@@ -384,10 +458,131 @@ fn receive_only_sync(
             bytes: written
         })
     }
-    purge_trash(dir.clone(), cfg.sync.retention_days, now)
+    apply_pending_dir_modes(mut dir_modes, mut report)
+    purge_trash(dir, cfg.sync.retention_days, now)
     st.last_sync_at = now
     let _ = donor.state.save(dir, st)
     report
+}
+
+/// Applies authoritative ReceiveOnly-path updates from the primary publisher on a machine that
+/// also publishes other paths. Never publishes the receive-only paths and keeps replaced files
+/// in the local trash.
+fn apply_receive_only_from_primary(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+    now: i64,
+    mut st: donor.state.MachineState,
+    mut report: donor.sync.SyncReport,
+    mut dir_modes: Vec<PendingDirMode>,
+) needs { donor.store.BlobStore, std.sys.Fs, std.os.Libc } {
+    let primary = primary_manifest(cfg, ident) ?? {
+        return
+    }
+    let roots = root_paths_with_primary(cfg, primary.body)
+    for r in primary.body.sync {
+        if !donor.model.is_receive_only_path(cfg.sync.policies, r.root, r.path) {
+            continue
+        }
+        let root_dir = roots.lookup(r.root.clone()) ?? ""
+        if root_dir.is_empty() {
+            continue
+        }
+        let dest = std.path.join(root_dir, r.path)
+        let key = donor.model.sync_key(r)
+        if r.kind == .Dir {
+            if r.deleted {
+                continue
+            }
+            let mode = donor.model.sync_mode_of(.Dir, r.mode)
+            let existing: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest.clone())?) } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if existing is .Some(info) {
+                if info.kind == .Dir {
+                    if cfg.apply_permissions && mode != 0u32 && donor.model.effective_mode(info.mode.to_u32()) != mode {
+                        dir_modes.push(PendingDirMode { path: dest.clone(), label: key.clone(), mode })
+                    }
+                    continue
+                }
+            }
+            let _ = apply_local(dir, cfg, roots, r, now, mut dir_modes) catch {
+                donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => continue,
+            }
+            continue
+        }
+        if r.deleted {
+            let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest.clone())?) } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if stat_opt is .Some(_) {
+                if move_to_trash(TrashMove {
+                    dir: dir.clone()
+                    root: r.root.clone()
+                    rel: r.path.clone()
+                    abs: dest.clone()
+                }, now) {
+                    report.deletions += 1
+                }
+            }
+            cache_applied(mut st, roots, r, cfg.apply_permissions)
+            donor.state.clear_conflict(mut st, key)
+            continue
+        }
+        if r.kind == .File {
+            if donor.state.find_file_index(st, r.root, r.path) is .Some(ci) {
+                let c = st.files[ci]
+                if c.size == r.size && c.hash == r.hash {
+                    let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dest.clone())?) } catch {
+                        std.sys.IoError { .. } => .None
+                    }
+                    if stat_opt is .Some(info) {
+                        if info.kind == .File && info.len == r.size && info.modified.ns == c.mtime_ns {
+                            let rmode = donor.model.sync_mode_of(r.kind, r.mode)
+                            let mode_ok = !cfg.apply_permissions || rmode == 0u32 || c.mode == rmode || donor.model.effective_mode(info.mode.to_u32()) == rmode
+                            if mode_ok {
+                                continue
+                            }
+                            if donor.secure.apply_mode(dest.clone(), rmode) {
+                                st.files[ci].mode = rmode
+                            } else {
+                                report.errors.push("$key: cannot set permissions")
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+        } else if r.kind == .Symlink {
+            let target = donor.util.read_link_opt(dest.clone()) ?? ""
+            if target == r.target {
+                continue
+            }
+        }
+        let existing = donor.util.lstat_opt(dest.clone())
+        if existing is .Some(_) {
+            let _ = move_to_trash(TrashMove {
+                    dir: dir.clone()
+                    root: r.root.clone()
+                    rel: r.path.clone()
+                    abs: dest.clone()
+                }, now)
+        }
+        let written = apply_local(dir, cfg, roots, r, now, mut dir_modes) catch {
+            donor.store.StoreError.NotFound | donor.store.StoreError.Denied | donor.store.StoreError.Network | donor.store.StoreError.Server | donor.store.StoreError.BadResponse | donor.store.StoreError.Io | donor.store.StoreError.Config | donor.store.StoreError.Unsupported => continue,
+        }
+        cache_applied(mut st, roots, r, cfg.apply_permissions)
+        donor.state.clear_conflict(mut st, key)
+        report.pulled += 1u64
+        report.pulled_bytes += written
+        report.events.push(donor.state.SyncHistoryEntry {
+            at: now
+            key: key.clone()
+            action: .Pulled
+            bytes: written
+        })
+    }
 }
 
 fn str_lists_equal(a: [str], b: [str]) -> bool {
@@ -429,40 +624,102 @@ fn fetch_entry_bytes(e: donor.model.SyncEntry) -> Vec<u8> needs { donor.store.Bl
     data
 }
 
-/// Writes a remote entry's content into the local data tree: file, symlink, or trash-move for a
-/// deletion. Returns the number of bytes written.
+/// Applies normalized permission bits to an existing path, skipping symlinks and mode-0 entries.
+fn apply_local_mode(roots: Map<str, str>, e: donor.model.SyncEntry) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let mode = donor.model.sync_mode_of(e.kind, e.mode)
+    if mode == 0u32 || e.kind == .Symlink || e.kind == .Dir {
+        return true
+    }
+    let root_dir = roots.lookup(e.root) ?? ""
+    if root_dir.is_empty() {
+        return false
+    }
+    let dest = std.path.join(root_dir, e.path)
+    donor.secure.apply_mode(dest, mode)
+}
+
+/// Applies pending directory modes deepest-first (after all files are written).
+fn apply_pending_dir_modes(mut modes: Vec<PendingDirMode>, mut report: SyncReport) needs { std.sys.Fs, std.os.Libc } {
+    if modes.len() == 0u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < modes.len() {
+        let cur = modes[i].clone()
+        let j = i
+        while j > 0u64 && modes[j - 1u64].path.len() < cur.path.len() {
+            modes[j] = modes[j - 1u64].clone()
+            j -= 1u64
+        }
+        modes[j] = cur
+        i += 1u64
+    }
+    for m in modes {
+        if !donor.secure.apply_mode(m.path, m.mode) {
+            report.errors.push("${m.label}: cannot set directory permissions")
+        }
+    }
+}
+
+/// Writes a remote entry's content into the local data tree: file, directory metadata, symlink,
+/// or trash-move for a deletion. Returns the number of bytes written.
 fn apply_local(
     dir: str,
     cfg: donor.model.MachineConfig,
     roots: Map<str, str>,
     e: donor.model.SyncEntry,
     now: i64,
-) -> u64 needs { donor.store.BlobStore, std.sys.Fs } fails { donor.store.StoreError } {
+    mut dir_modes: Vec<PendingDirMode>,
+) -> u64 needs { donor.store.BlobStore, std.sys.Fs, std.os.Libc } fails { donor.store.StoreError } {
     let root_dir = roots.lookup(e.root) ?? ""
     if root_dir.is_empty() {
         return 0
     }
     let dest = std.path.join(root_dir, e.path)
     if e.deleted {
-        let _ = move_to_trash(dir.clone(), e.root.clone(), e.path.clone(), dest.clone(), now)
+        if e.kind == .Dir {
+            return 0
+        }
+        let _ = move_to_trash(TrashMove {
+            dir: dir.clone()
+            root: e.root.clone()
+            rel: e.path.clone()
+            abs: dest.clone()
+        }, now)
         return 0
     }
     let parent = std.path.parent(dest) ?? ""
     if !parent.is_empty() {
-        std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => {} }
+        let _ = donor.util.make_dir_all_quiet(parent)
     }
     match e.kind {
-        .Symlink => {
-            let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
-            if exists {
-                std.sys.Fs.remove(dest) catch { std.sys.IoError { .. } => {} }
+        .Dir => {
+            let _ = donor.util.make_dir_all_quiet(dest.clone())
+            let mode = donor.model.sync_mode_of(.Dir, e.mode)
+            if cfg.apply_permissions && mode != 0u32 {
+                dir_modes.push(PendingDirMode {
+                    path: dest.clone()
+                    label: "${e.root}/${e.path}"
+                    mode
+                })
             }
-            std.sys.Fs.symlink(e.target, dest) catch { std.sys.IoError { .. } => {} }
+            0
+        }
+        .Symlink => {
+            if donor.util.exists_quiet(dest) {
+                let _ = donor.util.remove_quiet(dest)
+            }
+            let _ = donor.util.symlink_quiet(e.target, dest)
             0
         }
         _ => {
             let data = fetch_entry_bytes(e)?
-            std.sys.Fs.write_atomic(dest, data) catch { std.sys.IoError { .. } => {} }
+            let mode = donor.model.sync_mode_of(e.kind, e.mode)
+            if cfg.apply_permissions && mode != 0u32 {
+                let _ = donor.secure.write_file_mode(dest.clone(), data, mode)
+            } else {
+                let _ = donor.util.write_atomic_quiet(dest, data)
+            }
             data.len()
         }
     }
@@ -471,11 +728,12 @@ fn apply_local(
 /// Writes the remote version beside the local file as a conflict copy. Returns the copy's
 /// `root/rel` key, or `""` when there was nothing to copy.
 fn write_conflict_copy(
+    cfg: donor.model.MachineConfig,
     roots: Map<str, str>,
     e: donor.model.SyncEntry,
     remote_machine: str,
-) -> str needs { donor.store.BlobStore, std.sys.Fs } fails { donor.store.StoreError } {
-    if e.deleted {
+) -> str needs { donor.store.BlobStore, std.sys.Fs, std.os.Libc } fails { donor.store.StoreError } {
+    if e.deleted || e.kind == .Dir {
         return ""
     }
     let root_dir = roots.lookup(e.root) ?? ""
@@ -490,16 +748,20 @@ fn write_conflict_copy(
     let leaf = "$base.conflict-$mshort-$hshort"
     let rel = if dir_part.is_empty() { leaf } else { "$dir_part/$leaf" }
     let dest = std.path.join(root_dir, rel)
-    let exists = std.sys.Fs.exists(dest) catch { std.sys.IoError { .. } => false }
-    if exists {
+    if donor.util.exists_quiet(dest) {
         return "${e.root}/$rel"
     }
     if e.kind == .Symlink {
-        std.sys.Fs.symlink(e.target, dest) catch { std.sys.IoError { .. } => {} }
+        let _ = donor.util.symlink_quiet(e.target, dest)
         return "${e.root}/$rel"
     }
     let data = fetch_entry_bytes(e)?
-    std.sys.Fs.write_atomic(dest, data) catch { std.sys.IoError { .. } => {} }
+    let mode = donor.model.sync_mode_of(e.kind, e.mode)
+    if cfg.apply_permissions && mode != 0u32 {
+        let _ = donor.secure.write_file_mode(dest, data, mode)
+    } else {
+        let _ = donor.util.write_atomic_quiet(dest, data)
+    }
     "${e.root}/$rel"
 }
 
@@ -511,7 +773,7 @@ fn build_local_items(
     mut st: donor.state.MachineState,
     mut up: donor.upload.Uploader,
     now: i64,
-) -> Vec<LocalItem> needs { std.sys.Fs, donor.store.BlobStore } {
+) -> Vec<LocalItem> needs { std.sys.Fs, donor.store.BlobStore } fails { donor.store.StoreError } {
     let items: Vec<LocalItem> = []
     let roots = root_paths_of(cfg)
     let scan = donor.scan.scan(cfg, dir, 0)
@@ -519,14 +781,28 @@ fn build_local_items(
     let stored: Vec<u8> = []
     let empty_hash = donor.chunker.hash_hex(b"")
     for f in scan.files {
-        if f.kind == .Dir {
+        if !donor.model.is_send_path(cfg.sync.policies, f.root, f.path) {
             continue
         }
-        if !donor.model.is_sync_enabled(cfg.sync.enabled, f.root, f.path) {
-            continue
-        }
-        let key = "${f.root}/${f.path}"
+        let key = donor.scan.key_of(f)
+        let m = if cfg.apply_permissions { donor.model.sync_mode_of(f.kind, f.mode) } else { 0u32 }
         match f.kind {
+            .Dir => {
+                items.push(LocalItem {
+                    key
+                    exists: true
+                    entry: donor.model.SyncEntry {
+                        root: f.root.clone()
+                        path: f.path.clone()
+                        kind: .Dir
+                        hash: ""
+                        size: 0
+                        mtime_ns: f.mtime_ns
+                        mode: m
+                        deleted: false
+                    }
+                })
+            }
             .Symlink => {
                 let h = symlink_hash(f.target)
                 items.push(LocalItem {
@@ -539,7 +815,7 @@ fn build_local_items(
                         hash: h
                         size: 0
                         mtime_ns: f.mtime_ns
-                        mode: f.mode
+                        mode: 0u32
                         target: f.target.clone()
                         deleted: false
                     }
@@ -561,6 +837,7 @@ fn build_local_items(
                         path: f.path.clone()
                         size: 0
                         mtime_ns: f.mtime_ns
+                        mode: m
                         hash: empty_hash.clone()
                     }
                     if donor.state.find_file_index(st, f.root, f.path) is .Some(ci) {
@@ -584,7 +861,7 @@ fn build_local_items(
                         let raw: [u8] = data[sp.off..sp.off + sp.len]
                         let h = donor.chunker.hash_hex(raw)
                         if donor.model.can_publish(cfg) {
-                            donor.upload.offer(mut up, raw, h.clone(), cfg.backup.compression, mut stored) catch { _ => {} }
+                            donor.upload.offer(mut up, raw, h.clone(), cfg.backup.compression, mut stored)?
                         } else {
                             up.dedup_chunks += 1
                         }
@@ -596,6 +873,7 @@ fn build_local_items(
                         path: f.path.clone()
                         size: data.len()
                         mtime_ns: f.mtime_ns
+                        mode: m
                         hash: fhash.clone()
                         chunks: chunks.clone()
                     }
@@ -615,7 +893,7 @@ fn build_local_items(
                         hash: fhash
                         size
                         mtime_ns: f.mtime_ns
-                        mode: f.mode
+                        mode: m
                         chunks
                         deleted: false
                     }
@@ -625,7 +903,7 @@ fn build_local_items(
     }
     // Local deletions: paths we published before that are no longer present on disk.
     for b in st.bases {
-        if !donor.model.is_sync_enabled(cfg.sync.enabled, donor.model.key_root(b.key), donor.model.key_path(b.key)) {
+        if !donor.model.is_send_path(cfg.sync.policies, donor.model.key_root(b.key), donor.model.key_path(b.key)) {
             continue
         }
         if !b.has_published || b.local_deleted || b.local_hash.is_empty() {
@@ -649,7 +927,7 @@ pub fn run_sync(
     dir: str,
     cfg: donor.model.MachineConfig,
     ident: donor.model.Identity,
-) -> SyncReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } fails { donor.store.StoreError } {
+) -> SyncReport needs { donor.store.BlobStore, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { donor.store.StoreError } {
     run_sync_inner(dir, cfg, ident, true)?
 }
 
@@ -658,25 +936,25 @@ fn run_sync_inner(
     cfg: donor.model.MachineConfig,
     ident: donor.model.Identity,
     do_pull: bool,
-) -> SyncReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock } fails { donor.store.StoreError } {
+) -> SyncReport needs { donor.store.BlobStore, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { donor.store.StoreError } {
     let start_ns = std.sys.Clock.now()
     let now = std.sys.Clock.wall().ns
-    let direction = donor.model.sync_direction(cfg)
-    if direction == .ReceiveOnly {
+    if !donor.model.can_publish(cfg) {
         let report = receive_only_sync(dir, cfg, ident, now)
         let _ = start_ns
         return report
     }
     let report = SyncReport {}
+    let dir_modes: Vec<PendingDirMode> = []
     let publisher = donor.model.can_publish(cfg)
-    let pull_allowed = do_pull && direction != .SendOnly
+    let pull_allowed = do_pull
     let st = donor.state.load(dir, cfg.machine_id)
     let dest_id = donor.config.remote_data_id(cfg.remote_data)
     let up = donor.upload.init(dir, dest_id)
     let roots = root_paths_of(cfg)
 
     // Local view + chunk upload of changed local files.
-    let items = build_local_items(dir, cfg, mut st, mut up, now)
+    let items = build_local_items(dir, cfg, mut st, mut up, now)?
     if publisher {
         donor.upload.finish(mut up, dir, now)?
     }
@@ -713,7 +991,7 @@ fn run_sync_inner(
             if !donor.manifest.desired_trusted(d, known_keys) {
                 continue
             }
-            if !donor.model.is_sync_enabled(cfg.sync.enabled, r.root, r.path) {
+            if !donor.model.is_bidirectional_path(cfg.sync.policies, r.root, r.path) {
                 continue
             }
             let key = donor.model.sync_key(r)
@@ -721,41 +999,48 @@ fn run_sync_inner(
             if base.base_at >= d.set_at {
                 continue
             }
-            let (l_del, l_hash) = local_state(items, key)
-            if !same_state(l_del, l_hash, r.deleted, r.hash) {
-                // Keep any differing local file as a conflict copy before adopting the promoted one.
-                if !l_del {
+            let (l_del, l_hash, l_mode) = local_state(items, key)
+            let rmode = donor.model.sync_mode_of(r.kind, r.mode)
+            if !same_state_mode(state_presence(l_del), l_hash, l_mode, state_presence(r.deleted), r.hash, rmode) {
+                // Keep any differing local content as a conflict copy before adopting the promoted one.
+                if !l_del && r.kind != .Dir && (r.deleted || l_hash != r.hash) {
                     if find_local(items, key) is .Some(li) {
-                        let copy_key = write_conflict_copy(roots, items[li].entry.clone(), d.from_machine)?
-                        if !copy_key.is_empty() {
-                            report.events.push(donor.state.SyncHistoryEntry {
-                                at: now
-                                key: copy_key
-                                action: .Conflict
-                                bytes: 0
-                            })
+                        if items[li].entry.kind != .Dir {
+                            let copy_key = write_conflict_copy(cfg, roots, items[li].entry.clone(), d.from_machine)?
+                            if !copy_key.is_empty() {
+                                report.events.push(donor.state.SyncHistoryEntry {
+                                    at: now
+                                    key: copy_key
+                                    action: .Conflict
+                                    bytes: 0
+                                })
+                            }
+                            report.conflict_keys.push(key.clone())
                         }
-                        report.conflict_keys.push(key.clone())
                     }
                 }
-                let _ = apply_local(dir, cfg, roots, r.clone(), now)?
+                let _ = apply_local(dir, cfg, roots, r, now, mut dir_modes)?
                 mark_local(mut items, r)
-                report.active_applied += 1
-                if !r.deleted {
-                    report.events.push(donor.state.SyncHistoryEntry {
-                        at: now
-                        key: key.clone()
-                        action: .Pulled
-                        bytes: r.size
-                    })
+                if r.kind != .Dir {
+                    report.active_applied += 1
+                    if !r.deleted {
+                        report.events.push(donor.state.SyncHistoryEntry {
+                            at: now
+                            key: key.clone()
+                            action: .Pulled
+                            bytes: r.size
+                        })
+                    }
                 }
             }
             let nb = donor.state.SyncBase {
                 key: key.clone()
                 base_hash: r.hash.clone()
                 base_deleted: r.deleted
+                base_mode: if cfg.apply_permissions { rmode } else { 0u32 }
                 local_hash: base.local_hash.clone()
                 local_deleted: base.local_deleted
+                local_mode: base.local_mode
                 rev: base.rev
                 base_at: d.set_at
                 has_base: true
@@ -764,6 +1049,7 @@ fn run_sync_inner(
             nb.pub_has_based_on = base.pub_has_based_on
             nb.pub_based_on_hash = base.pub_based_on_hash.clone()
             nb.pub_based_on_deleted = base.pub_based_on_deleted
+            nb.pub_based_on_mode = base.pub_based_on_mode
             donor.state.set_base(mut st, move nb)
             donor.state.clear_conflict(mut st, key)
         }
@@ -776,8 +1062,9 @@ fn run_sync_inner(
             let key = it.key.clone()
             let cur_deleted = !it.exists
             let cur_hash = if cur_deleted { "" } else { it.entry.hash.clone() }
+            let cur_mode = if cur_deleted { 0u32 } else { donor.model.sync_mode_of(it.entry.kind, it.entry.mode) }
             let base0 = donor.state.base_for(st, key)
-            if same_state(cur_deleted, cur_hash, base0.local_deleted, base0.local_hash) {
+            if same_state_mode(state_presence(cur_deleted), cur_hash, cur_mode, state_presence(base0.local_deleted), base0.local_hash, base0.local_mode) {
                 continue
             }
             let seq = bump_seq(mut body, mut st)
@@ -791,27 +1078,33 @@ fn run_sync_inner(
                 e.has_based_on = true
                 e.based_on_hash = base0.base_hash.clone()
                 e.based_on_deleted = base0.base_deleted
+                e.based_on_mode = base0.base_mode
             } else if base0.has_published {
                 e.has_based_on = true
                 e.based_on_hash = base0.local_hash.clone()
                 e.based_on_deleted = base0.local_deleted
+                e.based_on_mode = base0.local_mode
             } else {
                 e.has_based_on = false
                 e.based_on_hash = ""
                 e.based_on_deleted = false
+                e.based_on_mode = 0u32
             }
             if cur_deleted {
                 e.hash = ""
                 e.chunks = []
                 e.target = ""
+                e.mode = 0u32
             }
             donor.manifest.set_sync_entry(mut body, e)
             let nb = donor.state.SyncBase {
                 key: key.clone()
                 base_hash: base0.base_hash.clone()
                 base_deleted: base0.base_deleted
+                base_mode: base0.base_mode
                 local_hash: cur_hash.clone()
                 local_deleted: cur_deleted
+                local_mode: cur_mode
                 rev: seq
                 base_at: base0.base_at
                 has_base: base0.has_base
@@ -820,22 +1113,25 @@ fn run_sync_inner(
             nb.pub_has_based_on = e.has_based_on
             nb.pub_based_on_hash = e.based_on_hash.clone()
             nb.pub_based_on_deleted = e.based_on_deleted
+            nb.pub_based_on_mode = e.based_on_mode
             donor.state.set_base(mut st, move nb)
-            report.pushed += 1
-            if !cur_deleted {
-                report.events.push(donor.state.SyncHistoryEntry {
-                    at: now
-                    key: key.clone()
-                    action: .Pushed
-                    bytes: e.size
-                })
+            if it.entry.kind != .Dir {
+                report.pushed += 1
+                if !cur_deleted {
+                    report.events.push(donor.state.SyncHistoryEntry {
+                        at: now
+                        key: key.clone()
+                        action: .Pushed
+                        bytes: e.size
+                    })
+                }
             }
             body_changed = true
         }
         // Forget manifest entries for paths no longer enabled.
         let stale: Vec<str> = []
         for e in body.sync {
-            if !donor.model.is_sync_enabled(cfg.sync.enabled, e.root, e.path) {
+            if !donor.model.is_send_path(cfg.sync.policies, e.root, e.path) {
                 stale.push(donor.model.sync_key(e))
             }
         }
@@ -846,17 +1142,31 @@ fn run_sync_inner(
         }
         let kept_bases: Vec<donor.state.SyncBase> = []
         for b in st.bases {
-            if donor.model.is_sync_enabled(cfg.sync.enabled, donor.model.key_root(b.key), donor.model.key_path(b.key)) {
+            if donor.model.policy_mode_for(cfg.sync.policies, donor.model.key_root(b.key), donor.model.key_path(b.key)) is .Some(_) {
                 kept_bases.push(b.clone())
             }
         }
         st.bases = kept_bases
-        let catalog_same = str_lists_equal(body.sync_catalog, cfg.sync.enabled)
+        let offered = donor.model.offered_policy_keys(cfg.sync.policies)
+        let catalog_same = str_lists_equal(body.sync_catalog, offered)
         let roots_same = local_data_lists_equal(body.sync_roots, cfg.local_data)
         if !catalog_same || !roots_same {
-            body.sync_catalog = cfg.sync.enabled.clone()
+            body.sync_catalog = offered.clone()
             body.sync_roots = cfg.local_data.clone()
             body_changed = true
+        }
+    }
+
+    // Receive-only paths on a publishing machine pull authoritatively from the primary source.
+    if pull_allowed {
+        let has_receive_only = false
+        for p in cfg.sync.policies {
+            if p.mode == .ReceiveOnly {
+                has_receive_only = true
+            }
+        }
+        if has_receive_only {
+            apply_receive_only_from_primary(dir, cfg, ident, now, mut st, mut report, mut dir_modes)
         }
     }
 
@@ -885,7 +1195,7 @@ fn run_sync_inner(
                 report.untrusted.push(pid.clone())
                 continue
             }
-            if !donor.manifest.trust_check(got.body.machine_id, got.body.ed25519_pub, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys) {
+            if !donor.manifest.manifest_trusted(got, cfg.machine_id, ident.ed25519_pub, cfg.trusted_keys) {
                 report.untrusted.push(pid.clone())
                 continue
             }
@@ -897,25 +1207,28 @@ fn run_sync_inner(
         }
         for peer in peers {
             for r in peer.body.sync {
-                if !donor.model.is_sync_enabled(cfg.sync.enabled, r.root, r.path) {
+                if !donor.model.is_bidirectional_path(cfg.sync.policies, r.root, r.path) {
                     continue
                 }
-                if r.kind == .Dir {
+                if r.kind == .Dir && r.deleted {
                     continue
                 }
                 let key = donor.model.sync_key(r)
-                let (l_del, l_hash) = local_state(items, key)
+                let rmode = donor.model.sync_mode_of(r.kind, r.mode)
+                let (l_del, l_hash, l_mode) = local_state(items, key)
                 let base = donor.state.base_for(st, key)
-                let same = same_state(l_del, l_hash, r.deleted, r.hash)
+                let same = same_state_mode(state_presence(l_del), l_hash, l_mode, state_presence(r.deleted), r.hash, rmode)
                 // 1. Both sides already agree: record the common state as the new baseline.
                 if same {
-                    if !base.has_base || changed_from_base(l_del, l_hash, base) || base.base_at == 0 {
+                    if !base.has_base || changed_from_base(l_del, l_hash, l_mode, base) || base.base_at == 0 {
                         let nb = donor.state.SyncBase {
                             key: key.clone()
                             base_hash: r.hash.clone()
                             base_deleted: r.deleted
+                            base_mode: if cfg.apply_permissions { rmode } else { 0u32 }
                             local_hash: base.local_hash.clone()
                             local_deleted: base.local_deleted
+                            local_mode: base.local_mode
                             rev: base.rev
                             base_at: now
                             has_base: true
@@ -924,6 +1237,7 @@ fn run_sync_inner(
                         nb.pub_has_based_on = base.pub_has_based_on
                         nb.pub_based_on_hash = base.pub_based_on_hash.clone()
                         nb.pub_based_on_deleted = base.pub_based_on_deleted
+                        nb.pub_based_on_mode = base.pub_based_on_mode
                         donor.state.set_base(mut st, move nb)
                     }
                     donor.state.clear_conflict(mut st, key)
@@ -935,46 +1249,62 @@ fn run_sync_inner(
                 }
                 // 3. The remote entry is exactly what we last published, or exactly the state our
                 // last published revision was based on (an ancestor we already moved past).
-                if base.has_published && same_state(r.deleted, r.hash, base.local_deleted, base.local_hash) {
+                if base.has_published && same_state_mode(state_presence(r.deleted), r.hash, rmode, state_presence(base.local_deleted), base.local_hash, base.local_mode) {
                     continue
                 }
-                if base.pub_has_based_on && same_state(r.deleted, r.hash, base.pub_based_on_deleted, base.pub_based_on_hash) {
+                if base.pub_has_based_on && same_state_mode(state_presence(r.deleted), r.hash, rmode, state_presence(base.pub_based_on_deleted), base.pub_based_on_hash, base.pub_based_on_mode) {
                     continue
                 }
                 // 4. Clean fast-forward when the remote change was built on our current local
                 // state, or when we have not changed since the shared baseline.
                 let local_is_based = if r.has_based_on {
-                    same_state(l_del, l_hash, r.based_on_deleted, r.based_on_hash)
+                    same_state_mode(state_presence(l_del), l_hash, l_mode, state_presence(r.based_on_deleted), r.based_on_hash, r.based_on_mode)
                 } else {
                     l_del
-                } || (l_del && !base.has_published && !base.has_base)
-                let local_at_base = base.has_base && same_state(l_del, l_hash, base.base_deleted, base.base_hash)
+                } || (l_del && !base.has_published && !base.has_base) || (r.kind == .Dir && l_del && !r.deleted)
+                let local_at_base = base.has_base && same_state_mode(state_presence(l_del), l_hash, l_mode, state_presence(base.base_deleted), base.base_hash, base.base_mode)
                 let clean_apply = local_is_based || local_at_base
                 if clean_apply {
-                    let _ = apply_local(dir, cfg, roots, r, now)?
-                    cache_applied(mut st, roots, r)
-                    if r.deleted {
-                        report.deletions += 1
+                    let content_same = !l_del && !r.deleted && l_hash == r.hash
+                    if content_same && r.kind != .Dir {
+                        if cfg.apply_permissions {
+                            if !apply_local_mode(roots, r) {
+                                report.errors.push("$key: cannot set permissions")
+                            }
+                        }
                     } else {
-                        report.pulled += 1
-                        report.pulled_bytes += r.size
-                        report.events.push(donor.state.SyncHistoryEntry {
-                            at: now
-                            key: key.clone()
-                            action: .Pulled
-                            bytes: r.size
-                        })
+                        let _ = apply_local(dir, cfg, roots, r, now, mut dir_modes)?
+                    }
+                    cache_applied(mut st, roots, r, cfg.apply_permissions)
+                    if r.kind != .Dir {
+                        if r.deleted {
+                            report.deletions += 1
+                        } else {
+                            report.pulled += 1
+                            report.pulled_bytes += r.size
+                            report.events.push(donor.state.SyncHistoryEntry {
+                                at: now
+                                key: key.clone()
+                                action: .Pulled
+                                bytes: r.size
+                            })
+                        }
                     }
                     let published_hash = base.local_hash.clone()
                     let published_deleted = base.local_deleted
+                    let published_mode = base.local_mode
                     if publisher {
                         let next_seq = bump_seq(mut body, mut st)
                         let mirror = r.clone()
                         mirror.rev = next_seq
                         mirror.updated_at = now
+                        if !cfg.apply_permissions {
+                            mirror.mode = 0u32
+                        }
                         donor.manifest.set_sync_entry(mut body, mirror)
                         published_hash = r.hash.clone()
                         published_deleted = r.deleted
+                        published_mode = if cfg.apply_permissions { rmode } else { 0u32 }
                         body_changed = true
                     }
                     mark_local(mut items, r)
@@ -982,8 +1312,10 @@ fn run_sync_inner(
                         key: key.clone()
                         base_hash: r.hash.clone()
                         base_deleted: r.deleted
+                        base_mode: if cfg.apply_permissions { rmode } else { 0u32 }
                         local_hash: published_hash
                         local_deleted: published_deleted
+                        local_mode: published_mode
                         rev: base.rev
                         base_at: now
                         has_base: true
@@ -993,10 +1325,12 @@ fn run_sync_inner(
                         nb.pub_has_based_on = r.has_based_on
                         nb.pub_based_on_hash = r.based_on_hash.clone()
                         nb.pub_based_on_deleted = r.based_on_deleted
+                        nb.pub_based_on_mode = r.based_on_mode
                     } else {
                         nb.pub_has_based_on = base.pub_has_based_on
                         nb.pub_based_on_hash = base.pub_based_on_hash.clone()
                         nb.pub_based_on_deleted = base.pub_based_on_deleted
+                        nb.pub_based_on_mode = base.pub_based_on_mode
                     }
                     donor.state.set_base(mut st, move nb)
                     donor.state.clear_conflict(mut st, key)
@@ -1005,18 +1339,23 @@ fn run_sync_inner(
                 // 5. Local deletion versus a remote edit: resurrect the edited file so work is
                 // not lost, and report the conflict.
                 if l_del && !r.deleted {
-                    let _ = apply_local(dir, cfg, roots, r, now)?
-                    cache_applied(mut st, roots, r)
+                    let _ = apply_local(dir, cfg, roots, r, now, mut dir_modes)?
+                    cache_applied(mut st, roots, r, cfg.apply_permissions)
                     let published_hash = base.local_hash.clone()
                     let published_deleted = base.local_deleted
+                    let published_mode = base.local_mode
                     if publisher {
                         let next_seq = bump_seq(mut body, mut st)
                         let mirror = r.clone()
                         mirror.rev = next_seq
                         mirror.updated_at = now
+                        if !cfg.apply_permissions {
+                            mirror.mode = 0u32
+                        }
                         donor.manifest.set_sync_entry(mut body, mirror)
                         published_hash = r.hash.clone()
                         published_deleted = r.deleted
+                        published_mode = if cfg.apply_permissions { rmode } else { 0u32 }
                         body_changed = true
                     }
                     mark_local(mut items, r)
@@ -1024,8 +1363,10 @@ fn run_sync_inner(
                         key: key.clone()
                         base_hash: r.hash.clone()
                         base_deleted: false
+                        base_mode: if cfg.apply_permissions { rmode } else { 0u32 }
                         local_hash: published_hash
                         local_deleted: published_deleted
+                        local_mode: published_mode
                         rev: base.rev
                         base_at: now
                         has_base: true
@@ -1035,39 +1376,46 @@ fn run_sync_inner(
                         nb.pub_has_based_on = r.has_based_on
                         nb.pub_based_on_hash = r.based_on_hash.clone()
                         nb.pub_based_on_deleted = r.based_on_deleted
+                        nb.pub_based_on_mode = r.based_on_mode
                     } else {
                         nb.pub_has_based_on = base.pub_has_based_on
                         nb.pub_based_on_hash = base.pub_based_on_hash.clone()
                         nb.pub_based_on_deleted = base.pub_based_on_deleted
+                        nb.pub_based_on_mode = base.pub_based_on_mode
                     }
                     donor.state.set_base(mut st, move nb)
                     donor.state.clear_conflict(mut st, key)
-                    report.conflicts += 1
-                    report.conflict_keys.push(key.clone())
-                    report.events.push(donor.state.SyncHistoryEntry {
-                        at: now
-                        key: key.clone()
-                        action: .Conflict
-                        bytes: r.size
-                    })
+                    if r.kind != .Dir {
+                        report.conflicts += 1
+                        report.conflict_keys.push(key.clone())
+                        report.events.push(donor.state.SyncHistoryEntry {
+                            at: now
+                            key: key.clone()
+                            action: .Conflict
+                            bytes: r.size
+                        })
+                    }
                     continue
                 }
                 // 6. Both sides changed differently: keep local, store the remote version as a
-                // conflict copy (unless it is a deletion), and pause automatic merging.
+                // conflict copy (unless it is a deletion or a mode-only difference), and pause
+                // automatic merging.
                 let c = donor.state.Conflict {
                     key: key.clone()
                     remote_machine: peer.machine_id.clone()
                     remote_hash: r.hash.clone()
                     remote_deleted: r.deleted
+                    remote_mode: rmode
                     local_hash: l_hash.clone()
                     local_deleted: l_del
+                    local_mode: l_mode
                     at: now
                 }
-                if donor.state.conflict_matches(st, c.clone()) {
+                if donor.state.conflict_matches(st, c) {
                     continue
                 }
-                if !r.deleted {
-                    let copy_key = write_conflict_copy(roots, r.clone(), peer.machine_id)?
+                if !r.deleted && r.kind != .Dir && l_hash != r.hash {
+                    let copy_key = write_conflict_copy(cfg, roots, r, peer.machine_id)?
                     if !copy_key.is_empty() {
                         report.events.push(donor.state.SyncHistoryEntry {
                             at: now
@@ -1084,6 +1432,7 @@ fn run_sync_inner(
             }
         }
     }
+    apply_pending_dir_modes(mut dir_modes, mut report)
 
     // ── 4. Publish the updated manifest ──────────────────────────────────────
     if publisher && body_changed {
@@ -1099,7 +1448,7 @@ fn run_sync_inner(
         report.published_manifest = true
         report.seq = signed.body.seq
     }
-    purge_trash(dir.clone(), cfg.sync.retention_days, now)
+    purge_trash(dir, cfg.sync.retention_days, now)
     st.last_sync_at = now
     let _ = donor.state.save(dir, st)
     report.elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
@@ -1116,7 +1465,7 @@ pub fn promote(
     ident: donor.model.Identity,
     key: str,
 ) -> bool needs { std.os.Libc, donor.store.BlobStore, std.sys.Fs, std.sys.Clock } fails { donor.store.StoreError } {
-    if !donor.model.can_publish(cfg) || !donor.model.is_sync_enabled(cfg.sync.enabled, donor.model.key_root(key), donor.model.key_path(key)) {
+    if !donor.model.can_publish(cfg) || !donor.model.is_send_path(cfg.sync.policies, donor.model.key_root(key), donor.model.key_path(key)) {
         return false
     }
     // Publish without pulling, so the current local content is what gets promoted.
@@ -1146,16 +1495,20 @@ pub fn promote(
         }
     }
     for e in matches {
-        let desired = donor.manifest.make_desired(ident, e.clone(), cfg.machine_id, now) catch { _ => return false }
+        let desired_opt: Option<donor.model.DesiredEntry> = try donor.manifest.make_desired(ident, e.clone(), cfg.machine_id, now)
+        let .Some(desired) = desired_opt else { return false }
         out.push(desired)
         let k = donor.model.sync_key(e)
         let b0 = donor.state.base_for(st, k)
+        let emode = donor.model.sync_mode_of(e.kind, e.mode)
         let nb = donor.state.SyncBase {
             key: k.clone()
             base_hash: e.hash.clone()
             base_deleted: e.deleted
+            base_mode: emode
             local_hash: b0.local_hash.clone()
             local_deleted: b0.local_deleted
+            local_mode: b0.local_mode
             rev: b0.rev
             base_at: now
             has_base: true
@@ -1163,6 +1516,7 @@ pub fn promote(
             pub_has_based_on: b0.pub_has_based_on
             pub_based_on_hash: b0.pub_based_on_hash.clone()
             pub_based_on_deleted: b0.pub_based_on_deleted
+            pub_based_on_mode: b0.pub_based_on_mode
         }
         donor.state.set_base(mut st, move nb)
         donor.state.clear_conflict(mut st, k)

@@ -2084,13 +2084,6 @@ UI_LINUX_INTERNAL uint64_t x11_window_begin_move(LinuxShell *s) {
     return x11_send_moveresize(s, 8u) ? 1u : 0u;
 }
 
-UI_LINUX_INTERNAL uint64_t x11_window_begin_resize(LinuxShell *s, uint32_t edge) {
-    if (!s || s->dead) return 0;
-    static const int32_t dirs[9] = { -1, 7, 3, 1, 4, 0, 2, 5, 6 };
-    if (edge < 1u || edge > 8u) return 0;
-    return x11_send_moveresize(s, (uint32_t)dirs[edge]) ? 1u : 0u;
-}
-
 UI_LINUX_INTERNAL uint64_t x11_window_minimize(LinuxShell *s) {
     if (!s || !s->xcb || !s->xwin || s->xroot == XCB_WINDOW_NONE || s->wm_change_state == XCB_ATOM_NONE) return 0;
     xcb_client_message_event_t cm;

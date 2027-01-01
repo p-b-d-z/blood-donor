@@ -6,11 +6,14 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     ffi: .Some { value: Ffi {
         symbols: ["donor_*"]
-        linux: Link {
-            c_sources: ["host_icons.c"]
-            c_flags: ["-std=c23"]
-            libs: ["xcb", "dbus-1"]
-        }
+        links: [
+            Link {
+                target: "linux"
+                c_sources: ["host_icons.c"]
+                c_flags: ["-std=c23"]
+                libs: ["xcb", "dbus-1"]
+            }
+        ]
     } }
     deps: [
         Dep { name: "ml_kem", source: .Git { url: "https://github.com/wavey-ai/ml-kem-blood.git", tag: "v0.2.0" }, caps: [.Random] }

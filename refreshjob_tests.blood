@@ -46,11 +46,11 @@ test "startup refresh reports protected local data bytes after a completed backu
         let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: "ui", onboarded: true }
         let _ = donor.config.add_local_data(mut cfg, home.clone())
         cfg.remote_data = donor.model.RemoteData { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
-        let before = donor.refreshjob.compute(data.clone(), cfg.clone(), ident.clone(), 1u64)
+        let before = donor.refreshjob.compute(data.clone(), cfg.clone(), ident, 1u64)
         assert before.pending_bytes == 5u64 && before.protected_bytes == 0u64
-        let (ok, _, _) = donor.dispatch.backup(data.clone(), cfg.clone(), ident.clone())
+        let (ok, _, _) = donor.dispatch.backup(data.clone(), cfg.clone(), ident)
         assert ok
-        let after = donor.refreshjob.compute(data.clone(), cfg.clone(), ident.clone(), 2u64)
+        let after = donor.refreshjob.compute(data.clone(), cfg.clone(), ident, 2u64)
         assert after.pending_bytes == 0u64 && after.protected_bytes == 5u64
         assert after.snapshots_ok && after.snapshots.len() == 1u64
         assert after.snapshots[0u64].snapshots.len() == 1u64
@@ -72,7 +72,7 @@ test "dashboard cache is rejected after persisted state changes" {
         let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: "ui", onboarded: true }
         let _ = donor.config.add_local_data(mut cfg, home.clone())
         cfg.remote_data = donor.model.RemoteData { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
-        let res = donor.refreshjob.compute(data.clone(), cfg.clone(), ident.clone(), 5u64)
+        let res = donor.refreshjob.compute(data.clone(), cfg.clone(), ident, 5u64)
         assert donor.refreshjob.read_cache(data.clone(), cfg.clone()) is .Some(_)
         let st = donor.state.MachineState { machine_id: ident.machine_id.clone(), seq: 1u64 }
         assert donor.state.save(data.clone(), st)
@@ -128,7 +128,7 @@ test "dashboard cache persists protected and pending sizes across launches" {
         let _ = donor.config.add_local_data(mut cfg, home.clone())
         cfg.remote_data = donor.model.RemoteData { name: "default", kind: .LocalFolder, prefix: bucket.clone() }
         donor.config.save(data.clone(), cfg.clone())?
-        let res = donor.refreshjob.compute(data.clone(), cfg.clone(), ident.clone(), 11u64)
+        let res = donor.refreshjob.compute(data.clone(), cfg.clone(), ident, 11u64)
         assert res.pending_bytes == 5u64 && !res.cloud_ok && res.cloud_bytes == 0u64
         assert donor.refreshjob.read_cache(data.clone(), cfg.clone()) is .Some(_)
         let app = donor.ui_app.init_app_at(data.clone())
@@ -138,7 +138,7 @@ test "dashboard cache persists protected and pending sizes across launches" {
         let app2 = donor.ui_app.init_app_at(data.clone())
         assert app2.pending_bytes == 5u64 && app2.backup_sizes_fresh
         // Changing the config invalidates the cached values.
-        cfg.name = "changed".clone()
+        cfg.name = "changed"
         donor.config.save(data.clone(), cfg.clone())?
         let app3 = donor.ui_app.init_app_at(data.clone())
         assert app3.pending_bytes == 0u64 && !app3.backup_sizes_fresh

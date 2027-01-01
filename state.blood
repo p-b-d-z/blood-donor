@@ -8,6 +8,8 @@ pub struct CachedFile {
     pub path: str = ""
     pub size: u64 = 0
     pub mtime_ns: i64 = 0
+    /// Last mode applied by sync (0 = unknown/untracked).
+    pub mode: u32 = 0
     pub hash: str = ""
     pub chunks: Vec<donor.model.ChunkRef> = []
 }
@@ -21,9 +23,12 @@ pub struct SyncBase {
     /// Content hash both sides had at the last successful sync; `base_deleted` means absent.
     pub base_hash: str = ""
     pub base_deleted: bool = true
+    /// Permission mode both sides had at baseline (0 = unknown/untracked).
+    pub base_mode: u32 = 0
     /// Last state this machine published (local hash or tombstone).
     pub local_hash: str = ""
     pub local_deleted: bool = false
+    pub local_mode: u32 = 0
     /// Publish sequence of the last local revision.
     pub rev: u64 = 0
     /// Wall-clock nanoseconds when this baseline was established (or last advanced).
@@ -39,6 +44,7 @@ pub struct SyncBase {
     pub pub_has_based_on: bool = false
     pub pub_based_on_hash: str = ""
     pub pub_based_on_deleted: bool = false
+    pub pub_based_on_mode: u32 = 0
 }
 
 /// A path where this machine and a peer both changed away from their common baseline. The local
@@ -50,8 +56,10 @@ pub struct Conflict {
     pub remote_machine: str = ""
     pub remote_hash: str = ""
     pub remote_deleted: bool = false
+    pub remote_mode: u32 = 0
     pub local_hash: str = ""
     pub local_deleted: bool = false
+    pub local_mode: u32 = 0
     pub at: i64 = 0
 }
 
@@ -80,18 +88,18 @@ pub fn state_path(dir: str) -> str {
 /// cannot overwrite fresher values.
 pub fn stamp(dir: str) -> str needs { std.sys.Fs } {
     let path = state_path(dir)
-    let st = std.sys.Fs.stat(path) catch { _ => return "none" }
+    let .Some(st) = donor.util.stat_opt(path) else { return "none" }
     "${st.modified.ns}:${st.len}"
 }
 
 /// Loads state; a missing or unreadable file starts fresh, and a changed machine id resets it.
 pub fn load(dir: str, machine_id: str) -> MachineState needs { std.sys.Fs } {
     let empty = MachineState { machine_id: machine_id.clone() }
-    let present = exists(dir) catch { _ => return empty }
+    let present = exists(dir) ?? false
     if !present {
         return empty
     }
-    let text = std.sys.Fs.read_text(state_path(dir)) catch { _ => return empty }
+    let .Some(text) = donor.util.read_text_opt(state_path(dir)) else { return empty }
     let st = std.json.decode<MachineState>(text) ?? return empty
     if st.version != 1 || st.machine_id != machine_id {
         return empty
@@ -105,11 +113,15 @@ pub fn exists(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// Saves state atomically; failures are reported as `false` for callers that cannot fail.
 pub fn save(dir: str, st: MachineState) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(dir) catch { _ => return false }
+    if !donor.util.make_dir_all_quiet(dir) {
+        return false
+    }
     let text = std.json.encode(st)
-    std.sys.Fs.write_atomic(state_path(dir.clone()), text) catch { _ => return false }
+    if !donor.util.write_atomic_quiet(state_path(dir), text) {
+        return false
+    }
     // Backup/sync/daemon state changes make cached dashboard totals stale.
-    std.sys.Fs.remove(std.path.join(dir, "dashboard-cache.json")) catch { std.sys.IoError { .. } => {} }
+    let _ = donor.util.remove_quiet(std.path.join(dir, "dashboard-cache.json"))
     true
 }
 
@@ -136,18 +148,6 @@ pub fn file_index_map(st: MachineState) -> Map<str, u64> {
         i += 1
     }
     m
-}
-
-/// Index of a sync baseline by key.
-pub fn find_base_index(st: MachineState, key: str) -> Option<u64> {
-    let i: u64 = 0
-    for b in st.bases {
-        if b.key == key {
-            return .Some(i)
-        }
-        i += 1
-    }
-    .None
 }
 
 /// The sync baseline for `key`, or a fresh "never synced" baseline.
@@ -189,7 +189,7 @@ pub fn find_conflict_index(st: MachineState, key: str) -> Option<u64> {
 pub fn conflict_matches(st: MachineState, c: Conflict) -> bool {
     if find_conflict_index(st, c.key) is .Some(i) {
         let old = st.conflicts[i]
-        return old.remote_machine == c.remote_machine && old.remote_hash == c.remote_hash && old.remote_deleted == c.remote_deleted && old.local_hash == c.local_hash && old.local_deleted == c.local_deleted
+        return old.remote_machine == c.remote_machine && old.remote_hash == c.remote_hash && old.remote_deleted == c.remote_deleted && old.remote_mode == c.remote_mode && old.local_hash == c.local_hash && old.local_deleted == c.local_deleted && old.local_mode == c.local_mode
     }
     false
 }
@@ -212,17 +212,6 @@ pub fn clear_conflict(mut st: MachineState, key: str) {
         }
     }
     st.conflicts = kept
-}
-
-/// Drops scan-cache entries for a removed local data label.
-pub fn drop_root_cache(mut st: MachineState, root: str) {
-    let kept = Vec.with_capacity<CachedFile>(st.files.len())
-    for f in st.files {
-        if f.root != root {
-            kept.push(f.clone())
-        }
-    }
-    st.files = kept
 }
 
 // ── Per-remote-data chunk cache ──────────────────────────────────────────────
@@ -248,11 +237,7 @@ pub fn chunk_cache_path(dir: str, remote_data_id: str) -> str {
 pub fn load_chunk_cache(dir: str, remote_data_id: str) -> ChunkCache needs { std.sys.Fs } {
     let empty = ChunkCache { remote_data_id: remote_data_id.clone() }
     let path = chunk_cache_path(dir, remote_data_id)
-    let present = std.sys.Fs.exists(path) catch { _ => return empty }
-    if !present {
-        return empty
-    }
-    let text = std.sys.Fs.read_text(path) catch { _ => return empty }
+    let .Some(text) = donor.util.read_text_opt(path) else { return empty }
     let c = std.json.decode<ChunkCache>(text) ?? return empty
     if c.remote_data_id != remote_data_id {
         return empty
@@ -264,12 +249,11 @@ pub fn load_chunk_cache(dir: str, remote_data_id: str) -> ChunkCache needs { std
 pub fn save_chunk_cache(dir: str, cache: ChunkCache) -> bool needs { std.sys.Fs } {
     let path = chunk_cache_path(dir, cache.remote_data_id)
     let parent = std.path.parent(path) ?? ""
-    if !parent.is_empty() {
-        std.sys.Fs.make_dir_all(parent) catch { _ => return false }
+    if !parent.is_empty() && !donor.util.make_dir_all_quiet(parent) {
+        return false
     }
     let text = std.json.encode(cache)
-    std.sys.Fs.write_atomic(path, text) catch { _ => return false }
-    true
+    donor.util.write_atomic_quiet(path, text)
 }
 
 // ── Rolling sync history ─────────────────────────────────────────────────────
@@ -311,26 +295,9 @@ pub fn sync_history_path(dir: str) -> str {
 
 /// Sorts entries newest first (stable for equal timestamps) and keeps at most the rolling limit.
 fn normalize_sync_history(move entries: Vec<SyncHistoryEntry>) -> Vec<SyncHistoryEntry> {
-    let out = entries
-    if out.len() > 1u64 {
-        let i = 1u64
-        while i < out.len() {
-            let j = i
-            while j > 0u64 && out[j].at > out[j - 1u64].at {
-                let tmp = out[j - 1u64].clone()
-                out[j - 1u64] = out[j].clone()
-                out[j] = tmp
-                j -= 1u64
-            }
-            i += 1u64
-        }
-    }
+    let out = entries.sorted_by_key { e => std.Reverse.new(e.at) }
     if out.len() > SYNC_HISTORY_LIMIT {
-        let trimmed: Vec<SyncHistoryEntry> = Vec.with_capacity(SYNC_HISTORY_LIMIT)
-        for i in 0..SYNC_HISTORY_LIMIT {
-            trimmed.push(out[i].clone())
-        }
-        return trimmed
+        out.truncate(SYNC_HISTORY_LIMIT)
     }
     out
 }
@@ -339,11 +306,7 @@ fn normalize_sync_history(move entries: Vec<SyncHistoryEntry>) -> Vec<SyncHistor
 pub fn load_sync_history(dir: str) -> SyncHistory needs { std.sys.Fs } {
     let empty = SyncHistory {}
     let path = sync_history_path(dir)
-    let present = std.sys.Fs.exists(path) catch { _ => return empty }
-    if !present {
-        return empty
-    }
-    let text = std.sys.Fs.read_text(path) catch { _ => return empty }
+    let .Some(text) = donor.util.read_text_opt(path) else { return empty }
     let h = std.json.decode<SyncHistory>(text) ?? return empty
     if h.version != SYNC_HISTORY_VERSION {
         return empty
@@ -353,15 +316,16 @@ pub fn load_sync_history(dir: str) -> SyncHistory needs { std.sys.Fs } {
 
 /// Saves sync history atomically.
 pub fn save_sync_history(dir: str, hist: SyncHistory) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(dir) catch { _ => return false }
+    if !donor.util.make_dir_all_quiet(dir) {
+        return false
+    }
     let text = std.json.encode(hist)
-    std.sys.Fs.write_atomic(sync_history_path(dir), text) catch { _ => return false }
-    true
+    donor.util.write_atomic_quiet(sync_history_path(dir), text)
 }
 
 /// Prepends a batch of file changes from one run, sorts newest first and trims to the rolling limit.
 pub fn append_sync_history_batch(dir: str, entries: Vec<SyncHistoryEntry>) -> SyncHistory needs { std.sys.Fs } {
-    let prev = load_sync_history(dir.clone())
+    let prev = load_sync_history(dir)
     let all: Vec<SyncHistoryEntry> = Vec.with_capacity(entries.len() + prev.entries.len())
     for i in 0..entries.len() {
         all.push(entries[i].clone())
@@ -370,13 +334,6 @@ pub fn append_sync_history_batch(dir: str, entries: Vec<SyncHistoryEntry>) -> Sy
         all.push(e.clone())
     }
     let hist = SyncHistory { version: SYNC_HISTORY_VERSION, entries: normalize_sync_history(move all) }
-    let _ = save_sync_history(dir, hist.clone())
+    let _ = save_sync_history(dir, hist)
     hist
-}
-
-/// Prepends one file change and trims to the rolling limit.
-pub fn append_sync_history(dir: str, move entry: SyncHistoryEntry) -> SyncHistory needs { std.sys.Fs } {
-    let one: Vec<SyncHistoryEntry> = Vec.new()
-    one.push(entry)
-    append_sync_history_batch(dir, one)
 }

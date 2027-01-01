@@ -21,8 +21,6 @@ fn c_green() -> ui.Color { ui.Color.srgb(126u8, 205u8, 142u8, 1.0) }
 fn c_green_bg() -> ui.Color { ui.Color.srgb(22u8, 42u8, 31u8, 1.0) }
 fn c_green_border() -> ui.Color { ui.Color.srgb(40u8, 92u8, 58u8, 1.0) }
 fn c_amber() -> ui.Color { ui.Color.srgb(224u8, 174u8, 87u8, 1.0) }
-fn c_amber_bg() -> ui.Color { ui.Color.srgb(46u8, 36u8, 20u8, 1.0) }
-fn c_amber_border() -> ui.Color { ui.Color.srgb(98u8, 74u8, 32u8, 1.0) }
 fn c_blue() -> ui.Color { ui.Color.srgb(147u8, 186u8, 237u8, 1.0) }
 
 fn font_pt(scale: f32) -> ui.Font { ui.Font { scale, face: ui.FACE_USER } }
@@ -46,6 +44,15 @@ pub fn mode_title(cfg: donor.model.MachineConfig) -> str {
         .Backup => "Backup",
         .Sync => "Sync",
         .Restore => "Restore",
+    }
+}
+
+/// Human title for a per-path sync mode.
+pub fn sync_mode_title(m: donor.model.SyncMode) -> str {
+    match m {
+        .ReceiveOnly => "Receive only",
+        .SendOnly => "Send only",
+        .Bidirectional => "Bidirectional sync",
     }
 }
 
@@ -144,10 +151,6 @@ fn h2(mut v: ui.View<donor.ui_app.Msg>, key: str, text: str) {
 
 fn h3(mut v: ui.View<donor.ui_app.Msg>, key: str, text: str) {
     v.text(key, text, v.style(ui.Style { color: .Some(c_text()), font: font_bold(1.02) }))
-}
-
-fn body_text(mut v: ui.View<donor.ui_app.Msg>, key: str, text: str) {
-    v.text(key, text, v.style(ui.Style { color: .Some(c_text()), font: font_pt(0.95) }))
 }
 
 fn muted(mut v: ui.View<donor.ui_app.Msg>, key: str, text: str) {
@@ -505,10 +508,6 @@ fn ghost_icon_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, icon: 
     }
 }
 
-fn danger_btn(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, disabled: bool, move msg: donor.ui_app.Msg) {
-    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Danger, disabled, radius: 9.0 }, .Dark, msg)
-}
-
 // ── app shell ────────────────────────────────────────────────────────────────
 
 // Tray menu actions delivered as synthetic hotkeys from host_icons.c.
@@ -593,6 +592,7 @@ pub fn draw_app(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
             notice_toast(app, mut v)
         }
         browser_modal(app, mut v)
+        sync_options_modal(app, mut v)
     }
 }
 
@@ -707,13 +707,13 @@ fn browser_modal(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     } else if exclude_file {
         "Use this file"
     } else if at_roots {
-        "Enable sync"
+        "Sync Local Data"
     } else if selected {
-        "Enable file"
+        "Sync file"
     } else if app.browser_rel.is_empty() {
-        "Enable Local Data"
+        "Sync Local Data"
     } else {
-        "Enable folder"
+        "Sync folder"
     }
     let up_enabled = if absolute_folder {
         app.browser_dir != "/" && !app.browser_dir.is_empty()
@@ -993,19 +993,19 @@ fn draw_sidebar(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
 
 fn page_scroll_key(app: donor.ui_app.App) -> str {
     match app.page {
-        .Backup => "page-scroll-backup".clone(),
-        .Sync => "page-scroll-sync".clone(),
-        .Restore => "page-scroll-restore".clone(),
+        .Backup => "page-scroll-backup",
+        .Sync => "page-scroll-sync",
+        .Restore => "page-scroll-restore",
         .Settings => match app.settings_section {
-            .Machine => "page-scroll-settings-machine".clone(),
-            .Automation => "page-scroll-settings-automation".clone(),
-            .LocalData => "page-scroll-settings-sources".clone(),
-            .Exclusions => "page-scroll-settings-exclusions".clone(),
-            .RemoteData => "page-scroll-settings-destination".clone(),
-            .Vault => "page-scroll-settings-vault".clone(),
-            .Recovery => "page-scroll-settings-recovery".clone(),
+            .Machine => "page-scroll-settings-machine",
+            .Automation => "page-scroll-settings-automation",
+            .LocalData => "page-scroll-settings-sources",
+            .Exclusions => "page-scroll-settings-exclusions",
+            .RemoteData => "page-scroll-settings-destination",
+            .Vault => "page-scroll-settings-vault",
+            .Recovery => "page-scroll-settings-recovery",
         },
-        .Wizard => "page-scroll-wizard".clone(),
+        .Wizard => "page-scroll-wizard",
     }
 }
 
@@ -2073,6 +2073,37 @@ fn backup_progress_view(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>)
     }
 }
 
+const SNAP_TIME_W: f32 = 164.0
+const SNAP_FILES_W: f32 = 148.0
+const SNAP_SIZE_W: f32 = 164.0
+const SNAP_REASON_W: f32 = 86.0
+
+pub fn snapshot_files_label(s: donor.model.SnapshotInfo, prev: donor.model.SnapshotInfo) -> str {
+    "${s.files} files${donor.util.format_delta_count(s.files, prev.files)}"
+}
+
+pub fn snapshot_size_label(s: donor.model.SnapshotInfo, prev: donor.model.SnapshotInfo) -> str {
+    "${donor.util.format_bytes(s.total_bytes)}${donor.util.format_delta_bytes(s.total_bytes, prev.total_bytes)}"
+}
+
+fn snapshot_row_cells(mut v: ui.View<donor.ui_app.Msg>, s: donor.model.SnapshotInfo, prev: donor.model.SnapshotInfo, id_tint: ui.Color) {
+    v.col("id-col", ui.Box { w: .Fill }) { mut v =>
+        mono(mut v, "id", s.id, id_tint)
+    }
+    v.col("time-col", ui.Box { w: .Fixed { pt: SNAP_TIME_W } }) { mut v =>
+        muted(mut v, "time", donor.util.format_time(std.time.Timestamp { ns: s.created_at }))
+    }
+    v.col("files-col", ui.Box { w: .Fixed { pt: SNAP_FILES_W }, align: .End }) { mut v =>
+        muted(mut v, "files", snapshot_files_label(s, prev))
+    }
+    v.col("size-col", ui.Box { w: .Fixed { pt: SNAP_SIZE_W }, align: .End }) { mut v =>
+        muted(mut v, "size", snapshot_size_label(s, prev))
+    }
+    v.col("reason-col", ui.Box { w: .Fixed { pt: SNAP_REASON_W }, align: .End }) { mut v =>
+        badge(mut v, "reason", s.reason, .Neutral)
+    }
+}
+
 fn draw_backup(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     let running = app.backup_live.running
     let paused = app.backup_live.paused
@@ -2176,13 +2207,11 @@ fn draw_backup(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                         break
                     }
                     let s = m.snapshots[j]
+                    let prev = if j + 1 < m.snapshots.len() { m.snapshots[j + 1] } else { s }
                     let st = v.style(ui.Style { bg: .Some(c_surface2()), radius: 9.0, border_w: 1.0, border: .Some(c_border()), pad: ui.Insets.xy(12.0, 8.0) })
                     v.row("sn-${i}-${j}", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: st }) { mut v =>
                         ico(mut v, "i", app.icons.database, 15.0)
-                        mono(mut v, "id", s.id, c_text())
-                        v.space()
-                        muted(mut v, "meta", "${donor.util.format_time(std.time.Timestamp { ns: s.created_at })} · ${s.files} files · ${donor.util.format_bytes(s.total_bytes)}")
-                        badge(mut v, "reason", s.reason, .Neutral)
+                        snapshot_row_cells(mut v, s, prev, c_text())
                     }
                 }
             }
@@ -2193,39 +2222,53 @@ fn draw_backup(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
 // ── sync page ────────────────────────────────────────────────────────────────
 
 fn sync_path_row(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, i: u64, row: donor.ui_app.SyncRow) {
+    let receive_only = !donor.model.can_publish(app.cfg)
+    let active_row = if receive_only { row.approved && !row.ignored } else { row.enabled }
     let st = v.style(ui.Style {
-        bg: .Some(if row.enabled { c_surface2() } else { c_surface() })
+        bg: .Some(if active_row { c_surface2() } else { c_surface() })
         radius: 10.0
         border_w: 1.0
-        border: .Some(if row.enabled { c_border() } else { c_surface() })
+        border: .Some(if active_row { c_border() } else { c_surface() })
         pad: ui.Insets.xy(12.0, 8.0)
     })
     v.row("sp-${i}", ui.Box { w: .Fill, align: .Center, gap: 9.0, style: st }) { mut v =>
         ico(mut v, "i", if row.is_dir { app.icons.folder } else { app.icons.file }, 15.0)
         v.col("c", ui.Box { gap: 0.0, w: .Fill }) { mut v =>
-            v.text("k", key_label(row.key), v.style(ui.Style { color: .Some(if row.enabled { c_text() } else { c_muted() }), font: font_pt(0.92) }))
-            if row.suggestion && !row.is_dir {
+            v.text("k", key_label(row.key), v.style(ui.Style { color: .Some(if active_row { c_text() } else { c_muted() }), font: font_pt(0.92) }))
+            if !row.is_dir && (row.suggestion || receive_only) {
                 small(mut v, "s", donor.util.format_bytes(row.size))
             }
         }
         if row.conflicted {
             badge(mut v, "b1", "conflict", .Danger)
         }
-        if row.active {
-            badge(mut v, "b2", "active everywhere", .Accent)
-        }
-        if row.enabled {
-            badge(mut v, "b3", "syncing", .Ok)
-            if donor.model.can_publish(app.cfg) {
-                if row.active {
-                    secondary_btn(mut v, "unp", "Clear active", false, .SyncUnpromote(i))
-                } else {
-                    primary_btn(mut v, "prom", "Make active", false, .SyncPromote(i))
-                }
+        if !receive_only {
+            if row.active {
+                badge(mut v, "b2", "published as current", .Accent)
             }
-            ghost_btn(mut v, "off", "Disable", false, .SyncToggle(i))
+            let can_options = row.active || (match row.mode { .Some(m) => donor.model.mode_can_send(m), .None => false })
+            v.col("mode-${i}", ui.Box { w: .Fixed { pt: 220.0 }, h: .Hug }) { mut v =>
+                let sel_ix = donor.ui_app.sync_mode_ix(row.mode)
+                let open = match app.sync_menu_open {
+                    .Some(open_ix) => open_ix == i,
+                    .None => false,
+                }
+                ui.kit.select(mut v, "sel", "Not synced", ["Not synced", "Receive only", "Send only", "Bidirectional sync"], .Some(sel_ix), open, .Dark, .SyncModeMenu(i), { ix => donor.ui_app.Msg.SyncModePick(i, ix) })
+            }
+            if can_options {
+                ghost_icon_btn(mut v, "opt", "Path options", app.icons.nav_settings, 16.0, .SyncOptionsOpen(i))
+            }
         } else {
-            secondary_btn(mut v, "on", "Enable sync", false, .SyncToggle(i))
+            if row.ignored {
+                badge(mut v, "b3", "ignored", .Neutral)
+                secondary_btn(mut v, "restore", "Restore", false, .SyncRestore(i))
+            } else if row.pending {
+                badge(mut v, "b3", "pending approval", .Warn)
+                primary_btn(mut v, "approve", "Approve", false, .SyncApprove(i))
+                ghost_btn(mut v, "ignore", "Ignore", false, .SyncIgnore(i))
+            } else {
+                badge(mut v, "b3", "synced", .Ok)
+            }
         }
     }
 }
@@ -2246,7 +2289,11 @@ fn sync_search_results(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, 
     for mi in 0..n {
         let i = matches[mi]
         if i < app.sync_rows.len() {
-            sync_path_row(app, mut v, i, app.sync_rows[i])
+            let row = app.sync_rows[i]
+            if row.ignored && !app.sync_show_ignored {
+                continue
+            }
+            sync_path_row(app, mut v, i, row)
         }
     }
     if matches.len() > n {
@@ -2255,35 +2302,39 @@ fn sync_search_results(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>, 
 }
 
 fn sync_subtitle(app: donor.ui_app.App) -> str {
-    match donor.model.sync_direction(app.cfg) {
-        .TwoWay => "Two-way replication: local changes publish, peer changes pull with conflict copies.".clone(),
-        .SendOnly => "One-way send: this machine publishes enabled paths and never applies remote changes.".clone(),
-        .ReceiveOnly => "One-way receive: enabled paths replicate from the primary publisher into the configured placement.".clone(),
+    if !donor.model.can_publish(app.cfg) {
+        "Incoming files and folders from the primary publisher. Approve what this machine keeps."
+    } else {
+        "Each folder or file chooses its own sync mode: Receive only, Send only or Bidirectional sync."
     }
 }
 
 fn sync_run_desc(app: donor.ui_app.App) -> str {
-    match donor.model.sync_direction(app.cfg) {
-        .TwoWay => "Uploads changes, publishes this manifest and pulls trusted peers. ${app.conflict_count} conflict(s).",
-        .SendOnly => "Uploads changes and publishes this manifest. Remote changes are never pulled.",
-        .ReceiveOnly => "Pulls enabled advertised paths from the primary publisher. Never uploads or publishes.",
+    if !donor.model.can_publish(app.cfg) {
+        let policy = match app.cfg.sync.approval {
+            .Automatic => "New files and folders sync immediately.",
+            .Manual => "New files and folders require approval.",
+        }
+        "Pulls approved files from the primary publisher. $policy".clone()
+    } else {
+        "Uploads and publishes send-side changes, pulls bidirectional peers and receives Receive only paths from the primary publisher. ${app.conflict_count} conflict(s).".clone()
     }
 }
 
 fn operation_heading(kind: str) -> str {
     match kind {
-        "backup" => "Backup".clone(),
-        "sync" => "Sync".clone(),
-        "promote" => "Promote".clone(),
-        "unpromote" => "Clear active".clone(),
-        "restore" => "Restore".clone(),
-        _ => "Operation".clone(),
+        "backup" => "Backup",
+        "sync" => "Sync",
+        "promote" => "Promote",
+        "unpromote" => "Withdraw published version",
+        "restore" => "Restore",
+        _ => "Operation",
     }
 }
 
 fn operation_age_label(ms: u64) -> str {
     if ms < 1_000u64 {
-        return "just now".clone()
+        return "just now"
     }
     "${donor.util.format_elapsed_ms(ms)} ago"
 }
@@ -2370,14 +2421,14 @@ fn draw_sync_history(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
 }
 
 fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
-    let receive_only = donor.model.sync_direction(app.cfg) == .ReceiveOnly
+    let receive_only = !donor.model.can_publish(app.cfg)
     let busy = app.active_operation is .Some(_)
     page_title(mut v, "Sync", sync_subtitle(app))
     card(mut v, "sync-run", 10.0) { mut v =>
         v.row("sr", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
             ico(mut v, "i", app.icons.merge, 22.0)
             v.col("c", ui.Box { gap: 1.0, w: .Fill }) { mut v =>
-                h2(mut v, "t", "Sync enabled paths now")
+                h2(mut v, "t", if receive_only { "Sync approved files now" } else { "Sync synced paths now" })
                 muted(mut v, "d", sync_run_desc(app))
             }
             ghost_icon_btn(mut v, "ref", "Refresh list", app.icons.refresh, 32.0, .RefreshSyncRows)
@@ -2424,7 +2475,7 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
             live = donor.ui_app.sync_filter_indices(app.sync_rows, app.sync_filter)
         }
         v.row("ph", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-            h2(mut v, "t", if receive_only { "Advertised paths" } else { "Folders and files" })
+            h2(mut v, "t", if receive_only { "Available files and folders" } else { "Folders and files" })
             if filtering {
                 let n = if matches_ready { app.sync_matches.len() } else { live.len() }
                 let unit = if n == 1u64 { "match" } else { "matches" }
@@ -2433,28 +2484,43 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
             v.space()
             v.row("swrap", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fixed { pt: 34.0 }, align: .Center, gap: 6.0 }) { mut v =>
                 ico(mut v, "mag", app.icons.search, 14.0)
-                v.field("sync-search", if receive_only { "Search advertised paths" } else { "Search folders and files" }, app.sync_filter, field_style(mut v), { move s => donor.ui_app.Msg.SyncFilter(s) })
+                v.field("sync-search", if receive_only { "Search available files and folders" } else { "Search folders and files" }, app.sync_filter, field_style(mut v), { move s => donor.ui_app.Msg.SyncFilter(s) })
                 if filtering {
                     ghost_icon_btn(mut v, "clear", "Clear search", app.icons.x, 16.0, .SyncFilter(""))
                 }
             }
         }
         if receive_only {
+            v.row("approval", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                v.col("ac", ui.Box { gap: 2.0, w: .Fill }) { mut v =>
+                    h3(mut v, "t", "New files and folders")
+                    muted(mut v, "d", if app.cfg.sync.approval == .Automatic { "Sync all new files and folders from the manifest as soon as they appear." } else { "Require file or folder approval. Approving a folder also accepts future files inside it." })
+                }
+                ui.kit.segments(mut v, "sync-approval", ["Sync all new files/folders immediately", "Require file/folder approval"], donor.ui_app.sync_approval_ix(app.cfg.sync.approval), 620.0, .Dark, { ix => donor.ui_app.Msg.SyncApprovalPick(ix) })
+            }
+            v.row("ignored-toggle-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                muted(mut v, "d", if app.sync_show_ignored { "Ignored items are shown below." } else { "Ignored items are hidden from this list." })
+                v.space()
+                ghost_btn(mut v, "show-ignored", if app.sync_show_ignored { "Hide ignored" } else { "Show ignored" }, false, .SyncShowIgnoredToggle)
+            }
+            ui.kit.divider_h(mut v, "ap-dv", .Dark)
+        }
+        if receive_only {
             if app.sync_rows.len() == 0 {
                 if !app.sync_catalog_error.is_empty() {
                     muted(mut v, "d", app.sync_catalog_error)
                 } else if !app.sync_catalog_name.is_empty() {
-                    muted(mut v, "d", "No paths advertised by ${app.sync_catalog_name} yet.")
+                    muted(mut v, "d", "No files or folders shared by ${app.sync_catalog_name} yet.")
                 } else {
-                    muted(mut v, "d", "Waiting for a trusted primary publisher to advertise paths.")
+                    muted(mut v, "d", "Waiting for a trusted primary publisher to share files and folders.")
                 }
             } else if !app.sync_catalog_name.is_empty() {
-                muted(mut v, "d", "Advertised by ${app.sync_catalog_name}. Click Enable sync on the paths this machine should replicate.")
+                muted(mut v, "d", "Manifest shared by ${app.sync_catalog_name}. Approve the items this machine should keep.")
             } else {
-                muted(mut v, "d", "Click Enable sync on the advertised paths this machine should replicate.")
+                muted(mut v, "d", "Approve the items from the primary publisher's manifest this machine should keep.")
             }
         } else {
-            muted(mut v, "d", "Sync is off by default. Enable per folder or file. 'Make active' publishes local content as the dataset peers adopt.")
+            muted(mut v, "d", "Sync is off by default. Choose a mode per folder or file. Receive only pulls updates, Send only publishes this machine, Bidirectional sync does both. Use the options button for one-time actions.")
         }
         if app.sync_rows.len() == 0 {
             if !receive_only {
@@ -2468,21 +2534,22 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
             }
         } else {
             let shown: u64 = 0u64
-            let more = false
-            for i in 0..app.sync_rows.len() {
+            let more = for i in 0..app.sync_rows.len() {
                 let row = app.sync_rows[i]
-                if row.enabled {
-                    sync_path_row(app, mut v, i, row)
-                } else if receive_only || shown < SYNC_SUGGESTION_LIMIT {
-                    if !receive_only {
-                        shown += 1u64
+                if receive_only {
+                    if row.ignored && !app.sync_show_ignored {
+                        continue
                     }
                     sync_path_row(app, mut v, i, row)
+                } else if row.enabled {
+                    sync_path_row(app, mut v, i, row)
+                } else if shown < SYNC_SUGGESTION_LIMIT {
+                    shown += 1u64
+                    sync_path_row(app, mut v, i, row)
                 } else {
-                    more = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if more {
                 small(mut v, "more", "Showing first suggestions. Search or use the folder button below to find another.")
             }
@@ -2498,6 +2565,48 @@ fn draw_sync(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
         }
     }
     draw_sync_history(app, mut v)
+}
+
+fn sync_options_modal(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
+    let open = app.sync_options_open && app.sync_options_ix < app.sync_rows.len() && donor.model.can_publish(app.cfg)
+    if !open {
+        return
+    }
+    let ix = app.sync_options_ix
+    ui.kit.dialog(mut v, "sync-path-options", true, "Path options", .Dark, .SyncOptionsClose) { mut v =>
+        let row = app.sync_rows[ix]
+        h3(mut v, "path", key_label(row.key))
+        let mode_lbl = match row.mode {
+            .Some(m) => sync_mode_title(m),
+            .None => "Not synced",
+        }
+        muted(mut v, "mode", "Mode: $mode_lbl")
+        if row.conflicted {
+            badge(mut v, "conflict", "conflict", .Danger)
+        }
+        if row.active {
+            badge(mut v, "active", "published as current everywhere", .Accent)
+        }
+        ui.kit.divider_h(mut v, "opt-dv", .Dark)
+        let can_send = match row.mode {
+            .Some(m) => donor.model.mode_can_send(m),
+            .None => false,
+        }
+        if can_send {
+            primary_btn(mut v, "promote", "Use this version everywhere", false, .SyncPromote(ix))
+        }
+        if row.active {
+            secondary_btn(mut v, "unpromote", "Withdraw published version", false, .SyncUnpromote(ix))
+        }
+        if !can_send && !row.active {
+            muted(mut v, "nogear", "Choose Send only or Bidirectional sync to publish this path.")
+        }
+        muted(mut v, "promote-desc", "Use this version publishes this machine's current local content so other machines adopt it on their next sync. Differing local files there are kept as conflict copies.")
+        v.row("opt-actions", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.space()
+            secondary_btn(mut v, "close", "Close", false, .SyncOptionsClose)
+        }
+    }
 }
 
 // ── restore page ─────────────────────────────────────────────────────────────
@@ -2558,6 +2667,7 @@ fn draw_restore(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                 } else {
                     for j in 0..m.snapshots.len() {
                         let s = m.snapshots[j]
+                        let prev = if j + 1 < m.snapshots.len() { m.snapshots[j + 1] } else { s }
                         let sel = picked && app.selected_snapshot == s.id
                         let rst = v.style(ui.Style {
                             bg: .Some(if sel { c_accent_bg() } else { c_surface() })
@@ -2569,10 +2679,7 @@ fn draw_restore(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                         v.row("s-${i}-${j}", ui.Box { w: .Fill, align: .Center, gap: 9.0, style: rst }) { mut v =>
                             v.on_click(.PickSnapshot(s.id.clone()))
                             ico(mut v, "i", app.icons.database, 14.0)
-                            mono(mut v, "id", s.id, if sel { c_accent() } else { c_text() })
-                            v.space()
-                            muted(mut v, "meta", "${donor.util.format_time(std.time.Timestamp { ns: s.created_at })} · ${s.files} files · ${donor.util.format_bytes(s.total_bytes)}")
-                            badge(mut v, "r", s.reason, .Neutral)
+                            snapshot_row_cells(mut v, s, prev, if sel { c_accent() } else { c_text() })
                         }
                     }
                 }
@@ -2620,7 +2727,7 @@ fn draw_restore(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
 
 fn ts_label(ns: i64) -> str {
     if ns <= 0 {
-        return "never".clone()
+        return "never"
     }
     donor.util.format_time(std.time.Timestamp { ns })
 }
@@ -2629,7 +2736,19 @@ fn field_label(mut v: ui.View<donor.ui_app.Msg>, key: str, text: str) {
     v.text(key, text, v.style(ui.Style { color: .Some(c_muted()), font: font_pt(0.82) }))
 }
 
-fn status_tile(mut v: ui.View<donor.ui_app.Msg>, key: str, label: str, value: str, detail: str, tint: ui.Color) {
+/// Text content for one status tile.
+priv struct StatusTile {
+    key: str
+    label: str
+    value: str
+    detail: str
+}
+
+fn status_tile(mut v: ui.View<donor.ui_app.Msg>, tile: StatusTile, tint: ui.Color) {
+    let key = tile.key
+    let label = tile.label
+    let value = tile.value
+    let detail = tile.detail
     let st = v.style(ui.Style {
         bg: .Some(c_surface2())
         radius: 10.0
@@ -2734,12 +2853,12 @@ fn draw_automation(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
         }
         v.col("status-grid", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
             v.row("st-row1", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-                status_tile(mut v, "t1", "LAST BACKUP", ts_label(st.last_backup_at), "", if st.last_backup_at > 0 { c_text() } else { c_muted() })
-                status_tile(mut v, "t2", "NEXT BACKUP", ts_label(st.next_backup_at), "", if st.next_backup_at > 0 { c_text() } else { c_muted() })
+                status_tile(mut v, StatusTile { key: "t1", label: "LAST BACKUP", value: ts_label(st.last_backup_at), detail: "" }, if st.last_backup_at > 0 { c_text() } else { c_muted() })
+                status_tile(mut v, StatusTile { key: "t2", label: "NEXT BACKUP", value: ts_label(st.next_backup_at), detail: "" }, if st.next_backup_at > 0 { c_text() } else { c_muted() })
             }
             v.row("st-row2", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
-                status_tile(mut v, "t3", "LAST SYNC", ts_label(st.last_sync_at), "pushed ${st.last_sync_pushed} · pulled ${st.last_sync_pulled}", if st.last_sync_at > 0 { c_text() } else { c_muted() })
-                status_tile(mut v, "t4", "NEXT SYNC", ts_label(st.next_sync_at), "", if st.next_sync_at > 0 { c_text() } else { c_muted() })
+                status_tile(mut v, StatusTile { key: "t3", label: "LAST SYNC", value: ts_label(st.last_sync_at), detail: "pushed ${st.last_sync_pushed} · pulled ${st.last_sync_pulled}" }, if st.last_sync_at > 0 { c_text() } else { c_muted() })
+                status_tile(mut v, StatusTile { key: "t4", label: "NEXT SYNC", value: ts_label(st.next_sync_at), detail: "" }, if st.next_sync_at > 0 { c_text() } else { c_muted() })
             }
         }
         if st.backup_failures > 0 {
@@ -2757,7 +2876,7 @@ fn draw_automation(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
 fn draw_settings(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
     match app.settings_section {
         .Machine => {
-            page_crumb_title(app, mut v, "Settings", "This machine", "Identity, machine mode, sync direction and local data folder.")
+            page_crumb_title(app, mut v, "Settings", "This machine", "Identity, machine mode and local data folder.")
             card(mut v, "set-machine", 8.0) { mut v =>
                 h2(mut v, "t", "This machine")
                 v.row("name-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
@@ -2776,28 +2895,16 @@ fn draw_settings(app: donor.ui_app.App, mut v: ui.View<donor.ui_app.Msg>) {
                     ui.kit.switch(mut v, "bsrc", "Publish backups from this machine", app.cfg.backup_source, .BackupSourceToggle, .Dark)
                 }
                 muted(mut v, "mode-desc", match app.cfg.mode {
-                    .Backup => "Backs up this machine's folders and can publish enabled sync paths.",
+                    .Backup => "Backs up this machine's folders. Each sync path on the Sync page chooses its own mode."
                     .Sync => if app.cfg.backup_source {
-                        "Publishes backups and enabled sync paths."
+                        "Publishes backups; each sync path chooses its own mode."
                     } else {
-                        "Sync-only client: receives advertised paths from the primary publisher; no Backup tab."
+                        "Sync-only client: browses the primary publisher's manifest and keeps approved files; no Backup tab."
                     },
                     .Restore => "Receive-only: pulls and restores, never publishes.",
                 })
                 if app.cfg.mode == .Restore || (app.cfg.mode == .Sync && !app.cfg.backup_source) {
-                    muted(mut v, "dir-ro", if app.cfg.mode == .Restore { "Restore mode is always receive-only and never publishes." } else { "Sync-only clients are always receive-only so old local data is never published." })
-                } else {
-                    ui.kit.divider_h(mut v, "dir-dv", .Dark)
-                    v.row("dir-h", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-                        h3(mut v, "t", "Sync direction")
-                    }
-                    let dir_ix = donor.ui_app.sync_direction_ix(app.cfg.sync.direction)
-                    ui.kit.segments(mut v, "sync-dir", ["Two-way", "Send only", "Receive only"], dir_ix, 480.0, .Dark, { ix => donor.ui_app.Msg.SyncDirectionPick(ix) })
-                    muted(mut v, "dir-desc", match app.cfg.sync.direction {
-                        .TwoWay => "Publish local changes and pull trusted peers. Concurrent edits become conflict copies.",
-                        .SendOnly => "Publish local changes; never pull or apply remote changes.",
-                        .ReceiveOnly => "Pull advertised paths from the primary publisher; never upload or publish.",
-                    })
+                    muted(mut v, "dir-ro", if app.cfg.mode == .Restore { "Restore mode never publishes backups or sync changes." } else { "Sync-only clients never publish local data; approve or ignore incoming items on the Sync page." })
                 }
             }
             card(mut v, "set-sync", 10.0) { mut v =>

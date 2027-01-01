@@ -2,11 +2,11 @@
 /// sync state. All of them are plain data with `std.Json` derives so tests can round-trip them.
 namespace donor.model
 
-/// Machine-local limits on what sync does for this machine. The publisher chooses paths with
-/// `enabled`; sync-only receivers also use `enabled` as their subscription list.
-/// - Backup: full backups of its Local Data plus sync according to `sync.direction`.
-/// - Sync: sync according to `sync.direction`; backs up and publishes a catalog only when
-///   `backup_source` is set. Without it the machine is a receive-only sync client.
+/// Machine-local limits on what sync does for this machine. Publishers choose a sync mode per
+/// folder or file policy; sync-only receivers choose which advertised paths they approve.
+/// - Backup: full backups of its Local Data plus per-path sync.
+/// - Sync: per-path sync; backs up and publishes a catalog only when `backup_source` is set.
+///   Without it the machine is a receive-only sync client.
 /// - Restore: receives synced data and restores; never publishes a backup or a sync change.
 @derive(Copy, Eq, Show, std.Json)
 pub enum MachineMode {
@@ -73,25 +73,49 @@ pub enum SyncPlacement {
     Alternate
 }
 
-/// Machine-wide direction for sync replication.
-/// - TwoWay publishes local enabled paths and pulls peer changes with conflict copies.
-/// - SendOnly publishes local enabled paths and never applies remote changes.
-/// - ReceiveOnly applies the primary publisher's enabled paths authoritatively and never publishes.
+/// Per-path sync mode on a publishing machine.
+/// - ReceiveOnly applies the primary publisher's updates authoritatively and never publishes.
+/// - SendOnly publishes local changes and never applies remote changes.
+/// - Bidirectional publishes local changes and pulls peer changes with conflict copies.
 @derive(Copy, Eq, Show, std.Json)
-pub enum SyncDirection {
-    TwoWay
-    SendOnly
+pub enum SyncMode {
     ReceiveOnly
+    SendOnly
+    Bidirectional
 }
 
-/// Which paths sync, as `root_label/relative/path` keys, and which were explicitly promoted to
+/// One folder or file policy. `key` is `root_label/relative/path`; a folder policy also covers
+/// every descendant path unless a more specific policy overrides it.
+@derive(Eq, Show, std.Json)
+pub struct SyncPolicy {
+    pub key: str = ""
+    pub mode: SyncMode = SyncMode.Bidirectional
+}
+
+/// How a receive-only machine treats newly advertised paths.
+/// - Automatic accepts every advertised path immediately (except explicitly ignored ones).
+/// - Manual waits until the path or an ancestor folder is approved.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SyncApprovalMode {
+    Automatic
+    Manual
+}
+
+/// Per-path sync policies, receiver approvals, and which paths were explicitly promoted to
 /// become the active data set on every machine.
 @derive(Eq, Show, std.Json)
 pub struct SyncSettings {
-    pub enabled: Vec<str> = []
+    /// Publisher policies. Absence means Not synced.
+    pub policies: Vec<SyncPolicy> = []
     pub active: Vec<str> = []
-    /// Machine-wide sync direction (sync-only clients are always ReceiveOnly).
-    pub direction: SyncDirection = SyncDirection.TwoWay
+    /// Receive-only machines: automatic vs manual approval of the advertised manifest.
+    pub approval: SyncApprovalMode = SyncApprovalMode.Manual
+    /// Machine id whose advertised manifest the approved/ignored lists belong to.
+    pub approval_publisher: str = ""
+    /// Receiver-approved path keys. A folder approval also accepts future descendants.
+    pub approved: Vec<str> = []
+    /// Receiver-ignored path keys. Ignored overrides approved, including in automatic mode.
+    pub ignored: Vec<str> = []
     /// Sync-only placement choice: keep data in original locations or use `alternate_path`.
     pub placement: SyncPlacement = SyncPlacement.Original
     pub alternate_path: str = ""
@@ -99,6 +123,9 @@ pub struct SyncSettings {
     pub retention_days: u64 = 30
     /// Optional machine id of the primary publisher; empty auto-selects the only trusted publisher.
     pub primary_machine_id: str = ""
+    /// Legacy machine config fields. Read and migrated by `donor.config.load`, then omitted.
+    @std.Json(omit_empty) pub enabled: Vec<str> = []
+    @std.Json(omit_empty) pub direction: str = ""
 }
 
 /// Automatic backup cadence used by the daemon.
@@ -178,6 +205,9 @@ pub struct MachineConfig {
     pub schedule: ScheduleSettings = ScheduleSettings {}
     /// Pinned signing keys, each `"<machine_id>:<ed25519_public_hex>"`.
     pub trusted_keys: Vec<str> = []
+    /// Preserve POSIX permission bits on sync/restore (default true). When false, sync neither
+    /// applies remote modes nor publishes local mode changes, and UI/CLI restores keep defaults.
+    pub apply_permissions: bool = true
     /// True once the first-run wizard finished.
     pub onboarded: bool = false
     /// Last wizard step reached before setup completed, so an interrupted setup resumes there.
@@ -298,6 +328,7 @@ pub struct SyncEntry {
     pub has_based_on: bool = false
     pub based_on_hash: str = ""
     pub based_on_deleted: bool = false
+    pub based_on_mode: u32 = 0
 }
 
 /// A dataset promoted as active on every machine ("make this the active data set everywhere").
@@ -431,18 +462,18 @@ pub struct RecoveryKit {
 
 // ── Pure helpers ──────────────────────────────────────────────────────────────
 
-/// `"<root>/<path>"`, the key used for sync policies and baselines.
-pub fn entry_key(root: str, path: str) -> str {
-    "$root/$path"
+/// Permission bits worth preserving: rwx only; setuid/setgid/sticky are stripped.
+pub fn effective_mode(raw: u32) -> u32 {
+    raw & 0o777u32
+}
+
+/// Mode used for sync comparison and transport: symlinks carry no mode; 0 means unknown.
+pub fn sync_mode_of(kind: EntryKind, raw: u32) -> u32 {
+    if kind == .Symlink { 0u32 } else { effective_mode(raw) }
 }
 
 /// Key of a sync entry.
 pub fn sync_key(e: SyncEntry) -> str {
-    "${e.root}/${e.path}"
-}
-
-/// Key of a snapshot entry.
-pub fn entry_id(e: Entry) -> str {
     "${e.root}/${e.path}"
 }
 
@@ -496,9 +527,9 @@ pub fn policy_covers(policy_key: str, root: str, path: str) -> bool {
     donor.util.is_under(path, pp)
 }
 
-/// Whether any enabled sync policy covers `(root, path)`.
-pub fn is_sync_enabled(policies: [str], root: str, path: str) -> bool {
-    for k in policies {
+/// Whether any plain key list (approved/ignored policies) covers `(root, path)`.
+pub fn is_sync_enabled(keys: [str], root: str, path: str) -> bool {
+    for k in keys {
         if policy_covers(k, root, path) {
             return true
         }
@@ -506,42 +537,111 @@ pub fn is_sync_enabled(policies: [str], root: str, path: str) -> bool {
     false
 }
 
-/// Effective machine-wide sync direction. Sync-only machines and Restore mode are always
-/// receive-only, regardless of the stored default, so they never seed old data into sync.
-pub fn sync_direction(cfg: MachineConfig) -> SyncDirection {
-    if cfg.receive_only || cfg.mode == .Restore {
-        return .ReceiveOnly
+/// Most specific policy mode covering `(root, path)`, or `None` when Not synced.
+pub fn policy_mode_for(policies: [SyncPolicy], root: str, path: str) -> Option<SyncMode> {
+    let best: Option<SyncMode> = .None
+    let best_len: u64 = 0u64
+    for p in policies {
+        if policy_covers(p.key, root, path) {
+            let n = p.key.len()
+            if best is .None || n > best_len {
+                best = .Some(p.mode)
+                best_len = n
+            }
+        }
     }
-    if cfg.mode == .Sync && !cfg.backup_source {
-        return .ReceiveOnly
-    }
-    cfg.sync.direction
+    best
 }
 
-/// Whether this machine may publish sync changes or promoted datasets.
-pub fn can_publish(cfg: MachineConfig) -> bool {
-    if cfg.receive_only {
+/// Exact policy mode for `key`, without ancestor inheritance.
+/// Whether a mode publishes local changes.
+pub fn mode_can_send(mode: SyncMode) -> bool {
+    match mode {
+        .SendOnly | .Bidirectional => true,
+        .ReceiveOnly => false,
+    }
+}
+
+/// Whether any policy for `(root, path)` publishes local changes.
+pub fn is_send_path(policies: [SyncPolicy], root: str, path: str) -> bool {
+    if policy_mode_for(policies, root, path) is .Some(m) {
+        mode_can_send(m)
+    } else {
+        false
+    }
+}
+
+/// Whether the effective policy for `(root, path)` is Bidirectional.
+pub fn is_bidirectional_path(policies: [SyncPolicy], root: str, path: str) -> bool {
+    if policy_mode_for(policies, root, path) is .Some(m) {
+        m == .Bidirectional
+    } else {
+        false
+    }
+}
+
+/// Whether the effective policy for `(root, path)` is ReceiveOnly.
+pub fn is_receive_only_path(policies: [SyncPolicy], root: str, path: str) -> bool {
+    if policy_mode_for(policies, root, path) is .Some(m) {
+        m == .ReceiveOnly
+    } else {
+        false
+    }
+}
+
+/// Policy keys a publisher offers to receivers: SendOnly and Bidirectional paths only.
+pub fn offered_policy_keys(policies: [SyncPolicy]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for p in policies {
+        if mode_can_send(p.mode) {
+            out.push(p.key.clone())
+        }
+    }
+    out
+}
+
+/// Whether a publishing machine has any configured path needing sync.
+pub fn has_sync_paths(cfg: MachineConfig) -> bool {
+    if cfg.sync.policies.len() > 0u64 {
+        return true
+    }
+    if !can_publish(cfg) {
+        return cfg.sync.approval == .Automatic || cfg.sync.approved.len() > 0u64
+    }
+    false
+}
+
+/// Whether `(root, path)` is explicitly ignored by a receive-only machine.
+pub fn receiver_path_ignored(settings: SyncSettings, root: str, path: str) -> bool {
+    is_sync_enabled(settings.ignored, root, path)
+}
+
+/// Whether a receive-only machine accepts `(root, path)` from `publisher_id`.
+/// Ignored wins over everything; Automatic accepts all non-ignored paths; Manual requires an
+/// approved key covering the path (approving a folder covers future descendants).
+pub fn receiver_path_accepted(settings: SyncSettings, publisher_id: str, root: str, path: str) -> bool {
+    if receiver_path_ignored(settings, root, path) {
         return false
     }
-    match cfg.mode {
-        .Restore => false,
-        .Backup => match sync_direction(cfg) {
-            .ReceiveOnly => false,
-            _ => true,
-        },
-        .Sync => match sync_direction(cfg) {
-            .ReceiveOnly => false,
-            _ => true,
-        },
+    if settings.approval == .Automatic {
+        return true
     }
+    if !settings.approval_publisher.is_empty() && settings.approval_publisher != publisher_id {
+        return false
+    }
+    is_sync_enabled(settings.approved, root, path)
 }
 
-/// Whether this machine should apply remote sync changes.
-pub fn can_pull(cfg: MachineConfig) -> bool {
-    match sync_direction(cfg) {
-        .SendOnly => false,
-        _ => true,
+/// Whether the machine can publish sync changes or promoted datasets. Sync-only and Restore
+/// machines are receive-only; per-path modes decide what a publisher sends.
+pub fn can_publish(cfg: MachineConfig) -> bool {
+    if cfg.receive_only || cfg.mode == .Restore {
+        return false
     }
+    if cfg.mode == .Sync && !cfg.backup_source {
+        return false
+    }
+    true
 }
 
 /// Whether this machine runs scheduled/full backups.
@@ -561,11 +661,6 @@ pub fn set_mode(mut cfg: MachineConfig, mode: MachineMode) {
         .Sync => { cfg.receive_only = false }
         .Restore => { cfg.backup_source = false; cfg.receive_only = true }
     }
-}
-
-/// Shared key for a Remote Data profile's credentials in the vault.
-pub fn cred_key(dest: RemoteData) -> str {
-    dest.name.clone()
 }
 
 /// Short fingerprint of an Ed25519 public key for display: the first six bytes in hex pairs.

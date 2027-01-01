@@ -37,15 +37,15 @@ pub fn init(dir: str, dest_id: str) -> Uploader needs { std.sys.Fs, donor.store.
     let cache_complete = cache.complete
     if !cache_complete {
         let listed = false
-        try {
-            let objs = donor.store.BlobStore.list("chunks/")?
+        let objs_opt: Option<Vec<donor.store.ObjectInfo>> = try donor.store.BlobStore.list("chunks/")
+        if objs_opt is .Some(objs) {
             for o in objs {
                 if known.insert(o.key.clone()) {
                     cache.keys.push(o.key.clone())
                 }
             }
             listed = true
-        } catch { _ => {} }
+        }
         if listed {
             cache_complete = true
         }
@@ -95,7 +95,7 @@ pub fn offer(mut u: Uploader, raw: [u8], hash: str, comp: donor.model.Compressio
             return
         }
     }
-    let n = donor.chunker.encode_chunk_with_hash(raw, hash.clone(), comp, mut stored)
+    let n = donor.chunker.encode_chunk_with_hash(raw, hash, comp, mut stored)
     if stored.len() > 5 && stored[5] == donor.chunker.CODEC_ZSTD {
         u.compressed += 1
     } else {

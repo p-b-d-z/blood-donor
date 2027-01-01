@@ -1,6 +1,10 @@
 This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `./scripts/blood.sh check` and `./scripts/blood.sh test` after edits (both auto-sync disk). The wrapper finds a local Clang and sets `BLOOD_CC`.
+Blood versions: `workspace.blood` `toolchain:` is canonical. `scripts/blood-version.sh show|check|sync` lists, verifies and updates the manifest, `package.lock` refs, docs and build script; `sync` refreshes `package.lock` through official `blood pkg update` and never invents hashes. Run `./scripts/verify.sh` for version check + vendor check/tests + Blood check/test. Next upgrade: `scripts/blood-version.sh set X.Y.Z`, `scripts/blood-version.sh sync`, review the diff, run `./scripts/verify.sh`.
+Run lint with `node tools/blood-lint/cli.mjs` (blocking correctness/dead-code/custom anti-slop gate plus visible waiver and advisory summary), `bash scripts/lint-debt.sh` (debt baseline ratchet; `--update-debt` after review), and `node --test tests/lint-policy.test.mjs`. `blood-lint.json` is generated minimal config with `allow: []`; justify advisory rules and waivers in `tools/blood-lint/policy.json` (reason, owner, priority, fix, scope/`max_count`, review trigger), review them on every Blood toolchain upgrade and by their `review_by` dates, and see `tools/blood-lint/README.md` and `docs/LINT_DEBT.md` for the debt pass plan.
+
+Vendored packages: `vendor/VENDOR.md` and `vendor/manifest.json` inventory every package, origin, license, pin and patch status. `vendor/patched/` is based on Blood v0.0.28 (not the 0.0.30 workspace toolchain) with explicit patches under `vendor/patches/blood-*/*.patch`; do not hand-edit patched files, update the patch files and run `./scripts/refresh-vendor.sh --source /path/to/blood-v0.0.28` (or `--check`). Third-party `bloodpdf`/`bqr`/`barcode` content is pinned by `vendor/third-party.sha256`; mention any intentional update in the manifest and inventory together.
 
 ## UI anti-slop rules
 

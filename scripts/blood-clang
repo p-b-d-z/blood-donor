@@ -14,7 +14,7 @@ elif command -v clang >/dev/null 2>&1; then
 elif [ -x "$HOME/.local/llvm-18/usr/lib/llvm-18/bin/clang" ]; then
     clang="$HOME/.local/llvm-18/usr/lib/llvm-18/bin/clang"
 else
-    echo "error: clang was not found. Set BLOOD_CC to a C compiler." >&2
+    echo "error: clang was not found. Install clang on PATH, run scripts/blood.sh (which checks ~/.local/llvm-18), or set BLOOD_CC to a C compiler." >&2
     exit 127
 fi
 

@@ -4,6 +4,12 @@ priv fn tmp() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { st
     std.r#test.TempDir.with_prefix("donor-vault")?
 }
 
+priv fn unlock_with_passphrase(dir: str, passphrase: str) -> [u8; 32] needs { std.os.Libc, std.sys.Fs } fails { donor.vault.VaultError } {
+    let doc = donor.vault.load_doc(dir)?
+    let .Some(env) = doc.passphrase else { fail .BadPassphrase }
+    donor.vault.open_passphrase_envelope(env, passphrase)?
+}
+
 test "identity creates, loads, signs and verifies" {
     provide { std.sys.Host, std.os.Libc } {
         let t = tmp()?
@@ -112,7 +118,7 @@ test "wrong device key or tampered envelope is rejected" {
         let r = try donor.vault.unlock(dir)
         assert r.is_err()
         // Restoring the key works; tampering the wrapped key does not.
-        std.sys.Fs.write_atomic(donor.vault.device_key_path(dir), real_dk.clone())?
+        std.sys.Fs.write_atomic(donor.vault.device_key_path(dir), real_dk)?
         assert (try donor.vault.unlock(dir)).is_ok()
         let doc = donor.vault.load_doc(dir)?
         let ct_tail: view str = doc.device_ct[2..]
@@ -133,9 +139,9 @@ test "passphrase recovery, wrong passphrase and cross-machine import" {
         donor.vault.set_passphrase(dir, "correct horse battery staple")?
         let doc = donor.vault.load_doc(dir)?
         assert doc.passphrase.is_some() && donor.vault.has_passphrase(doc)
-        let unlocked = donor.vault.unlock_with_passphrase(dir, "correct horse battery staple")?
+        let unlocked = unlock_with_passphrase(dir, "correct horse battery staple")?
         assert unlocked == donor.vault.unlock(dir)?
-        let wrong = try donor.vault.unlock_with_passphrase(dir, "wrong passphrase")
+        let wrong = try unlock_with_passphrase(dir, "wrong passphrase")
         assert wrong.is_err()
         // Export a recovery kit and import it on machine B, which gets its own device key.
         let trusted: Vec<str> = [donor.identity.trust_line("m_peer", "abcd")]
@@ -154,8 +160,8 @@ test "passphrase recovery, wrong passphrase and cross-machine import" {
         let doc_b = donor.vault.load_doc(dir_b)?
         assert doc_b.machine_id == "m_b"
         // The original passphrase no longer opens B's vault (kit passphrase does).
-        assert (try donor.vault.unlock_with_passphrase(dir_b, "correct horse battery staple")).is_err()
-        assert (try donor.vault.unlock_with_passphrase(dir_b, "kit-passphrase")).is_ok()
+        assert (try unlock_with_passphrase(dir_b, "correct horse battery staple")).is_err()
+        assert (try unlock_with_passphrase(dir_b, "kit-passphrase")).is_ok()
         donor.vault.clear_passphrase(dir)?
         let doc2 = donor.vault.load_doc(dir)?
         assert !donor.vault.has_passphrase(doc2)

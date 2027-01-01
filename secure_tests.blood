@@ -16,14 +16,26 @@ test "device key, machine seed, vault and kit files are owner-only (0600)" {
         // unlock repairs a device key whose permissions were loosened.
         std.sys.Fs.write_atomic(donor.vault.device_key_path(dir), std.sys.Fs.read_text(donor.vault.device_key_path(dir))?)?
         let loose = std.sys.Fs.open(donor.vault.device_key_path(dir), std.sys.OpenHow.Read)?
-        let _ = std.os.fchmod(loose.borrow().raw_fd(), 0o644u32) catch { std.os.Errno { .. } => {} }
+        let _ = try { std.os.fchmod(loose.borrow().raw_fd(), 0o644u32)?; true } catch { std.os.Errno { .. } => false }
         std.sys.Fs.close_quiet(move loose)
         assert donor.secure.mode_bits(donor.vault.device_key_path(dir)) == .Some(0o644)
         let _ = donor.vault.unlock(dir)?
         assert donor.secure.mode_bits(donor.vault.device_key_path(dir)) == .Some(0o600)
-        // restrict also works on an existing loose file.
+        // Restrict also works on an existing loose file.
         std.sys.Fs.write_atomic(t.join("loose.txt")?, "x")?
         assert donor.secure.restrict_private(t.join("loose.txt")?)
         assert donor.secure.mode_bits(t.join("loose.txt")?) == .Some(0o600)
+        // Mode helpers strip special bits, refuse symlink targets and write with exact modes.
+        assert donor.model.effective_mode(0o4755u32) == 0o755
+        assert donor.model.effective_mode(0o1777u32) == 0o777
+        let target = t.join("target.txt")?
+        assert donor.secure.write_file_mode(target.clone(), std.bytes.of_str("secret"), 0o600u32)
+        assert donor.secure.mode_bits(target.clone()) == .Some(0o600)
+        assert donor.secure.apply_mode(target.clone(), 0o640u32)
+        assert donor.secure.mode_bits(target.clone()) == .Some(0o640)
+        let link = t.join("link")?
+        std.sys.Fs.symlink(target.clone(), link.clone())?
+        assert !donor.secure.apply_mode(link, 0o600u32)
+        assert donor.secure.mode_bits(target.clone()) == .Some(0o640)
     }
 }

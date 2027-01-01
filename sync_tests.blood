@@ -15,10 +15,21 @@ priv fn make_machine(root: str, name: str, bucket: str) -> Sim needs { std.os.Li
     let ident = donor.identity.create(dir, name)?
     let cfg = donor.model.MachineConfig { machine_id: ident.machine_id.clone(), name: name.clone(), mode: .Backup, onboarded: true }
     let _ = donor.config.add_local_data(mut cfg, home)
-    cfg.sync.enabled = ["home/."]
+    cfg.sync.policies = [donor.model.SyncPolicy { key: "home/.", mode: .Bidirectional }]
     cfg.remote_data = donor.model.RemoteData { name: "bucket", kind: .LocalFolder, prefix: bucket.clone() }
     cfg.backup = donor.model.BackupOptions { chunking: .FastCdc, cdc_min: 1024, cdc_avg: 4096, cdc_max: 16384, compression: .Zstd }
     Sim { dir, home, ident, cfg }
+}
+
+priv fn run_backup(
+    dir: str,
+    cfg: donor.model.MachineConfig,
+    ident: donor.model.Identity,
+    reason: str,
+) -> donor.backup.BackupReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { donor.store.StoreError, donor.identity.IdentityError } {
+    let progress = std.sync.Shared.new<donor.backup.BackupProgress>(donor.backup.BackupProgress {})
+    defer std.sync.Shared.release(move progress)
+    donor.backup.run_backup_with_progress(dir, cfg, ident, reason, progress)?
 }
 
 priv fn trust(mut a: Sim, mut b: Sim) {
@@ -69,7 +80,7 @@ test "two machines sync additions, edits and symlinks both ways" {
             write(b.home, "notes.txt", "from B, longer now")?
             let big = ""
             for i in 0..1200u64 { big.push("shared knowledge line $i\n") }
-            write(b.home, "Documents/big.txt", big.clone())?
+            write(b.home, "Documents/big.txt", big)?
             std.sys.Fs.symlink("Documents/plan.txt", std.path.join(b.home, "plan-link"))?
             let rb2 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
             assert rb2.pushed == 3 && rb2.uploaded_chunks > 0
@@ -98,8 +109,8 @@ test "only sync-enabled folders travel; everything else stays local" {
         let b = make_machine(t.path(), "b", bucket.clone())?
         trust(mut a, mut b)
         // Share only Documents/ on both machines.
-        a.cfg.sync.enabled = ["home/Documents"]
-        b.cfg.sync.enabled = ["home/Documents"]
+        a.cfg.sync.policies = [donor.model.SyncPolicy { key: "home/Documents", mode: .Bidirectional }]
+        b.cfg.sync.policies = [donor.model.SyncPolicy { key: "home/Documents", mode: .Bidirectional }]
         provide { donor.store.Dir(bucket.clone()) } {
             write(a.home, "Documents/shared.txt", "shared")?
             write(a.home, "private/secret.txt", "secret")?
@@ -111,9 +122,9 @@ test "only sync-enabled folders travel; everything else stays local" {
             assert read(b.home, "Documents/shared.txt")? == "shared"
             assert !exists(b.home, "private/secret.txt")?
             assert !exists(b.home, "loose.txt")?
-            // The manifest carries only the enabled path.
+            // The manifest carries only the enabled file plus its parent directory entry.
             let m = donor.manifest.get_manifest("", a.ident.machine_id)?
-            assert m.body.sync.len() == 1 && m.body.sync[0].path == "Documents/shared.txt"
+            assert m.body.sync.len() == 2 && donor.model.find_sync(m.body.sync, "home/Documents/shared.txt") is .Some(_)
         }
     }
 }
@@ -176,7 +187,7 @@ test "concurrent edits never overwrite: local kept, remote saved as conflict cop
             let found = false
             for e in entries3 {
                 if e.name.starts_with("doc.txt.conflict-${donor.util.short(a.ident.machine_id.replace("m_", ""), 6)}-") {
-                    if read(b.home, e.name.clone())? == "B version" {
+                    if read(b.home, e.name)? == "B version" {
                         found = true
                     }
                 }
@@ -227,12 +238,12 @@ test "deletion propagates to an unchanged peer and is kept in trash" {
 
 priv fn collect_trash(dir: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
     let here = if rel.is_empty() { dir.clone() } else { std.path.join(dir, rel) }
-    let entries = std.sys.Fs.list(here) catch { _ => return }
+    let .Some(entries) = donor.util.list_opt(here) else { return }
     for e in entries {
         let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
-        let st = std.sys.Fs.stat(std.path.join(dir, child)) catch { _ => continue }
+        let .Some(st) = donor.util.stat_opt(std.path.join(dir, child)) else { continue }
         if st.kind == .Dir {
-            collect_trash(dir, child.clone(), mut out)
+            collect_trash(dir, child, mut out)
         } else {
             out.push(child)
         }
@@ -305,6 +316,7 @@ test "receive-only machine pulls authoritatively, never publishes, and keeps rep
         trust(mut a, mut c)
         donor.model.set_mode(mut c.cfg, .Restore)
         assert !donor.model.can_publish(c.cfg) && !donor.model.does_backups(c.cfg)
+        c.cfg.sync.approval = .Automatic
         provide { donor.store.Dir(bucket.clone()) } {
             write(a.home, "one.txt", "v1")?
             write(a.home, "two.txt", "stable")?
@@ -335,7 +347,7 @@ test "receive-only machine pulls authoritatively, never publishes, and keeps rep
             collect_trash_files(std.path.join(c.dir, "trash"), "", mut trashed)
             let trash_text = ""
             for p in trashed {
-                trash_text.push(p.clone())
+                trash_text.push(p)
                 trash_text.push("\n")
             }
             assert trash_text.contains("one.txt") && trash_text.contains("two.txt")
@@ -350,12 +362,12 @@ test "receive-only machine pulls authoritatively, never publishes, and keeps rep
 
 priv fn collect_trash_files(dir: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
     let here = if rel.is_empty() { dir.clone() } else { std.path.join(dir, rel) }
-    let entries = std.sys.Fs.list(here) catch { _ => return }
+    let .Some(entries) = donor.util.list_opt(here) else { return }
     for e in entries {
         let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
-        let st = std.sys.Fs.stat(std.path.join(dir, child)) catch { _ => continue }
+        let .Some(st) = donor.util.stat_opt(std.path.join(dir, child)) else { continue }
         if st.kind == .Dir {
-            collect_trash_files(dir, child.clone(), mut out)
+            collect_trash_files(dir, child, mut out)
         } else {
             out.push(child)
         }
@@ -394,8 +406,8 @@ test "send-only publishes local changes and never pulls peer edits" {
         let a = make_machine(t.path(), "a", bucket.clone())?
         let b = make_machine(t.path(), "b", bucket.clone())?
         trust(mut a, mut b)
-        a.cfg.sync.direction = .SendOnly
-        assert donor.model.sync_direction(a.cfg) == .SendOnly && donor.model.can_publish(a.cfg) && !donor.model.can_pull(a.cfg)
+        a.cfg.sync.policies = [donor.model.SyncPolicy { key: "home/.", mode: .SendOnly }]
+        assert donor.model.can_publish(a.cfg) && donor.model.is_send_path(a.cfg.sync.policies, "home", "x.txt") && !donor.model.is_bidirectional_path(a.cfg.sync.policies, "home", "x.txt")
         provide { donor.store.Dir(bucket.clone()) } {
             write(a.home, "from-a.txt", "a one")?
             std.sys.Fs.write(std.path.join(a.home, "same.txt"), std.bytes.of_str("base"))?
@@ -429,16 +441,15 @@ test "publisher catalog and receiver subscriptions with alternate placement" {
         let a = make_machine(t.path(), "a", bucket.clone())?
         let c = make_machine(t.path(), "c", bucket.clone())?
         trust(mut a, mut c)
-        a.cfg.sync.enabled = ["home/Documents"]
+        a.cfg.sync.policies = [donor.model.SyncPolicy { key: "home/Documents", mode: .Bidirectional }]
         write(a.home, "Documents/plan.txt", "the plan")?
         write(a.home, "private/secret.txt", "secret")?
         // Old sync-only configs with the default direction still behave receive-only.
         c.cfg.mode = .Sync
         c.cfg.backup_source = false
         c.cfg.receive_only = false
-        c.cfg.sync.direction = .TwoWay
-        assert donor.model.sync_direction(c.cfg) == .ReceiveOnly && !donor.model.can_publish(c.cfg)
-        c.cfg.sync.enabled = []
+        assert !donor.model.can_publish(c.cfg)
+        c.cfg.sync.approved = []
         c.cfg.local_data = []
         let alt = t.join("Incoming")?
         c.cfg.sync.placement = .Alternate
@@ -454,7 +465,7 @@ test "publisher catalog and receiver subscriptions with alternate placement" {
             assert rc0.pulled == 0 && rc0.pushed == 0
             assert !exists(c.home, "Documents/plan.txt")?
             // Enabling the advertised key subscribes it; alternate placement writes under alt/home.
-            donor.config.enable_sync(mut c.cfg, "home/Documents")
+            donor.config.approve_sync_path(mut c.cfg, a.ident.machine_id, "home/Documents")
             let rc = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
             assert rc.pulled == 1 && rc.pushed == 0 && rc.published_manifest == false
             let under_alt = std.path.join(std.path.join(alt.clone(), "home"), "Documents/plan.txt")
@@ -499,7 +510,7 @@ test "sync preserves backup snapshots recorded in the manifest" {
         trust(mut a, mut b)
         provide { donor.store.Dir(bucket.clone()) } {
             write(a.home, "doc.txt", "v1")?
-            let rep = donor.backup.run_backup(a.dir, a.cfg, a.ident, "manual")?
+            let rep = run_backup(a.dir, a.cfg, a.ident, "manual")?
             let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
             write(a.home, "doc.txt", "v2")?
             let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
@@ -521,8 +532,8 @@ test "promoting a folder covers every synced file inside it" {
         let a = make_machine(t.path(), "a", bucket.clone())?
         let b = make_machine(t.path(), "b", bucket.clone())?
         trust(mut a, mut b)
-        a.cfg.sync.enabled = ["home/Documents"]
-        b.cfg.sync.enabled = ["home/Documents"]
+        a.cfg.sync.policies = [donor.model.SyncPolicy { key: "home/Documents", mode: .Bidirectional }]
+        b.cfg.sync.policies = [donor.model.SyncPolicy { key: "home/Documents", mode: .Bidirectional }]
         provide { donor.store.Dir(bucket.clone()) } {
             write(a.home, "Documents/a.txt", "a base")?
             write(a.home, "Documents/sub/b.txt", "b base")?
@@ -581,7 +592,9 @@ test "sync history keeps newest file changes first and trims to the rolling limi
                 action
                 bytes: i * 10u64
             }
-            let _ = donor.state.append_sync_history(dir, entry)
+            let one: Vec<donor.state.SyncHistoryEntry> = []
+            one.push(entry)
+            let _ = donor.state.append_sync_history_batch(dir, one)
         }
         let hist = donor.state.load_sync_history(dir)
         assert hist.entries.len() == donor.state.SYNC_HISTORY_LIMIT
@@ -616,7 +629,9 @@ test "dispatch sync records only added or changed files in history" {
         assert donor.state.load_sync_history(a.dir).entries.len() == 1u64
 
         // A failed attempt has no file changes and does not add a run entry.
-        let held = std.sys.Fs.try_lock_path(std.path.join(a.dir.clone(), "op"), .Exclusive) catch { _ => .None }
+        let held = std.sys.Fs.try_lock_path(std.path.join(a.dir, "op"), .Exclusive) catch {
+            std.sys.IoError { .. } => .None,
+        }
         let .Some(op_lock) = held else {
             assert false
             return
@@ -637,7 +652,7 @@ test "dispatch sync records only added or changed files in history" {
         assert h3.entries[1].key == "home/notes.txt"
 
         // Deleting a file is not shown as an added/changed file.
-        std.sys.Fs.remove(std.path.join(a.home.clone(), "second.txt"))?
+        std.sys.Fs.remove(std.path.join(a.home, "second.txt"))?
         let (ok_del, rep_del, _) = donor.dispatch.sync(a.dir, a.cfg, a.ident)
         assert ok_del && rep_del.pushed >= 1u64
         let h4 = donor.state.load_sync_history(a.dir)
@@ -665,7 +680,9 @@ test "dispatch lock failure names the running operation" {
         defer std.r#test.TempDir.close_quiet(move t)
         let bucket = t.join("bucket")?
         let a = make_machine(t.path(), "a", bucket.clone())?
-        let held = std.sys.Fs.try_lock_path(std.path.join(a.dir.clone(), "op"), .Exclusive) catch { _ => .None }
+        let held = std.sys.Fs.try_lock_path(std.path.join(a.dir, "op"), .Exclusive) catch {
+            std.sys.IoError { .. } => .None,
+        }
         let .Some(op_lock) = held else {
             assert false
             return
@@ -676,14 +693,14 @@ test "dispatch lock failure names the running operation" {
             pid: std.sys.Process.pid()
             started_at: std.sys.Clock.wall().ns - 5_000_000_000i64
         }
-        std.sys.Fs.write_atomic(donor.dispatch.operation_status_path(a.dir.clone()), std.json.encode(status)) catch { _ => assert false }
-        let (ok, _, msg) = donor.dispatch.sync(a.dir.clone(), a.cfg, a.ident)
+        std.sys.Fs.write_atomic(donor.dispatch.operation_status_path(a.dir), std.json.encode(status)) catch { _ => assert false }
+        let (ok, _, msg) = donor.dispatch.sync(a.dir, a.cfg, a.ident)
         std.sys.Fs.Lock.release(move op_lock)
         assert !ok
         assert msg.contains("sync failed: a background sync is already running")
         assert msg.contains("running for")
         assert !msg.contains("operation lock")
-        let loaded = donor.dispatch.load_operation(a.dir.clone())
+        let loaded = donor.dispatch.load_operation(a.dir)
         assert loaded is .Some(op) && op.pid == std.sys.Process.pid()
 
         // A marker whose process is gone is ignored, so a crash cannot block the UI forever.
@@ -693,8 +710,345 @@ test "dispatch lock failure names the running operation" {
             pid: 4_294_967_295u32
             started_at: std.sys.Clock.wall().ns
         }
-        std.sys.Fs.write_atomic(donor.dispatch.operation_status_path(a.dir.clone()), std.json.encode(stale)) catch { _ => assert false }
-        assert donor.dispatch.load_operation(a.dir.clone()) is .None
-        std.sys.Fs.remove(donor.dispatch.operation_status_path(a.dir.clone())) catch { _ => {} }
+        std.sys.Fs.write_atomic(donor.dispatch.operation_status_path(a.dir), std.json.encode(stale)) catch { _ => assert false }
+        assert donor.dispatch.load_operation(a.dir) is .None
+        let _ = donor.util.remove_quiet(donor.dispatch.operation_status_path(a.dir))
+    }
+}
+
+test "legacy sync settings migrate to per-path policies and receiver approvals" {
+    let raw = "{\"version\":1,\"machine_id\":\"m1\",\"name\":\"pub\",\"mode\":\"Backup\",\"backup_source\":true,\"onboarded\":true,\"sync\":{\"enabled\":[\"home/Documents\",\"home/notes.txt\"],\"direction\":\"SendOnly\"}}"
+    let cfg = try { std.json.decode<donor.model.MachineConfig>(raw)? } catch { std.json.Bad { .. } => donor.model.MachineConfig {} }
+    donor.config.migrate_sync_settings(mut cfg)
+    assert cfg.apply_permissions
+    assert cfg.sync.policies.len() == 2u64
+    assert cfg.sync.policies[0].key == "home/Documents" && cfg.sync.policies[0].mode == .SendOnly
+    assert cfg.sync.policies[1].key == "home/notes.txt" && cfg.sync.policies[1].mode == .SendOnly
+    assert cfg.sync.enabled.len() == 0u64 && cfg.sync.direction.is_empty()
+    // New configs no longer write the legacy keys.
+    let saved = std.json.encode(cfg)
+    assert !saved.contains("\"enabled\"") && !saved.contains("\"direction\"")
+
+    // Sync-only and Restore configs migrate enabled subscriptions into approvals instead.
+    let raw_ro = "{\"version\":1,\"machine_id\":\"m2\",\"name\":\"recv\",\"mode\":\"Sync\",\"backup_source\":false,\"onboarded\":true,\"sync\":{\"enabled\":[\"home/Documents\"],\"direction\":\"TwoWay\"}}"
+    let cfg_ro = try { std.json.decode<donor.model.MachineConfig>(raw_ro)? } catch { std.json.Bad { .. } => donor.model.MachineConfig {} }
+    donor.config.migrate_sync_settings(mut cfg_ro)
+    assert cfg_ro.sync.policies.len() == 0u64
+    assert cfg_ro.sync.approved.len() == 1u64 && cfg_ro.sync.approved[0] == "home/Documents"
+    assert cfg_ro.sync.approval == .Manual
+}
+
+test "per-path modes are independent on the same machine" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-modes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        a.cfg.sync.policies = [
+            donor.model.SyncPolicy { key: "home/Documents", mode: .SendOnly },
+            donor.model.SyncPolicy { key: "home/Shared", mode: .Bidirectional },
+        ]
+        b.cfg.sync.policies = [
+            donor.model.SyncPolicy { key: "home/Documents", mode: .Bidirectional },
+            donor.model.SyncPolicy { key: "home/Shared", mode: .Bidirectional },
+        ]
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "Documents/doc.txt", "a1")?
+            write(a.home, "Shared/shared.txt", "s1")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.pulled == 2u64
+            assert read(b.home, "Documents/doc.txt")? == "a1" && read(b.home, "Shared/shared.txt")? == "s1"
+
+            // SendOnly still publishes local edits to the other machine.
+            write(a.home, "Documents/doc.txt", "a2")?
+            let ra2 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra2.pushed == 1u64 && ra2.pulled == 0u64
+            let rb2 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb2.pulled == 1u64
+            assert read(b.home, "Documents/doc.txt")? == "a2"
+
+            // B edits both paths; A pulls only the Bidirectional one.
+            write(b.home, "Documents/doc.txt", "b edit")?
+            write(b.home, "Shared/shared.txt", "b shared")?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.pulled == 1u64 && ra.conflicts == 0u64
+            assert read(a.home, "Documents/doc.txt")? == "a2"
+            assert read(a.home, "Shared/shared.txt")? == "b shared"
+        }
+    }
+}
+
+test "receive-only path on a publishing machine pulls authoritatively and is not offered" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-mixed-ro")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let c = make_machine(t.path(), "c", bucket.clone())?
+        trust(mut a, mut c)
+        a.cfg.sync.policies = [
+            donor.model.SyncPolicy { key: "home/Incoming", mode: .ReceiveOnly },
+            donor.model.SyncPolicy { key: "home/Shared", mode: .Bidirectional },
+        ]
+        c.cfg.sync.policies = [donor.model.SyncPolicy { key: "home/Incoming", mode: .Bidirectional }]
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(c.home, "Incoming/from_c.txt", "c1")?
+            let _ = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+
+            write(a.home, "Incoming/local_only.txt", "only a")?
+            write(a.home, "Shared/s.txt", "shared a")?
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.pushed == 1u64 && ra.pulled == 1u64
+            assert read(a.home, "Incoming/from_c.txt")? == "c1"
+            // Only the Bidirectional path is advertised and published.
+            let ma = donor.manifest.get_manifest("", a.ident.machine_id)?
+            assert ma.body.sync_catalog.len() == 1u64 && ma.body.sync_catalog[0] == "home/Shared"
+            assert ma.body.sync.len() == 2u64 && donor.model.find_sync(ma.body.sync, "home/Shared/s.txt") is .Some(_)
+
+            // Authoritative receive replaces local edits and keeps the old copy in trash.
+            write(c.home, "Incoming/from_c.txt", "c2")?
+            let _ = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            write(a.home, "Incoming/from_c.txt", "a local edit")?
+            let ra2 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra2.pulled >= 1u64
+            assert read(a.home, "Incoming/from_c.txt")? == "c2"
+            let trashed: Vec<str> = Vec.new()
+            collect_trash_files(std.path.join(a.dir, "trash"), "", mut trashed)
+            let found = false
+            for p in trashed {
+                if p.ends_with("Incoming/from_c.txt") {
+                    found = true
+                }
+            }
+            assert found
+            // C never receives A's receive-only local file.
+            let _ = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            assert !exists(c.home, "Incoming/local_only.txt")?
+        }
+    }
+}
+
+test "receiver manifest approvals: folder inheritance, ignore/restore and automatic mode" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-approvals")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let c = make_machine(t.path(), "c", bucket.clone())?
+        let d = make_machine(t.path(), "d", bucket.clone())?
+        trust(mut a, mut c)
+        trust(mut a, mut d)
+        a.cfg.sync.policies = [donor.model.SyncPolicy { key: "home/Documents", mode: .Bidirectional }]
+        donor.model.set_mode(mut c.cfg, .Sync)
+        c.cfg.backup_source = false
+        c.cfg.sync.policies = []
+        c.cfg.sync.approval = .Manual
+        c.cfg.sync.approved = []
+        c.cfg.sync.ignored = []
+        c.cfg.sync.approval_publisher = ""
+        donor.model.set_mode(mut d.cfg, .Sync)
+        d.cfg.backup_source = false
+        d.cfg.sync.policies = []
+        d.cfg.sync.approval = .Automatic
+        d.cfg.sync.approved = []
+        d.cfg.sync.ignored = []
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "Documents/a.txt", "a")?
+            write(a.home, "Documents/b.txt", "b")?
+            write(a.home, "Private/hidden.txt", "hidden")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+
+            // Manual receiver waits for approval; not synced Private is not offered.
+            let rc0 = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            assert rc0.pulled == 0u64
+            assert !exists(c.home, "Documents/a.txt")?
+            assert !donor.model.receiver_path_accepted(c.cfg.sync, a.ident.machine_id, "home", "Private/hidden.txt")
+            donor.config.approve_sync_path(mut c.cfg, a.ident.machine_id, "home/Documents")
+            let rc = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            assert rc.pulled == 2u64
+            assert read(c.home, "Documents/a.txt")? == "a" && read(c.home, "Documents/b.txt")? == "b"
+            assert !exists(c.home, "Private/hidden.txt")?
+
+            // Future descendants of the approved folder need no new approval.
+            write(a.home, "Documents/sub/new.txt", "new")?
+            write(a.home, "Documents/secret.txt", "secret")?
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            donor.config.ignore_sync_path(mut c.cfg, a.ident.machine_id, "home/Documents/secret.txt")
+            let rc2 = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            assert rc2.pulled == 1u64
+            assert read(c.home, "Documents/sub/new.txt")? == "new"
+            assert !exists(c.home, "Documents/secret.txt")?
+            // Restoring the ignored file makes the parent approval apply again.
+            donor.config.restore_sync_path(mut c.cfg, "home/Documents/secret.txt")
+            let rc3 = donor.sync.run_sync(c.dir, c.cfg, c.ident)?
+            assert rc3.pulled == 1u64
+            assert read(c.home, "Documents/secret.txt")? == "secret"
+
+            // Automatic receiver accepts the offered manifest immediately.
+            let rd = donor.sync.run_sync(d.dir, d.cfg, d.ident)?
+            assert rd.pulled == 4u64
+            assert read(d.home, "Documents/a.txt")? == "a" && read(d.home, "Documents/secret.txt")? == "secret"
+            assert !exists(d.home, "Private/hidden.txt")?
+
+            // Approvals belong to one publisher; a different publisher clears them.
+            assert !donor.config.note_sync_publisher(mut c.cfg, a.ident.machine_id)
+            assert donor.config.note_sync_publisher(mut c.cfg, "other_publisher")
+            assert c.cfg.sync.approved.len() == 0u64 && c.cfg.sync.ignored.len() == 0u64
+        }
+    }
+}
+
+test "sync propagates file and directory modes including chmod-only changes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-modes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, ".ssh/id_rsa", "private key material")?
+            assert donor.secure.apply_mode(std.path.join(a.home, ".ssh"), 0o700u32)
+            assert donor.secure.apply_mode(std.path.join(a.home, ".ssh/id_rsa"), 0o600u32)
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.pushed == 1
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.pulled == 1
+            assert read(b.home, ".ssh/id_rsa")? == "private key material"
+            assert donor.secure.mode_bits(std.path.join(b.home, ".ssh")) == .Some(0o700)
+            assert donor.secure.mode_bits(std.path.join(b.home, ".ssh/id_rsa")) == .Some(0o600)
+
+            // A mode-only file change propagates without rewriting the content.
+            assert donor.secure.apply_mode(std.path.join(a.home, ".ssh/id_rsa"), 0o640u32)
+            let ra2 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra2.pushed == 1
+            let rb2 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb2.pulled == 1
+            assert donor.secure.mode_bits(std.path.join(b.home, ".ssh/id_rsa")) == .Some(0o640)
+            assert read(b.home, ".ssh/id_rsa")? == "private key material"
+
+            // Directory mode changes traverse the manifest but are not counted as file pulls.
+            assert donor.secure.apply_mode(std.path.join(a.home, ".ssh"), 0o711u32)
+            let ra3 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra3.pushed == 0 && ra3.published_manifest
+            let rb3 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb3.pulled == 0
+            assert donor.secure.mode_bits(std.path.join(b.home, ".ssh")) == .Some(0o711)
+
+            // setuid/setgid bits are stripped in transit.
+            write(a.home, "tool.sh", "#!/bin/sh\necho verified\n")?
+            let tool = std.path.join(a.home, "tool.sh")
+            let fd = std.sys.Fs.open(tool.clone(), std.sys.OpenHow.Read)?
+            let _ = try { std.os.fchmod(fd.borrow().raw_fd(), 0o6755u32)?; true } catch { std.os.Errno { .. } => false }
+            std.sys.Fs.close_quiet(move fd)
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert donor.secure.mode_bits(std.path.join(b.home, "tool.sh")) == .Some(0o755)
+
+            // Everything converged.
+            let ra4 = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let rb4 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert ra4.pushed == 0 && ra4.pulled == 0 && rb4.pushed == 0 && rb4.pulled == 0
+        }
+    }
+}
+
+test "mode-only divergence conflicts without a copy; content conflicts keep the remote mode" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-mode-conflict")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, "secret.txt", "base")?
+            assert donor.secure.apply_mode(std.path.join(a.home, "secret.txt"), 0o600u32)
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert donor.secure.mode_bits(std.path.join(b.home, "secret.txt")) == .Some(0o600)
+
+            // Both change only the mode, differently: record a conflict, keep local, no copy.
+            assert donor.secure.apply_mode(std.path.join(a.home, "secret.txt"), 0o640u32)
+            assert donor.secure.apply_mode(std.path.join(b.home, "secret.txt"), 0o644u32)
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.conflicts == 1
+            assert donor.secure.mode_bits(std.path.join(b.home, "secret.txt")) == .Some(0o644)
+            let listed = std.sys.Fs.list(b.home)?
+            let copies: u64 = 0u64
+            for e in listed {
+                if e.name.starts_with("secret.txt.conflict-") { copies += 1 }
+            }
+            assert copies == 0
+            // Repeating the sync does not duplicate the conflict.
+            let rb_again = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb_again.conflicts == 0
+
+            // Content + mode divergence keeps the remote copy with the remote mode applied.
+            write(a.home, "doc.txt", "v1")?
+            assert donor.secure.apply_mode(std.path.join(a.home, "doc.txt"), 0o600u32)
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            write(a.home, "doc.txt", "A version")?
+            assert donor.secure.apply_mode(std.path.join(a.home, "doc.txt"), 0o640u32)
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            write(b.home, "doc.txt", "B version")?
+            assert donor.secure.apply_mode(std.path.join(b.home, "doc.txt"), 0o644u32)
+            let rb2 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb2.conflicts == 1 && read(b.home, "doc.txt")? == "B version"
+            assert donor.secure.mode_bits(std.path.join(b.home, "doc.txt")) == .Some(0o644)
+            let listed2 = std.sys.Fs.list(b.home)?
+            let copy_name = ""
+            for e in listed2 {
+                if e.name.starts_with("doc.txt.conflict-") {
+                    copy_name = e.name.clone()
+                }
+            }
+            assert !copy_name.is_empty()
+            assert read(b.home, copy_name)? == "A version"
+            assert donor.secure.mode_bits(std.path.join(b.home, copy_name)) == .Some(0o640)
+        }
+    }
+}
+
+test "apply_permissions=false disables applying and publishing modes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("donor-sync-mode-optout")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bucket = t.join("bucket")?
+        let a = make_machine(t.path(), "a", bucket.clone())?
+        let b = make_machine(t.path(), "b", bucket.clone())?
+        trust(mut a, mut b)
+        b.cfg.apply_permissions = false
+        provide { donor.store.Dir(bucket.clone()) } {
+            write(a.home, ".ssh/id_rsa", "private key material")?
+            assert donor.secure.apply_mode(std.path.join(a.home, ".ssh"), 0o711u32)
+            assert donor.secure.apply_mode(std.path.join(a.home, ".ssh/id_rsa"), 0o711u32)
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            let _ = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert read(b.home, ".ssh/id_rsa")? == "private key material"
+            assert donor.secure.mode_bits(std.path.join(b.home, ".ssh")) != .Some(0o711)
+            assert donor.secure.mode_bits(std.path.join(b.home, ".ssh/id_rsa")) != .Some(0o711)
+
+            // B's local chmod is neither applied nor published back to A.
+            assert donor.secure.apply_mode(std.path.join(b.home, ".ssh/id_rsa"), 0o600u32)
+            let rb = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb.pushed == 0
+            let _ = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert donor.secure.mode_bits(std.path.join(a.home, ".ssh/id_rsa")) == .Some(0o711)
+
+            // A's further mode-only change is ignored by B.
+            assert donor.secure.apply_mode(std.path.join(a.home, ".ssh/id_rsa"), 0o640u32)
+            let ra = donor.sync.run_sync(a.dir, a.cfg, a.ident)?
+            assert ra.pushed >= 1
+            let rb2 = donor.sync.run_sync(b.dir, b.cfg, b.ident)?
+            assert rb2.pulled == 0 && rb2.conflicts == 0
+            assert donor.secure.mode_bits(std.path.join(b.home, ".ssh/id_rsa")) == .Some(0o600)
+        }
     }
 }

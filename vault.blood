@@ -150,15 +150,15 @@ fn wrap_to_ek(ek_hex: str, master: [u8; 32]) -> (str, str, str) needs { std.sys.
 }
 
 /// Decapsulates the device envelope and returns the master key.
-fn unwrap_with_device(dk_hex: str, ct_hex: str, nonce_hex: str, wrapped_hex: str) -> [u8; 32] fails { VaultError } {
+fn unwrap_with_device(dk_hex: str, doc: donor.model.VaultDoc) -> [u8; 32] fails { VaultError } {
     let dk = filler(dk_hex, 2400)?
-    let ct = filler(ct_hex, 1088)?
+    let ct = filler(doc.device_ct, 1088)?
     let ss: [u8; 32] = [0u8; 32]
     try { ml_kem.mlkem768_decaps_into(dk, ct, mut ss)? } catch { _ => fail .BadDeviceKey }
     defer std.mem.volatile_zero(mut ss)
     let key = kem_key(ss)
     defer std.mem.volatile_zero(mut key)
-    let plain = open_sealed(key, nonce_hex, wrapped_hex) catch {
+    let plain = open_sealed(key, doc.device_nonce, doc.wrapped_key) catch {
         VaultError.Malformed => fail .Malformed,
         _ => fail .BadDeviceKey,
     }
@@ -315,14 +315,7 @@ pub fn unlock(dir: str) -> [u8; 32] needs { std.os.Libc, std.sys.Fs } fails { Va
     // Repair permissions on installs created before device.key was restricted to 0600.
     let _ = donor.secure.restrict_private(device_key_path(dir))
     let dk_hex = load_device_key(dir)?
-    unwrap_with_device(dk_hex, doc.device_ct, doc.device_nonce, doc.wrapped_key)?
-}
-
-/// Unlocks the vault with the recovery passphrase (Argon2id) instead of the device key.
-pub fn unlock_with_passphrase(dir: str, passphrase: str) -> [u8; 32] needs { std.os.Libc, std.sys.Fs } fails { VaultError } {
-    let doc = load_doc(dir)?
-    let env = doc.passphrase ?? fail .BadPassphrase
-    open_passphrase_envelope(env, passphrase)?
+    unwrap_with_device(dk_hex, doc)?
 }
 
 /// Loads and decrypts the credentials.
@@ -381,7 +374,8 @@ pub fn put_creds(dir: str, creds: donor.model.RemoteDataCreds) needs { std.os.Li
 
 /// Fetches remote data credentials by profile name.
 pub fn get_creds(dir: str, name: str) -> Option<donor.model.RemoteDataCreds> needs { std.os.Libc, std.sys.Fs } {
-    let secrets = load_secrets(dir) catch { _ => return .None }
+    let secrets_opt: Option<donor.model.VaultSecrets> = try load_secrets(dir)
+    let .Some(secrets) = secrets_opt else { return .None }
     for c in secrets.creds {
         if c.name == name {
             return .Some(c.clone())

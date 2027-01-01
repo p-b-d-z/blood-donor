@@ -98,7 +98,7 @@ pub fn run_cli(corpus_arg: str) -> u8 needs { std.os.Libc, std.sys.Host, std.tas
     } else {
         std.path.normalize(corpus_arg)
     }
-    let exists = std.sys.Fs.exists(corpus) catch { _ => false }
+    let exists = donor.util.exists_quiet(corpus)
     if !exists {
         make_corpus(corpus) catch {
             std.sys.IoError { .. } => {
@@ -147,16 +147,16 @@ pub fn run_cli(corpus_arg: str) -> u8 needs { std.os.Libc, std.sys.Host, std.tas
         let ratio = pct(rep.new_bytes, rep.total_bytes)
         // Shift scenario: insert text near the start of one 4 MiB document and back up again.
         let doc_path = std.path.join(corpus, "docs/report-0.txt")
-        let original = std.sys.Fs.read(doc_path) catch { _ => [] }
+        let original = donor.util.read_bytes_opt(doc_path) ?? []
         let shifted = Vec.with_capacity<u8>(original.len() + 512)
         shifted.push_bytes(std.bytes.of_str("inserted preface line for the shift benchmark\n"))
         shifted.push_bytes(std.bytes.of_str("second inserted line to move every boundary after it\n"))
         shifted.push_bytes(original)
-        let _ = std.sys.Fs.write(doc_path, shifted) catch { _ => {} }
+        let _ = donor.util.write_quiet(doc_path, shifted)
         let t3 = std.sys.Clock.now()
         let (ok3, rep3, _) = donor.dispatch.backup(data_dir, cfg, ident)
         let shift_ns = std.sys.Clock.now() - t3
-        let _ = std.sys.Fs.write(doc_path, original) catch { _ => {} }
+        let _ = donor.util.write_quiet(doc_path, original)
         if !ok3 {
             std.sys.Stdio.eprintln("donor: shift benchmark ${c.label} failed")
             return 1
@@ -237,5 +237,5 @@ fn pad(s: str, width: u64) -> str {
 }
 
 fn out_line(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out("$s\n") catch { _ => {} }
+    std.sys.Stdio.write_out("$s\n") ?? ()
 }

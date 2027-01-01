@@ -1,0 +1,400 @@
+--- a/linux/shell_linux.h
++++ b/linux/shell_linux.h
+@@ -136,6 +136,8 @@
+     struct xdg_wm_base   *xdg_base;
+     struct zxdg_decoration_manager_v1 *deco_mgr;
+     struct zxdg_toplevel_decoration_v1 *deco;
++    bool                  deco_configured;
++    bool                  server_decorated; // the compositor is decorating the window
+     struct wl_seat       *wl_seat;
+     uint32_t              wl_seat_ver;
+     struct wl_keyboard   *wl_kbd;
+@@ -144,6 +146,8 @@
+     struct wp_cursor_shape_device_v1 *cur_dev;
+     uint32_t              cur_kind;
+     uint32_t              ptr_serial;
++    uint32_t              ptr_press_serial;
++    bool                  ptr_press_serial_valid;
+     bool                  ptr_inside;
+     uint8_t               ptr_buttons; // bit 0 left, bit 1 right, bit 2 middle
+     struct wl_output     *wl_out[MAX_OUTPUTS];
+@@ -178,6 +182,9 @@
+     int32_t               pending_w, pending_h;
+     bool                  pending_full;
+     bool                  acked_full; // the last acked configure was fullscreen
++    bool                  maximized; // requested or last acked maximized state
++    bool                  acked_maximized; // the last acked configure was maximized
++    bool                  pending_maximized;
+     double                ptr_x, ptr_y;
+     bool                  axis_fine;
+     int32_t               axis_discrete_y;
+@@ -201,7 +208,7 @@
+     xcb_window_t      xroot;
+     bool              x11_positioned;
+     uint16_t          xscr_w, xscr_h;
+-    xcb_atom_t        wm_protocols, wm_delete, net_state, net_full, net_above, net_workarea;
++    xcb_atom_t        wm_protocols, wm_delete, net_state, net_full, net_above, net_workarea, net_max_v, net_max_h, net_moveresize, wm_change_state;
+     uint32_t          x11_last_rel_time;
+     uint8_t           x11_last_rel_detail;
+     bool              x11_has_rel;
+@@ -341,6 +348,10 @@
+ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_clear_remap_backoff(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t wayland_window_begin_move(LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t wayland_window_minimize(LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t wayland_window_set_maximized(LinuxShell *s, bool on);
++UI_LINUX_INTERNAL uint64_t wayland_window_is_maximized(const LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
+ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
+@@ -360,6 +371,10 @@
+ UI_LINUX_INTERNAL void     x11_set_visible(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
+ UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t x11_window_begin_move(LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t x11_window_minimize(LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t x11_window_set_maximized(LinuxShell *s, bool on);
++UI_LINUX_INTERNAL uint64_t x11_window_is_maximized(LinuxShell *s);
+ UI_LINUX_INTERNAL void     x11_set_title(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind);
+ UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out);
+--- a/linux/shell_linux.c
++++ b/linux/shell_linux.c
+@@ -2047,6 +2047,44 @@
+     return s ? toggle_fullscreen(s) : 0;
+ }
+ 
++uint64_t blood_linux_window_has_csd(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s || s->dead) return 0;
++    return (s->kind == UI_SURFACE_WAYLAND && !s->is_panel && !s->is_overlay && !s->no_key && !s->server_decorated) ? 1u : 0u;
++}
++
++uint64_t blood_linux_window_begin_move(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s || s->dead) return 0;
++    if (s->kind == UI_SURFACE_WAYLAND) return wayland_window_begin_move(s);
++    if (s->kind == UI_SURFACE_XCB) return x11_window_begin_move(s);
++    return 0;
++}
++
++uint64_t blood_linux_window_minimize(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s || s->dead) return 0;
++    if (s->kind == UI_SURFACE_WAYLAND) return wayland_window_minimize(s);
++    if (s->kind == UI_SURFACE_XCB) return x11_window_minimize(s);
++    return 0;
++}
++
++uint64_t blood_linux_window_set_maximized(uint64_t host, uint64_t maximized) {
++    BORROW_SHELL(s, host);
++    if (!s || s->dead) return 0;
++    if (s->kind == UI_SURFACE_WAYLAND) return wayland_window_set_maximized(s, maximized != 0);
++    if (s->kind == UI_SURFACE_XCB) return x11_window_set_maximized(s, maximized != 0);
++    return 0;
++}
++
++uint64_t blood_linux_window_is_maximized(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s || s->dead) return 0;
++    if (s->kind == UI_SURFACE_WAYLAND) return wayland_window_is_maximized(s);
++    if (s->kind == UI_SURFACE_XCB) return x11_window_is_maximized(s);
++    return 0;
++}
++
+ uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
+     BORROW_SHELL(s, host);
+     if (!s || !s->gpu || face > 255u) return 0;
+@@ -2830,6 +2868,31 @@
+     return 0;
+ }
+ 
++uint64_t blood_linux_window_has_csd(uint64_t host) {
++    (void)host;
++    return 0;
++}
++uint64_t blood_linux_window_begin_move(uint64_t host) {
++    (void)host;
++    errno = ENOSYS;
++    return 0;
++}
++uint64_t blood_linux_window_minimize(uint64_t host) {
++    (void)host;
++    errno = ENOSYS;
++    return 0;
++}
++uint64_t blood_linux_window_set_maximized(uint64_t host, uint64_t maximized) {
++    (void)host; (void)maximized;
++    errno = ENOSYS;
++    return 0;
++}
++uint64_t blood_linux_window_is_maximized(uint64_t host) {
++    (void)host;
++    errno = ENOSYS;
++    return 0;
++}
++
+ uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
+     (void)host; (void)face; (void)spec; (void)spec_len; (void)weight;
+     errno = ENOSYS;
+--- a/linux/ui_linux.h
++++ b/linux/ui_linux.h
+@@ -124,6 +124,11 @@
+ // (windowed or headless) without a host handle. Race-free and safe from any thread.
+ void     blood_linux_wake_ui(void);
+ uint64_t blood_linux_toggle_fullscreen(uint64_t host);
++uint64_t blood_linux_window_has_csd(uint64_t host);
++uint64_t blood_linux_window_begin_move(uint64_t host);
++uint64_t blood_linux_window_minimize(uint64_t host);
++uint64_t blood_linux_window_set_maximized(uint64_t host, uint64_t maximized);
++uint64_t blood_linux_window_is_maximized(uint64_t host);
+ uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight);
+ uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h);
+ uint64_t blood_linux_image_release(uint64_t host, uint64_t image);
+--- a/linux/wayland_linux.c
++++ b/linux/wayland_linux.c
+@@ -885,7 +885,11 @@
+ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t button, uint32_t state) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
+-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
++    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
++        wl_clip_set_serial(s, ser);
++        s->ptr_press_serial = ser;
++        s->ptr_press_serial_valid = true;
++    }
+     uint32_t btn = 0u;
+     if (wayland_button_code(button, &btn)) {
+         bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+@@ -1050,9 +1054,11 @@
+     s->pending_w = w;
+     s->pending_h = h;
+     s->pending_full = false;
++    s->pending_maximized = false;
+     const uint32_t *st;
+     wl_array_for_each(st, states) {
+         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
++        if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED) s->pending_maximized = true;
+     }
+ }
+ static void top_close(void *d, struct xdg_toplevel *t) {
+@@ -1069,8 +1075,12 @@
+ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
+     LinuxShell *s = d;
+     xdg_surface_ack_configure(xs, ser);
+-    // Only a change is news: a configure sent before a fullscreen request repeats the old state.
++    // Only a change is news: a configure sent before a fullscreen or maximize request repeats
++    // the old state.
+     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
++    if (s->acked_maximized != s->pending_maximized) {
++        s->maximized = s->acked_maximized = s->pending_maximized;
++    }
+     s->configured = true;
+     if (s->pending_w > 0 && s->pending_h > 0) {
+         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
+@@ -1195,7 +1205,14 @@
+ };
+ #endif
+ 
+-static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) { (void)d; (void)deco; (void)mode; }
++// The compositor may choose server-side decorations or refuse them; the app draws its own
++// titlebar only when no server frame is provided.
++static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) {
++    (void)deco;
++    LinuxShell *s = d;
++    s->server_decorated = (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
++    s->deco_configured = true;
++}
+ static const struct zxdg_toplevel_decoration_v1_listener deco_l = { .configure = deco_configure };
+ 
+ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
+@@ -1405,6 +1422,11 @@
+     s->pending_h = 0;
+     s->pending_full = false;
+     s->acked_full = false;
++    s->pending_maximized = false;
++    s->acked_maximized = false;
++    s->ptr_press_serial_valid = false;
++    s->deco_configured = false;
++    s->server_decorated = false;
+ }
+ 
+ // Gives the surface its xdg-shell window; the caller commits. On false, destroy_toplevel cleans up.
+@@ -1419,6 +1441,7 @@
+     xdg_toplevel_set_app_id(s->xdg_top, app_id);
+     toplevel_min_size(s);
+     if (s->fullscreen) xdg_toplevel_set_fullscreen(s->xdg_top, NULL);
++    if (s->maximized) xdg_toplevel_set_maximized(s->xdg_top);
+     if (s->deco_mgr) {
+         s->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(s->deco_mgr, s->xdg_top);
+         if (s->deco) {
+@@ -1527,7 +1550,7 @@
+ #endif
+     apply_empty_input_region(s);
+     wl_surface_commit(s->wl_surf);
+-    for (int i = 0; i < 50 && !s->configured; i++) {
++    for (int i = 0; i < 50 && (!s->configured || (s->deco && !s->deco_configured)); i++) {
+         if (wl_display_roundtrip(s->wl_dpy) < 0 || reg->closed) goto fail;
+     }
+     if (!s->configured) goto fail;
+@@ -1552,6 +1575,7 @@
+     s->w_pt = init_w;
+     s->h_pt = init_h;
+     s->fullscreen = false;
++    s->maximized = false;
+     s->focused = false;
+     s->rep_rate = init_rate;
+     s->rep_delay_ms = init_delay;
+@@ -1703,7 +1727,7 @@
+         }
+         apply_empty_input_region(s);
+         wl_surface_commit(s->wl_surf);
+-        for (int i = 0; i < 50 && !s->configured; i++) {
++        for (int i = 0; i < 50 && (!s->configured || (s->deco && !s->deco_configured)); i++) {
+             if (wl_display_roundtrip(s->wl_dpy) < 0 ||
+                 !wl_clip_dispatch_src_pending(s) || s->dead) { shell_die(s); goto fail; }
+             if (reg->manager && reg->closed) goto fail;
+@@ -1743,6 +1767,35 @@
+     else xdg_toplevel_unset_fullscreen(s->xdg_top);
+     wl_display_flush(s->wl_dpy);
+     return 1;
++}
++
++UI_LINUX_INTERNAL uint64_t wayland_window_begin_move(LinuxShell *s) {
++    if (!s || s->dead || !s->xdg_top || !s->wl_seat || !s->ptr_press_serial_valid) return 0;
++    xdg_toplevel_move(s->xdg_top, s->wl_seat, s->ptr_press_serial);
++    if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
++    return 1;
++}
++
++UI_LINUX_INTERNAL uint64_t wayland_window_minimize(LinuxShell *s) {
++    if (!s || s->dead || !s->xdg_top) return 0;
++    xdg_toplevel_set_minimized(s->xdg_top);
++    if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
++    return 1;
++}
++
++UI_LINUX_INTERNAL uint64_t wayland_window_set_maximized(LinuxShell *s, bool on) {
++    if (!s || s->dead) return 0;
++    s->maximized = on;
++    if (!s->xdg_top) return 1;
++    if (on) xdg_toplevel_set_maximized(s->xdg_top);
++    else xdg_toplevel_unset_maximized(s->xdg_top);
++    if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
++    return 1;
++}
++
++UI_LINUX_INTERNAL uint64_t wayland_window_is_maximized(const LinuxShell *s) {
++    if (!s || s->dead) return 0;
++    return s->maximized ? 1u : 0u;
+ }
+ 
+ static bool wayland_transform_swaps_axes(int32_t tr) {
+--- a/linux/x11_linux.c
++++ b/linux/x11_linux.c
+@@ -1404,6 +1404,10 @@
+     s->net_state = intern(s->xcb, "_NET_WM_STATE");
+     s->net_full = intern(s->xcb, "_NET_WM_STATE_FULLSCREEN");
+     s->net_above = intern(s->xcb, "_NET_WM_STATE_ABOVE");
++    s->net_max_v = intern(s->xcb, "_NET_WM_STATE_MAXIMIZED_VERT");
++    s->net_max_h = intern(s->xcb, "_NET_WM_STATE_MAXIMIZED_HORZ");
++    s->net_moveresize = intern(s->xcb, "_NET_WM_MOVERESIZE");
++    s->wm_change_state = intern(s->xcb, "WM_CHANGE_STATE");
+     s->net_workarea = intern(s->xcb, "_NET_WORKAREA");
+     s->wm_state = intern(s->xcb, "WM_STATE");
+     X11ClipState *cs = x11_clip_acquire(s);
+@@ -1936,6 +1940,10 @@
+     s->x11_cursor_font_failed = false;
+     s->wm_state = XCB_ATOM_NONE;
+     s->net_sticky = XCB_ATOM_NONE;
++    s->net_max_v = XCB_ATOM_NONE;
++    s->net_max_h = XCB_ATOM_NONE;
++    s->net_moveresize = XCB_ATOM_NONE;
++    s->wm_change_state = XCB_ATOM_NONE;
+     s->x11_withdraw_deadline_ns = 0uLL;
+     s->x11_withdraw_seq = 0u;
+     s->x11_map_seq = 0u;
+@@ -2044,6 +2052,82 @@
+         xcb_flush(s->xcb);
+     }
+     return 1;
++}
++
++static bool x11_send_moveresize(LinuxShell *s, uint32_t direction) {
++    if (!s->xcb || !s->xwin || s->net_moveresize == XCB_ATOM_NONE || s->xroot == XCB_WINDOW_NONE) return false;
++    xcb_query_pointer_reply_t *ptr = xcb_query_pointer_reply(s->xcb, xcb_query_pointer(s->xcb, s->xwin), NULL);
++    if (!ptr) return false;
++    uint32_t rx = (uint32_t)(int32_t)ptr->root_x;
++    uint32_t ry = (uint32_t)(int32_t)ptr->root_y;
++    free(ptr);
++    xcb_client_message_event_t cm;
++    memset(&cm, 0, sizeof(cm));
++    cm.response_type = XCB_CLIENT_MESSAGE;
++    cm.format = 32u;
++    cm.window = s->xwin;
++    cm.type = s->net_moveresize;
++    cm.data.data32[0] = rx;
++    cm.data.data32[1] = ry;
++    cm.data.data32[2] = direction;
++    cm.data.data32[3] = 1u;
++    cm.data.data32[4] = 1u;
++    xcb_send_event(s->xcb, 0, s->xroot,
++                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
++                   (const char *)&cm);
++    xcb_flush(s->xcb);
++    return true;
++}
++
++UI_LINUX_INTERNAL uint64_t x11_window_begin_move(LinuxShell *s) {
++    if (!s || s->dead) return 0;
++    return x11_send_moveresize(s, 8u) ? 1u : 0u;
++}
++
++UI_LINUX_INTERNAL uint64_t x11_window_minimize(LinuxShell *s) {
++    if (!s || !s->xcb || !s->xwin || s->xroot == XCB_WINDOW_NONE || s->wm_change_state == XCB_ATOM_NONE) return 0;
++    xcb_client_message_event_t cm;
++    memset(&cm, 0, sizeof(cm));
++    cm.response_type = XCB_CLIENT_MESSAGE;
++    cm.format = 32u;
++    cm.window = s->xwin;
++    cm.type = s->wm_change_state;
++    cm.data.data32[0] = 3u; // IconicState
++    xcb_send_event(s->xcb, 0, s->xroot,
++                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
++                   (const char *)&cm);
++    xcb_flush(s->xcb);
++    return 1u;
++}
++
++UI_LINUX_INTERNAL uint64_t x11_window_set_maximized(LinuxShell *s, bool on) {
++    if (!s || !s->xcb || !s->xwin || s->net_state == XCB_ATOM_NONE
++        || s->net_max_v == XCB_ATOM_NONE || s->net_max_h == XCB_ATOM_NONE) return 0;
++    x11_send_net_wm_state(s, on ? 1u : 0u, s->net_max_v);
++    x11_send_net_wm_state(s, on ? 1u : 0u, s->net_max_h);
++    xcb_flush(s->xcb);
++    return 1u;
++}
++
++UI_LINUX_INTERNAL uint64_t x11_window_is_maximized(LinuxShell *s) {
++    if (!s || !s->xcb || !s->xwin || s->net_state == XCB_ATOM_NONE
++        || s->net_max_v == XCB_ATOM_NONE || s->net_max_h == XCB_ATOM_NONE) return 0;
++    xcb_get_property_reply_t *r = xcb_get_property_reply(
++        s->xcb, xcb_get_property(s->xcb, 0, s->xwin, s->net_state,
++                                 XCB_ATOM_ATOM, 0u, X11_NET_WM_STATE_MAX_ATOMS), NULL);
++    if (!r) return 0;
++    bool has_v = false, has_h = false;
++    if (r->type == XCB_ATOM_ATOM && r->format == 32u && r->value_len <= r->length) {
++        const uint8_t *raw = (const uint8_t *)xcb_get_property_value(r);
++        for (uint32_t i = 0u; raw && i < r->value_len; i++) {
++            xcb_atom_t atom = XCB_ATOM_NONE;
++            memcpy(&atom, raw + (size_t)i * sizeof(atom), sizeof(atom));
++            if (atom == s->net_max_v) has_v = true;
++            if (atom == s->net_max_h) has_h = true;
++        }
++    }
++    free(r);
++    return (has_v && has_h) ? 1u : 0u;
+ }
+ 
+ // Core X11 "cursor" font glyph indices (<X11/cursorfont.h> XC_*; mask is glyph + 1),

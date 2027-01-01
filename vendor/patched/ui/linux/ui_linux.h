@@ -124,6 +124,11 @@ uint64_t blood_linux_close(uint64_t host);
 // (windowed or headless) without a host handle. Race-free and safe from any thread.
 void     blood_linux_wake_ui(void);
 uint64_t blood_linux_toggle_fullscreen(uint64_t host);
+uint64_t blood_linux_window_has_csd(uint64_t host);
+uint64_t blood_linux_window_begin_move(uint64_t host);
+uint64_t blood_linux_window_minimize(uint64_t host);
+uint64_t blood_linux_window_set_maximized(uint64_t host, uint64_t maximized);
+uint64_t blood_linux_window_is_maximized(uint64_t host);
 uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight);
 uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h);
 uint64_t blood_linux_image_release(uint64_t host, uint64_t image);

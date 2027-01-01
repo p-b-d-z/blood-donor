@@ -15,7 +15,7 @@ config.blood        <data_dir>/config.json load/save and policy helpers
 identity.blood      machine id + Ed25519 signing key (<data_dir>/machine.json)
 vault.blood         Post-quantum credential vault (ML-KEM-768 + HKDF + ChaCha20-Poly1305 + Argon2id)
 kitpdf.blood        Recovery kit PDF (QR + BDK1 code + JSON attachment), parser and camera QR scan
-secure.blood        Owner-only (0600) permissions via fchmod for secret files and recovery kits
+secure.blood        Owner-only permissions for secret files/recovery kits, plus shared POSIX mode helpers
 exclude.blood       Folder / file-glob / extension exclusion rules
 scan.blood          Local Data walker + preview statistics (included/excluded by rule)
 chunker.blood       FastCDC + fixed chunking, BLAKE3 ids, zstd framing, chunk wire format
@@ -38,7 +38,7 @@ icons.blood         Renders Blood Icons SVG rows to RGBA8 with pkg/svg
 
 | File | Purpose |
 |---|---|
-| `config.json` | local data, exclusions, remote data (no secrets), mode, sync policy, schedule (`backup`/`sync`), pinned keys |
+| `config.json` | local data, exclusions, remote data (no secrets), mode, sync policy, schedule (`backup`/`sync`), pinned keys, `apply_permissions` |
 | `machine.json` | machine id (`m_` + 64 random bits), Ed25519 public key + seed (0600) |
 | `device.key` | ML-KEM-768 decapsulation key for this machine, hex (0600) |
 | `vault.json` | master-key envelopes + encrypted credentials blob (0600) |
@@ -87,8 +87,9 @@ can verify both the decoded length and the hash before writing.
   root listing segment keys/hashes; legacy v1 inline-entry snapshots remain readable and
   verifiable. Restore streams segments one at a time, and file chunking reads bounded blocks
   (1 MiB) through a streaming FastCDC state machine instead of loading whole files into memory.
-- `ManifestBody` = machine metadata, the newest 64 `SnapshotInfo` records, and the latest
-  `SyncEntry` for every sync-enabled path (tombstones included).
+- `ManifestBody` = machine metadata, the newest 64 `SnapshotInfo` records, the latest
+  `SyncEntry` for every send-capable sync path (tombstones included), the offered policy keys
+  (`sync_catalog`) and Local Data mappings (`sync_roots`).
 - Manifests, snapshots, and promoted-dataset records are signed with the machine's Ed25519 key
   over the JSON produced by `std.json.encode` at publish time. Readers capture the exact stored
   `body` (or record) bytes with `std.json.Cursor` and verify the signature over those bytes,
@@ -98,24 +99,39 @@ can verify both the decoded length and the hash before writing.
 
 ## Modes
 
-| Mode | `backup_source` | Direction | Backups | Publishes sync | Pulls sync / restores |
-|---|---|---|---|---|---|
-| Backup | true | `TwoWay` / `SendOnly` / `ReceiveOnly` | yes | unless direction is ReceiveOnly | unless direction is SendOnly |
-| Sync | true (publishes backups) | `TwoWay` / `SendOnly` / `ReceiveOnly` | yes | unless direction is ReceiveOnly | unless direction is SendOnly |
-| Sync | false (sync-only client) | forced `ReceiveOnly` | no | **no** | yes (advertised paths only) |
-| Restore | false | forced `ReceiveOnly` | no | **no** | yes |
+There is no machine-wide sync direction anymore. Each path policy in `cfg.sync.policies` chooses
+`ReceiveOnly`, `SendOnly` or `Bidirectional`; absence means **Not synced**. Machine mode only
+sets capability:
 
-`donor.model.sync_direction` resolves the effective machine-wide direction; Sync-only and Restore
-are always receive-only so they cannot publish stale local data first. `can_publish` is false for
-Restore/receive-only machines: they never upload chunks or write a manifest. `does_backups`
-decides whether the Backup tab and "Run backup now" exist, and gates the first-run wizard: Backup
-and Sync-with-backup configure Local Data, exclusions and preview; Sync-only and Restore skip
-straight from purpose to Remote Data. The Backup tab is hidden and Local Data scans are skipped
-whenever `does_backups` is false.
+| Mode | `backup_source` | Backups | Publishes sync / manifest | Receives sync / restores |
+|---|---|---|---|---|
+| Backup | true | yes | per-path policies (Send only / Bidirectional) | per-path policies (Receive only / Bidirectional) |
+| Sync | true (publishes backups) | yes | per-path policies | per-path policies |
+| Sync | false (sync-only client) | no | **no** | yes, advertised manifest filtered by approvals |
+| Restore | false | no | **no** | yes |
 
-Publishing machines publish `sync_catalog` (enabled policy keys) and `sync_roots` (Local Data label -> path) in
-their signed manifest alongside sync entries. A receiver lists that advertised catalog and
-subscribes with **Enable sync** (`cfg.sync.enabled`); its placement is either original paths
+`donor.model.can_publish` is false for Restore and Sync-only (no backup source) machines: they
+never upload chunks or write a manifest. Publishing machines can still mix modes per folder/file,
+including `ReceiveOnly` paths that pull authoritatively from the primary publisher while other
+paths publish. `does_backups` decides whether the Backup tab and "Run backup now" exist, and gates
+the first-run wizard: Backup and Sync-with-backup configure Local Data, exclusions and preview;
+Sync-only and Restore skip straight from purpose to Remote Data.
+
+Publishing machines publish `sync_catalog` (offered policy keys: Send only and Bidirectional
+only), `sync_roots` (Local Data label -> path), and the file-level `sync` tree in their signed
+manifest. `Not synced` and Receive-only paths are not offered. Receivers display that manifest
+tree and choose `cfg.sync.approval`:
+
+- `Automatic`: accept every advertised path immediately except explicitly ignored keys.
+- `Manual`: accept only paths covered by `cfg.sync.approved`; approving a folder also accepts
+  future descendants. `cfg.sync.ignored` overrides approved, and ignored items can be restored.
+- `cfg.sync.approval_publisher` scopes approvals to the current primary publisher; switching
+  primary publishers clears the old approval list unless the first observed publisher inherits
+  migrated legacy approvals.
+
+Legacy configs are migrated on load: `sync.enabled` keys become per-path policies on publishers
+(using the old machine-wide direction as their mode) or approved paths on receivers, and the old
+fields are omitted from newly saved configs. Receiver placement is either original paths
 (default, preferring a matching Local Data label and otherwise the publisher's signed path) or
 an alternate folder (`<alternate>/<root>/<path>`). Receive-only applies are authoritative: local
 files replaced or deleted are moved under `<data_dir>/trash/<timestamp>/...` and timestamp folders
@@ -135,14 +151,16 @@ journald; no self-daemonizing or forking is used.
 - Backup: `Manual` (off), `Continuous`/`Every` (`interval_minutes`, min 1), `Hourly` (60 min),
   `Nightly` at local `nightly_hour:nightly_minute`. A never-backed-up machine (`last_backup_at ==
   0`) is due immediately; otherwise a missed interval or nightly slot triggers one catch-up run.
-- Sync: only when `cfg.sync.enabled` is non-empty. `Manual` off; `Immediate` checks every
+- Sync: only when `donor.model.has_sync_paths(cfg)` (publishers with any policy, or receive-only
+  machines with automatic or approved paths). `Manual` off; `Immediate` checks every
   `poll_secs` (default 5) and syncs a changed fingerprint after one poll interval of stability
   and pulls peers every poll; `Delayed` checks every `poll_secs`, requires `delay_secs` (default
   30) of stable fingerprint before syncing, and pulls peers at most every delay window. The first
   sync on a never-synced machine runs immediately. When the inotify watcher is active, a
   metadata rescan is also forced every `reconcile_secs` (default 60) as a safety net.
 - The daemon tick computes a metadata fingerprint (`donor.scan.sync_fingerprint`) over only the
-  sync-enabled paths, respecting exclusions and the internal data-dir skip. It tracks
+  send-capable (Send only / Bidirectional) paths, respecting exclusions and the internal data-dir
+  skip. It tracks
   pending-change fingerprints/since timestamps in `daemon-status.json`; while local changes are
   settling, sync waits so a half-written file is not captured. After each successful sync the
   fingerprint is recomputed (a remote pull rewrites local files). Periodic pulls reconcile
@@ -205,7 +223,7 @@ support is future work.
   older installs that were created with looser bits. `config.json` stays 0644 because it holds
   no secrets.
 
-Caveats: Blood 0.0.28's `std.crypto`, BLAKE3 binding and TLS are labelled unaudited pre-alpha, and
+Caveats: Blood 0.0.30's `std.crypto`, BLAKE3 binding and TLS are labelled unaudited pre-alpha, and
 the `ml_kem` package is self-described as unaudited. The device key file is protected by
 filesystem permissions (0600, verified in `secure_tests.blood` and against a live R2 install),
 not by a TPM or OS keyring. This is a solid design for a pre-alpha stack, not a production-grade
@@ -256,39 +274,55 @@ Remote Data endpoint is loopback/cleartext, which is allowed only for local emul
 
 ## Sync engine
 
-Only paths covered by `cfg.sync.enabled` (`"<root>/<path>"`, where a folder key covers its
-subtree and `"<root>/."` covers all Local Data under that label) take part. On publishers, `cfg.sync.direction`
-selects `TwoWay` (publish + pull), `SendOnly` (publish only) or `ReceiveOnly` (pull only). Every
-publishing machine writes its latest revision per enabled file/symlink into its signed manifest as
-a `SyncEntry`, plus its enabled policy keys in `sync_catalog` and Local Data roots in `sync_roots`:
+Each policy in `cfg.sync.policies` (`"<root>/<path>"`, where a folder key covers its subtree and
+`"<root>/."` covers all Local Data under that label) chooses `ReceiveOnly`, `SendOnly` or
+`Bidirectional`; the most specific matching policy wins. `Bidirectional` publishes local changes
+and pulls peer changes with conflict copies; `SendOnly` publishes only; `ReceiveOnly` applies the
+primary publisher's updates authoritatively and never publishes. Every publishing machine writes
+its latest revision per send-capable file, directory metadata entry, or symlink into its signed
+manifest as a `SyncEntry`, plus its offered policy keys in `sync_catalog` and Local Data roots in
+`sync_roots`:
 
-- `hash` is the file content id, or for symlinks `BLAKE3("symlink:" + target)`.
-- `deleted` is a tombstone after a local deletion.
+- `hash` is the file content id, for directories `""`, or for symlinks
+  `BLAKE3("symlink:" + target)`.
+- `deleted` is a tombstone after a local deletion (directories are never tombstoned; they are
+  created and mode-synced only).
+- `mode` is the normalized rwx mode (`mode & 0o777`; symlinks carry `0`, which means unknown and
+  matches any mode). setuid/setgid/sticky bits are stripped.
 - `origin_machine` / `origin_rev` name the machine and its sequence that produced the revision.
   Mirrors on other machines keep these unchanged.
-- `has_based_on`, `based_on_hash`, `based_on_deleted` record the state the publisher changed
-  away from (its common baseline, or what it had published when it had no baseline yet). This
-  is how a peer distinguishes a clean fast-forward from a true conflict without a shared clock.
+- `has_based_on`, `based_on_hash`, `based_on_deleted`, `based_on_mode` record the state the
+  publisher changed away from (its common baseline, or what it had published when it had no
+  baseline yet). This is how a peer distinguishes a clean fast-forward from a true conflict
+  without a shared clock.
 - `rev` is the manifest sequence of the machine whose manifest carries the entry.
 
 Each machine keeps, per key, a `SyncBase`: the common baseline (`has_base`, `base_hash`,
-`base_deleted`, `base_at`) and what it last published (`has_published`, `local_hash`,
-`local_deleted`, `rev`, and the `based_on` of that publication).
+`base_deleted`, `base_mode`, `base_at`) and what it last published (`has_published`,
+`local_hash`, `local_deleted`, `local_mode`, `rev`, and the `based_on` of that publication).
+State comparison is over `(deleted, hash, normalized mode)`, with mode `0` acting as an unknown
+wildcard so older baselines and opt-out machines (`apply_permissions=false`) neither cause chmod
+storms nor publish mode changes. Directory mode changes propagate through the same baseline logic
+but are not counted as file pushes/pulls and do not create conflict copies; directory modes are
+applied deepest-first after all files are written so restrictive parents never block child
+creation.
 
 A sync run:
 
-1. Applies **promoted datasets** (`sync/active.json`): each `DesiredEntry` is verified with the
-   promoting machine's pinned key. If the local baseline is older than `set_at`
-   (`base_at < set_at`), the promoted state is applied; a differing local file is first saved as
-   a conflict copy and the local file is overwritten. This makes "make this the active data set
-   everywhere" a one-shot convergence; later edits flow normally.
-2. **Publishes** local changes (publishers only): every enabled path whose current state differs
-   from what this machine last published becomes a new `SyncEntry` with a fresh sequence, origin
-   and `based_on`; chunks of changed files are uploaded first. Paths no longer enabled are removed
-   from the manifest and their baselines dropped.
+1. Applies **promoted datasets** (`sync/active.json`) for Bidirectional paths: each
+   `DesiredEntry` is verified with the promoting machine's pinned key. If the local baseline is
+   older than `set_at` (`base_at < set_at`), the promoted state is applied; a differing local file
+   is first saved as a conflict copy and the local file is overwritten. This makes **Use this
+   version everywhere** / `promote` a one-shot convergence; later edits flow normally.
+2. **Publishes** local changes (publishers only): every send-capable path whose current state
+   differs from what this machine last published becomes a new `SyncEntry` with a fresh sequence,
+   origin and `based_on`; chunks of changed files are uploaded first. Paths that are no longer
+   send-capable (Not synced or Receive only) are removed from the manifest and their published
+   baselines are dropped as appropriate.
 3. **Pulls** every other machine's manifest with `machines/` listing: a manifest must have a valid
    signature and its machine key must be this machine (never for peers) or pinned in
-   `trusted_keys`. Receive-only machines' manifests are ignored. Per remote entry:
+   `trusted_keys`. Receive-only machines' manifests are ignored. Only Bidirectional remote entries
+   are pulled here (Send-only is skipped). Per remote entry:
    - both sides equal -> record the common baseline, clear conflict;
    - the entry is our own earlier revision mirrored back (`origin == self && origin_rev <= rev`)
      -> skip;
@@ -297,27 +331,33 @@ A sync run:
    - **clean apply** when the remote change was built on our current local state
      (`r.based_on == local`) or we haven't changed since the shared baseline, or it is a brand
      new remote file and we never had it -> apply (file/symlink written atomically, or deletion
-     moves the local file to `trash/`), update the baseline, and if we publish, mirror the entry
-     into our manifest (origin/based_on preserved) so all peers see one agreed value;
+     moves the local file to `trash/`; a content-identical mode-only change just chmods the
+     existing file, and files are staged with their final mode before data is written), update
+     the baseline, and if we publish, mirror the entry into our manifest (origin/based_on
+     preserved) so all peers see one agreed value;
    - local deleted vs remote live -> resurrect the remote file (work is never lost) and report a
      conflict; if we publish, mirror it;
-   - otherwise **conflict**: keep the local file; if the remote is live, write it beside the local
-     one as `<name>.conflict-<machine6>-<hash8>`; record a `Conflict` in `state.json` so the same
-     pair is not re-copied on every run. A remote deletion against a locally edited file keeps
-     the local file and records a conflict.
+   - otherwise **conflict**: keep the local file; if the remote content differs (not a
+     mode-only difference) and is live, write it beside the local one as
+     `<name>.conflict-<machine6>-<hash8>` with the remote mode applied; record a `Conflict`
+     (including both modes) in `state.json` so the same pair is not re-copied on every run. A
+     remote deletion against a locally edited file keeps the local file and records a conflict.
+     Mode-only divergence keeps the local mode, records the conflict, and writes no copy.
 4. Publishes the manifest if anything changed, saves state and baselines.
 
-Concurrent edits in TwoWay never overwrite each other: each side keeps its file and gains the
-other side's version as a conflict copy. Resolving means editing the file (or using
-`promote`/`Make active`), after which baselines converge. Conflict copies are ordinary
-files under synced folders, so they replicate too (and a folder promotion includes them).
+Concurrent edits in Bidirectional paths never overwrite each other: each side keeps its file and
+gains the other side's version as a conflict copy. Resolving means editing the file (or using
+**Use this version everywhere** / `promote`), after which baselines converge. Conflict copies are
+ordinary files under synced folders, so they replicate too (and a folder promotion includes them).
 
-ReceiveOnly receivers skip publishing entirely: they fetch the primary trusted publisher's
-manifest (`sync.primary_machine_id`, or the single/first trusted publisher when unset), filter
-its entries by the receiver's subscribed `cfg.sync.enabled` keys, and mirror them authoritatively
-into the placement target. Unchanged cached files are skipped; replaced/deleted local files are
-moved into `trash/` before writing or removing, and old trash folders are purged by retention.
-SendOnly publishers skip the promote/pull steps and only build, publish and store their catalog.
+Per-path Receive-only pulls happen in two forms: on a receive-only machine (Sync-only or Restore)
+the sync run skips publishing entirely, fetches the primary trusted publisher's manifest
+(`sync.primary_machine_id`, or the single/first trusted publisher when unset), filters its
+entries through `cfg.sync.approval` / `approved` / `ignored`, and mirrors them authoritatively
+into the placement target. On a publishing machine with a Receive-only policy, the same
+authoritative pull runs for those paths from the primary publisher while other paths publish
+normally. Unchanged cached files are skipped; replaced/deleted local files are moved into
+`trash/` before writing or removing, and old trash folders are purged by retention.
 
 ### Trust model
 
@@ -332,11 +372,15 @@ user pins its key.
 
 `dispatch.restore` fetches the machine manifest, checks its signature and trust, fetches the
 snapshot, verifies the snapshot signature against the manifest's Ed25519 key and the machine id,
-then walks the entries: directories are created, symlinks recreated, files fetched chunk by
-chunk, each chunk decoded and checked against its BLAKE3 id and recorded size, and the whole
-file checked against its file hash, then written with `Fs.write_atomic`. Existing files are only
-replaced when "Overwrite existing files" is enabled. Options filter by Local Data label, by a path
-prefix inside the Local Data, and whether the Local Data label stays as a folder (`with-root`).
+then walks the entries: directories are created (and their stored modes collected for a
+deepest-first pass after children exist), symlinks recreated (never chmodded), files fetched chunk
+by chunk, each chunk decoded and checked against its BLAKE3 id and recorded size, and the whole
+file checked against its file hash, then written atomically with the stored rwx mode staged on
+the temp file before any data is written (setuid/setgid/sticky stripped; `permissions=false`
+keeps OS defaults). Existing files are only replaced when "Overwrite existing files" is enabled.
+Options filter by Local Data label, by a path prefix inside the Local Data, whether the Local Data
+label stays as a folder (`with-root`), and whether permissions are preserved (`permissions` /
+CLI `--no-permissions`). Ownership, ACLs, xattrs and mtime are not restored.
 
 ## UI
 

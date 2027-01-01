@@ -1,6 +1,7 @@
 namespace donor.chunker_tests
 
 /// Deterministic pseudo-random bytes.
+// Reason: deterministic test fixture arithmetic wraps intentionally.
 @overflow(wrap)
 priv fn pattern(n: u64, seed: u64) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(n)
@@ -13,6 +14,7 @@ priv fn pattern(n: u64, seed: u64) -> Vec<u8> {
 }
 
 /// Somewhat compressible data: 4-byte words from a 64-entry dictionary.
+// Reason: deterministic test fixture arithmetic wraps intentionally.
 @overflow(wrap)
 priv fn texty(n: u64, seed: u64) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(n)
@@ -150,7 +152,7 @@ test "file hash depends on ordered chunk ids" {
     let b: Vec<donor.model.ChunkRef> = [donor.model.ChunkRef { hash: donor.util.sha256_hex(b"aa"), size: 2 }]
     let ha = donor.chunker.file_hash_from_chunks(a)
     assert ha.len() == 64
-    assert ha != donor.chunker.file_hash_from_chunks(b)
+    std.test.assert_ne("ordered chunk ids hash differently", ha, donor.chunker.file_hash_from_chunks(b))
     let none: Vec<donor.model.ChunkRef> = []
     assert donor.chunker.file_hash_from_chunks(none) == donor.chunker.hash_hex(b"")
 }

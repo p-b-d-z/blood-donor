@@ -1,0 +1,322 @@
+{
+  "schema_version": 1,
+  "description": "Inventory of packages vendored under vendor/ for Blood Donor. See vendor/VENDOR.md for the human-readable guide, patch layout, refresh workflow and upstream pin caveats.",
+  "toolchain_pin": {
+    "version": "0.0.30",
+    "source": "workspace.blood (toolchain field); scripts/blood-version.sh manages this pin and package.lock/docs references"
+  },
+  "upstreams": {
+    "blood": {
+      "name": "Blood",
+      "url": "https://github.com/anomalyco/blood.git",
+      "tag": "v0.0.28",
+      "commit": "c3b7430d145ebedb7248e0b92a86780d14c8c211",
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "source_tree": "pkg/<package>",
+      "pin_note": "vendor/patched/ was copied from Blood v0.0.28 (tag commit c3b7430) and carries local patches; it intentionally predates the 0.0.30 workspace toolchain pin. The vendored upstream pin is kept separately from the toolchain pin and is verified against v0.0.28 source plus vendor/patches/."
+    },
+    "bloodpdf": {
+      "name": "bloodpdf",
+      "url": "https://github.com/ilyasakin/bloodpdf",
+      "version": "1.4.0",
+      "release_tag": "v1.4.0",
+      "release_commit": "54f6b906100e6d8375def63881f69915ddabc8d8",
+      "observed_snapshot_commit": "62e4d33bdee998db4aa7c9be4c061691b8886377",
+      "pin_status": "vendored snapshot matched a local checkout at commit 62e4d33 (post-v1.4.0 HEAD; package version remains 1.4.0). Record the exact upstream commit on the next update.",
+      "license": "MIT",
+      "license_file": "vendor/bloodpdf/LICENSE",
+      "inventory": "vendor/third-party.sha256"
+    },
+    "bqr": {
+      "name": "bqr",
+      "url": "https://github.com/B-Kingston/bqr",
+      "version": "0.2.1",
+      "tag": "v0.2.1",
+      "commit": "1480a81e82a73302624254aa6a64207eba585baa",
+      "pin_status": "pinned to tag v0.2.1; source files match tag except tests/ported fixtures are omitted and LICENSE/THIRD_PARTY_NOTICES were added alongside the vendored copy.",
+      "license": "MIT",
+      "license_file": "vendor/bqr/LICENSE",
+      "notice_file": "vendor/bqr/THIRD_PARTY_NOTICES",
+      "inventory": "vendor/third-party.sha256"
+    },
+    "barcode-detector": {
+      "name": "barcode-detector",
+      "url": "https://github.com/jacksierkstra/barcode-detector",
+      "version": "0.2.2",
+      "tag": "v0.2.2",
+      "commit": "70a5622dada97dc0a12cf4ae26ed8d8891e35762",
+      "pin_status": "pinned to tag v0.2.2; vendored copy is a trimmed QR-only core with local changes to root.blood/runs.blood/package.blood described below.",
+      "license": "MIT",
+      "license_file": "vendor/barcode/LICENSE",
+      "inventory": "vendor/third-party.sha256"
+    }
+  },
+  "upstream_filters": {
+    "test_excludes": ["*_tests.blood", "*_test.blood"],
+    "ui_excluded_dirs": [
+      "android",
+      "app",
+      "authority",
+      "desktop",
+      "doc",
+      "examples",
+      "handoff",
+      "render_plan",
+      "terminal",
+      "tokens",
+      "web"
+    ],
+    "note": "The ui exclusions are separate packages vendored as their own vendor/patched directories (ui-app, ui.authority, ui.doc, ui.handoff, ui.render_plan, ui.tokens) or not consumed (android, desktop, examples, terminal, web). Tests are not vendored."
+  },
+  "refresh": {
+    "script": "scripts/refresh-vendor.sh",
+    "check_command": "./scripts/refresh-vendor.sh --check",
+    "refresh_command": "./scripts/refresh-vendor.sh --source /path/to/blood-v0.0.28",
+    "patch_layout": "vendor/patches/blood-<vendor-dir>/*.patch for first-party packages, applied in lexical order with patch -p1 from the clean upstream package root.",
+    "third_party_inventory": "vendor/third-party.sha256"
+  },
+  "packages": [
+    {
+      "name": "ui",
+      "namespace": "ui",
+      "vendor_path": "vendor/patched/ui",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui",
+        "tag": "v0.0.28",
+        "commit": "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "patched",
+      "patches": [
+        "vendor/patches/blood-ui/01-package-manifest.patch",
+        "vendor/patches/blood-ui/02-linux-window-operations.patch"
+      ],
+      "local_purpose": "Retained native UI toolkit, based on Blood v0.0.28 and patched for Blood Donor. Manifest patch updates abi/color/gpu/motion to .Blood deps, removes test_deps (tests not vendored), and converts the FFI link list to the 0.0.30 links form. Linux patch adds CSD detection and begin_move/minimize/set_maximized/is_maximized across Wayland and X11 plus pointer press serial / decoration configure tracking.",
+      "used_by": [
+        "package.blood (dependency ui, allow_ffi)",
+        "main.blood (ui.WindowHost, ui.Cmds, ui.View, ui.Size, ui.FACE_USER)",
+        "ui_app.blood (ui.FieldChange, ui.ImageId, ui.TextField, ui.field_single_line, ui.Cmds, ui.Window, ui.WindowHost)",
+        "ui_draw.blood (ui.View, ui.Style, ui.Box, ui.Font, ui.Color, ui.Insets, ui.ImageId, ui.Size, ui.FieldSpec, ui.canvas, ui.kit, ui.engine constants, input types)",
+        "ui_tests.blood (ui.View, ui.Cmds, ui.Scene, ui.FakeShell, ui.OutlineText, ui.Input, ui.KeyIn, ui.Mods, field types, ui.key, ui.Rect)",
+        "refreshjob_tests.blood (ui.Cmds, ui.Scene, ui.FakeShell, ui.OutlineText)",
+        "vendor/patched/ui-app (workspace package dependency)"
+      ],
+      "package_deps": [
+        "abi (source .Blood, fetched from toolchain 0.0.30)",
+        "color (source .Blood, fetched from toolchain 0.0.30)",
+        "gpu (source .Blood, fetched from toolchain 0.0.30)",
+        "motion (source .Blood, fetched from toolchain 0.0.30)",
+        "ui.authority",
+        "ui.doc",
+        "ui.handoff",
+        "ui.render_plan",
+        "ui.tokens"
+      ]
+    },
+    {
+      "name": "ui.app",
+      "namespace": "ui.app",
+      "vendor_path": "vendor/patched/ui-app",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/app",
+        "tag": "v0.0.28",
+        "commit": "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Desktop pull-yield application runner used by the app's main window loop.",
+      "used_by": [
+        "package.blood (dependency ui.app, allow_ffi)",
+        "main.blood (ui.app.WindowSpec, Shell, Main, MAIN, Runner, QuitPolicy)"
+      ],
+      "package_deps": ["ui", "ui.tokens"]
+    },
+    {
+      "name": "ui.authority",
+      "namespace": "ui.authority",
+      "vendor_path": "vendor/patched/ui.authority",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/authority",
+        "tag": "v0.0.28",
+        "commit": "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Synchronous lifetimes and route/request admission used by the ui package.",
+      "used_by": ["vendor/patched/ui (package dependency; ui.authority namespace used in 14 files incl. authority.blood, editor.blood, field/layout.blood, ios/surface.blood, reserve.blood, routing/*.blood)"],
+      "package_deps": []
+    },
+    {
+      "name": "ui.doc",
+      "namespace": "ui.doc",
+      "vendor_path": "vendor/patched/ui.doc",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/doc",
+        "tag": "v0.0.28",
+        "commit": "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Committed UTF-8 document and editor history kernel used by ui.",
+      "used_by": ["vendor/patched/ui (package dependency; ui.doc namespace used in 8 files incl. editor.blood, field/field.blood, field/input.blood, field/layout.blood, ios/surface.blood, routing/ephemera.blood)"],
+      "package_deps": []
+    },
+    {
+      "name": "ui.handoff",
+      "namespace": "ui.handoff",
+      "vendor_path": "vendor/patched/ui.handoff",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/handoff",
+        "tag": "v0.0.28",
+        "commit": "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Versioned state records and resident motion samples used by ui.",
+      "used_by": ["vendor/patched/ui (package dependency; ui.handoff namespace used in motion/morph.blood and motion/style.blood)"],
+      "package_deps": []
+    },
+    {
+      "name": "ui.render_plan",
+      "namespace": "ui.render_plan",
+      "vendor_path": "vendor/patched/ui.render_plan",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/render_plan",
+        "tag": "v0.0.28",
+        "commit": "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "patched",
+      "patches": ["vendor/patches/blood-ui.render_plan/01-package-deps.patch"],
+      "local_purpose": "Ordered render dependencies and external texture leases used by ui; local patch marks gpu dependency as source .Blood for the 0.0.30 toolchain.",
+      "used_by": ["vendor/patched/ui (package dependency; ui.render_plan namespace used in gpu/render_queue.blood)"],
+      "package_deps": ["gpu (source .Blood, fetched from toolchain 0.0.30)"]
+    },
+    {
+      "name": "ui.tokens",
+      "namespace": "ui.tokens",
+      "vendor_path": "vendor/patched/ui.tokens",
+      "kind": "blood-first-party",
+      "source": {
+        "repo": "blood",
+        "path": "pkg/ui/tokens",
+        "tag": "v0.0.28",
+        "commit": "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      },
+      "license": "MIT",
+      "license_file": "vendor/BLOOD-LICENSE.txt",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_purpose": "Zero-FFI shared UI themes, keys, cells and text metrics used by ui, ui.app and app drawing.",
+      "used_by": [
+        "package.blood (dependency ui.tokens, allow_ffi)",
+        "ui_draw.blood (ui.tokens.fit, ui.tokens.Cut)",
+        "vendor/patched/ui (package dependency; ui.tokens namespace used in 38 files incl. field/offsets.blood, gpu/encode.blood, gpu/paint_text.blood, inspect/layout_lint.blood, interaction.blood, ios/surface.blood, kit/* and style code)",
+        "vendor/patched/ui-app (package dependency)"
+      ],
+      "package_deps": []
+    },
+    {
+      "name": "bloodpdf",
+      "namespace": "bloodpdf",
+      "vendor_path": "vendor/bloodpdf",
+      "kind": "third-party",
+      "source": {
+        "repo": "bloodpdf",
+        "path": "core/src",
+        "version": "1.4.0",
+        "release_tag": "v1.4.0",
+        "release_commit": "54f6b906100e6d8375def63881f69915ddabc8d8",
+        "observed_snapshot_commit": "62e4d33bdee998db4aa7c9be4c061691b8886377",
+        "pin_status": "vendored snapshot matched local checkout HEAD 62e4d33 (post-v1.4.0; package version remains 1.4.0); upstream tag/commit should be explicitly pinned on next update"
+      },
+      "license": "MIT",
+      "license_file": "vendor/bloodpdf/LICENSE",
+      "inventory": "vendor/third-party.sha256",
+      "patch_status": "patched",
+      "local_changes": [
+        "src/css.blood: local compatibility patch removes an unnecessary .to_owned() on a layer map view",
+        "src/layout.blood: local compatibility patch removes .to_owned() on image cache results in peek_img_natural_size_pt and resolve_image_source",
+        "tests (*_test.blood in upstream core/src) omitted; package.blood and LICENSE copied from upstream"
+      ],
+      "local_purpose": "Pure-Blood HTML/CSS/SVG-to-PDF engine used by kitpdf.blood to render printable PDF cover/export documents.",
+      "used_by": ["kitpdf.blood (bloodpdf.RenderOptions, FontInput, FontStyle, PdfAttachment, AfRelationship, render_html_to_pdf)"],
+      "package_deps": []
+    },
+    {
+      "name": "bqr",
+      "namespace": "bqr",
+      "vendor_path": "vendor/bqr",
+      "kind": "third-party",
+      "source": {
+        "repo": "bqr",
+        "path": "bqr",
+        "tag": "v0.2.1",
+        "commit": "1480a81e82a73302624254aa6a64207eba585baa",
+        "version": "0.2.1"
+      },
+      "license": "MIT",
+      "license_file": "vendor/bqr/LICENSE",
+      "notice_files": ["vendor/bqr/THIRD_PARTY_NOTICES"],
+      "inventory": "vendor/third-party.sha256",
+      "patch_status": "unpatched",
+      "patches": [],
+      "local_changes": [
+        "source files match upstream bqr/ at v0.2.1; test files and bqr/ported test fixtures omitted",
+        "LICENSE and THIRD_PARTY_NOTICES copied from upstream repository root"
+      ],
+      "local_purpose": "Pure-Blood QR encoder used by kitpdf tests to generate QR fixtures for PDF label/export coverage.",
+      "used_by": ["kitpdf_tests.blood (bqr.encode, bqr.Options)"],
+      "package_deps": []
+    },
+    {
+      "name": "barcode",
+      "namespace": "barcode",
+      "vendor_path": "vendor/barcode",
+      "kind": "third-party",
+      "source": {
+        "repo": "barcode-detector",
+        "path": "src",
+        "tag": "v0.2.2",
+        "commit": "70a5622dada97dc0a12cf4ae26ed8d8891e35762",
+        "version": "0.2.2"
+      },
+      "license": "MIT",
+      "license_file": "vendor/barcode/LICENSE",
+      "inventory": "vendor/third-party.sha256",
+      "patch_status": "patched",
+      "local_changes": [
+        "src/root.blood: trimmed to the QR-only core (pub QR constant; Found fields public; detect only calls find_qr; removed linear/DataMatrix/FFI export helpers)",
+        "src/runs.blood: extracted Runs struct and Runs.fill/add helpers from upstream src/linear.blood for the QR scanline path",
+        "package.blood: trimmed local manifest (name/version/caps only; removed upstream toolchain and ffi bd_* declarations)",
+        "upstream tests, AGENTS.md/CLAUDE.md, linear.blood, datamatrix.blood omitted; src/grid.blood, image.blood, qr.blood, rs.blood, util.blood match v0.2.2"
+      ],
+      "local_purpose": "Trimmed pure-Blood QR detector used by kitpdf.blood to decode and verify QR labels in exported PDFs/tests.",
+      "used_by": ["kitpdf.blood (barcode.binarize, barcode.detect, barcode.QR)"],
+      "package_deps": []
+    }
+  ]
+}

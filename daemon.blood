@@ -55,7 +55,7 @@ pub fn status_path(dir: str) -> str {
 
 pub fn load_status(dir: str) -> DaemonStatus needs { std.sys.Fs } {
     let empty = DaemonStatus {}
-    let text = std.sys.Fs.read_text(status_path(dir)) catch { _ => return empty }
+    let .Some(text) = donor.util.read_text_opt(status_path(dir)) else { return empty }
     let st = std.json.decode<DaemonStatus>(text) ?? return empty
     if st.version != STATUS_VERSION {
         return empty
@@ -65,9 +65,10 @@ pub fn load_status(dir: str) -> DaemonStatus needs { std.sys.Fs } {
 
 /// Saves status atomically; failures return false so callers can keep running.
 pub fn save_status(dir: str, st: DaemonStatus) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(dir) catch { _ => return false }
-    std.sys.Fs.write_atomic(status_path(dir), std.json.encode(st)) catch { _ => return false }
-    true
+    if !donor.util.make_dir_all_quiet(dir) {
+        return false
+    }
+    donor.util.write_atomic_quiet(status_path(dir), std.json.encode(st))
 }
 
 pub fn load_runtime(dir: str) -> DaemonRuntime needs { std.sys.Fs } {
@@ -82,23 +83,23 @@ pub fn pid_alive(pid: u32) -> bool needs { std.sys.Process } {
     if pid == 0 {
         return false
     }
-    try {
-        std.sys.Process.kill(pid.to_u64(), 0)?
-        true
-    } catch {
-        _ => false
-    }
+    let killed: Option<()> = try std.sys.Process.kill(pid.to_u64(), 0)
+    killed.is_some()
 }
 
 /// Acquires the singleton daemon lock (`<dir>/.daemon.lock`) without waiting. The lock is held
 /// for the daemon's whole lifetime and released automatically by the kernel if it crashes.
 pub fn try_acquire_daemon_lock(dir: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(dir) catch { _ => return .None }
-    std.sys.Fs.try_lock_path(std.path.join(dir, "daemon"), .Exclusive) catch { _ => return .None }
+    if !donor.util.make_dir_all_quiet(dir) {
+        return .None
+    }
+    std.sys.Fs.try_lock_path(std.path.join(dir, "daemon"), .Exclusive) catch {
+        std.sys.IoError { .. } => .None,
+    }
 }
 
 fn local_offset(now_ns: i64) -> i64 needs { std.sys.Clock } {
-    std.sys.Clock.zone_offset(std.time.Timestamp { ns: now_ns }) catch { _ => 0 }
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: now_ns }) ?? 0
 }
 
 fn sync_poll_ns(cfg: donor.model.MachineConfig) -> i64 {
@@ -114,7 +115,7 @@ fn sync_pull_ns(cfg: donor.model.MachineConfig) -> i64 {
 }
 
 fn next_sync_at(cfg: donor.model.MachineConfig, st: DaemonStatus, last_sync_at: i64, now_ns: i64) -> i64 {
-    if cfg.schedule.sync.frequency == .Manual || cfg.sync.enabled.len() == 0 {
+    if cfg.schedule.sync.frequency == .Manual || !donor.model.has_sync_paths(cfg) {
         return 0
     }
     let pending = st.sync_pending_since > 0 && !st.sync_pending_fingerprint.is_empty()
@@ -170,7 +171,7 @@ pub fn tick(
     }
 
     // ── sync schedule ────────────────────────────────────────────────────────
-    let sync_on = cfg.schedule.sync.frequency != .Manual && cfg.sync.enabled.len() > 0
+    let sync_on = cfg.schedule.sync.frequency != .Manual && donor.model.has_sync_paths(cfg)
     if sync_on {
         donor.watcher.ensure(mut rt.watcher, cfg, dir)
         let watched = rt.watcher.active
@@ -333,7 +334,7 @@ pub fn run_forever(dir: str) -> u8 needs {
         }
     }
     defer {
-        std.sys.Signals.close(move watcher) catch { _ => {} }
+        std.sys.Signals.close(move watcher) ?? ()
     }
 
     let rt = load_runtime(dir)
@@ -343,13 +344,14 @@ pub fn run_forever(dir: str) -> u8 needs {
     rt.status.pid = std.sys.Process.pid()
     rt.status.started_at = start_now
     rt.status.updated_at = start_now
-    let _ = save_status(dir, rt.status.clone())
+    let _ = save_status(dir, rt.status)
     std.sys.Stdio.eprintln("donor: daemon started (pid ${rt.status.pid}) in $dir")
 
     let cfg_opt: Option<donor.model.MachineConfig> = .None
     let ident_opt: Option<donor.model.Identity> = .None
     let next_reload: i64 = 0
     let last_save: i64 = 0
+    let last_watch_notice = ""
     let stop = false
 
     while !stop {
@@ -357,7 +359,8 @@ pub fn run_forever(dir: str) -> u8 needs {
         if now >= next_reload || cfg_opt is .None {
             next_reload = now + 2_000_000_000i64
             if donor.config.try_load(dir) is .Some(cfg) {
-                let loaded_ident: donor.model.Identity = donor.identity.load(dir) catch { _ => donor.model.Identity {} }
+                let loaded_opt: Option<donor.model.Identity> = try donor.identity.load(dir)
+                let loaded_ident = loaded_opt ?? donor.model.Identity {}
                 if !loaded_ident.machine_id.is_empty() {
                     cfg_opt = .Some(cfg)
                     ident_opt = .Some(loaded_ident)
@@ -371,16 +374,21 @@ pub fn run_forever(dir: str) -> u8 needs {
             if did {
                 last_save = 0
             }
+            if !rt.watcher.active && rt.watcher.resource_limited && rt.watcher.unavailable_reason != last_watch_notice {
+                last_watch_notice = rt.watcher.unavailable_reason.clone()
+                std.sys.Stdio.eprintln("donor: ${last_watch_notice}; falling back to metadata polling")
+            } else if rt.watcher.active && !last_watch_notice.is_empty() {
+                last_watch_notice = ""
+            }
         }
         if last_save == 0 || now - last_save >= 10_000_000_000i64 {
             rt.status.updated_at = now
-            let _ = save_status(dir, rt.status.clone())
+            let _ = save_status(dir, rt.status)
             last_save = now
         }
         let slice_ns: u64 = if rt.watcher.active { 250_000_000u64 } else { 1_000_000_000u64 }
-        let sig: Option<std.sys.Signal> = std.sys.Signals.wait(watcher, std.Option.Some(slice_ns)) catch {
-            _ => std.Option.None
-        }
+        let sig_opt: Option<Option<std.sys.Signal>> = try std.sys.Signals.wait(watcher, std.Option.Some(slice_ns))
+        let sig: Option<std.sys.Signal> = sig_opt ?? std.Option.None
         match sig {
             .Some(.Term) | .Some(.Int) => {
                 stop = true
@@ -399,7 +407,7 @@ pub fn run_forever(dir: str) -> u8 needs {
     rt.status.watcher_active = false
     rt.status.watch_dirs = 0
     rt.status.updated_at = end_now
-    let _ = save_status(dir, rt.status.clone())
+    let _ = save_status(dir, rt.status)
     std.sys.Stdio.eprintln("donor: daemon stopped")
     0u8
 }

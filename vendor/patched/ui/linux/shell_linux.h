@@ -136,7 +136,8 @@ typedef struct LinuxShell {
     struct xdg_wm_base   *xdg_base;
     struct zxdg_decoration_manager_v1 *deco_mgr;
     struct zxdg_toplevel_decoration_v1 *deco;
-    bool                  server_decorated;
+    bool                  deco_configured;
+    bool                  server_decorated; // the compositor is decorating the window
     struct wl_seat       *wl_seat;
     uint32_t              wl_seat_ver;
     struct wl_keyboard   *wl_kbd;
@@ -181,7 +182,8 @@ typedef struct LinuxShell {
     int32_t               pending_w, pending_h;
     bool                  pending_full;
     bool                  acked_full; // the last acked configure was fullscreen
-    bool                  maximized; // the last acked configure was maximized
+    bool                  maximized; // requested or last acked maximized state
+    bool                  acked_maximized; // the last acked configure was maximized
     bool                  pending_maximized;
     double                ptr_x, ptr_y;
     bool                  axis_fine;
@@ -347,7 +349,6 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_clear_remap_backoff(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_window_begin_move(LinuxShell *s);
-UI_LINUX_INTERNAL uint64_t wayland_window_begin_resize(LinuxShell *s, uint32_t edge);
 UI_LINUX_INTERNAL uint64_t wayland_window_minimize(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t wayland_window_set_maximized(LinuxShell *s, bool on);
 UI_LINUX_INTERNAL uint64_t wayland_window_is_maximized(const LinuxShell *s);
@@ -371,7 +372,6 @@ UI_LINUX_INTERNAL void     x11_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_window_begin_move(LinuxShell *s);
-UI_LINUX_INTERNAL uint64_t x11_window_begin_resize(LinuxShell *s, uint32_t edge);
 UI_LINUX_INTERNAL uint64_t x11_window_minimize(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_window_set_maximized(LinuxShell *s, bool on);
 UI_LINUX_INTERNAL uint64_t x11_window_is_maximized(LinuxShell *s);

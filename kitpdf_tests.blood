@@ -50,8 +50,8 @@ test "recovery kit renders to PDF and parses back from its embedded payload" {
 test "recovery kit HTML escapes values and includes every secret field" {
     let kit = sample_kit()
     let html = donor.kitpdf.to_html(kit)
-    assert html.contains("Recovery Kit")
-    assert html.contains("m_abc123")
+    std.test.assert_contains("kit title", html, "Recovery Kit")
+    std.test.assert_contains("machine id", html, "m_abc123")
     assert html.contains("00112233445566778899aabbccddeeff")
     assert html.contains("deadbeef")
     assert html.contains("cafebabe")

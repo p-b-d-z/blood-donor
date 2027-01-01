@@ -3,12 +3,7 @@ namespace donor.icons
 
 /// Ink colors used by the UI (hex strings for SVG).
 pub const INK: str = "#E7E9F0"
-pub const MUTED: str = "#8C93A8"
 pub const RED: str = "#E5484D"
-pub const GREEN: str = "#46A758"
-pub const AMBER: str = "#F5A524"
-pub const BLUE: str = "#6EA8FE"
-pub const DARK: str = "#1B1D24"
 
 /// Native hover-wiggle frames, in degrees around the 12,12 icon centre. Index 6 is upright.
 pub const WIGGLE_FRAMES: u64 = 13u64
@@ -31,7 +26,8 @@ pub fn svg_doc_turned(row: str, ink: str, deg: i64) -> str {
 /// Rasterizes an icon row to `px` by `px` straight RGBA8 pixels. Empty on render failure.
 pub fn rasterize(row: str, ink: str, px: u64) -> Vec<u8> {
     let doc = svg_doc(row, ink)
-    let surf = svg.render(doc, px, px) catch { _ => return [] }
+    let surf_opt: Option<svg.Surface> = try svg.render(doc, px, px)
+    let .Some(surf) = surf_opt else { return [] }
     let pixels = surf.pixels
     pixels
 }
@@ -39,7 +35,8 @@ pub fn rasterize(row: str, ink: str, px: u64) -> Vec<u8> {
 /// Rasterizes the icon turned by `deg` degrees (one native wiggle frame).
 pub fn rasterize_turned(row: str, ink: str, px: u64, deg: i64) -> Vec<u8> {
     let doc = svg_doc_turned(row, ink, deg)
-    let surf = svg.render(doc, px, px) catch { _ => return [] }
+    let surf_opt: Option<svg.Surface> = try svg.render(doc, px, px)
+    let .Some(surf) = surf_opt else { return [] }
     let pixels = surf.pixels
     pixels
 }
@@ -57,27 +54,4 @@ pub fn frame_index(angle: f32) -> u64 {
         }
     }
     best
-}
-
-/// Encodes an icon as PNG (for docs and tests).
-pub fn png(row: str, ink: str, px: u64) -> Vec<u8> {
-    let pixels = rasterize(row, ink, px)
-    if pixels.len() != px * px * 4 {
-        return []
-    }
-    let img = image.Image { w: px.to_u32(), h: px.to_u32(), pixels }
-    image.png_encode(img) ?? []
-}
-
-/// Count of pixels with any opacity, for tests.
-pub fn lit_pixels(pixels: [u8]) -> u64 {
-    let n: u64 = 0
-    let i: u64 = 0
-    while i + 3 < pixels.len() {
-        if pixels[i + 3] > 0 {
-            n += 1
-        }
-        i += 4
-    }
-    n
 }

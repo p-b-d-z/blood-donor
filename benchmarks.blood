@@ -3,6 +3,7 @@
 namespace donor.bench
 
 /// Compressible structured text data (repeated words, numbers, line breaks).
+// Reason: deterministic benchmark fixture arithmetic wraps intentionally.
 @overflow(wrap)
 pub fn text_data(n: u64, seed: u64) -> Vec<u8> {
     let words: [str; 12] = ["backup ", "sync ", "manifest ", "chunk ", "restore ", "snapshot ", "file ", "block ", "local ", "remote ", "cursor ", "header "]
@@ -28,6 +29,7 @@ pub fn text_data(n: u64, seed: u64) -> Vec<u8> {
 }
 
 /// Incompressible pseudo-random bytes.
+// Reason: deterministic benchmark fixture arithmetic wraps intentionally.
 @overflow(wrap)
 pub fn binary_data(n: u64, seed: u64) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(n)
@@ -40,6 +42,7 @@ pub fn binary_data(n: u64, seed: u64) -> Vec<u8> {
 }
 
 /// A home-directory-like mix: alternating 64 KiB text and binary blocks.
+// Reason: deterministic benchmark fixture arithmetic wraps intentionally.
 @overflow(wrap)
 pub fn mixed_data(n: u64, seed: u64) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(n)
@@ -182,7 +185,8 @@ pub fn bench_chunk_decode_zstd_1m(mut b: std.perf.Bencher) -> u64 {
     b.set_bytes_per_iter(data.len())
     let sink: u64 = 0
     while b.step() {
-        let raw = donor.chunker.decode_chunk(stored, h) catch { _ => return sink }
+        let raw_opt: Option<Vec<u8>> = try donor.chunker.decode_chunk(stored, h)
+        let .Some(raw) = raw_opt else { return sink }
         sink = sink.wrapping_add(raw.len())
     }
     sink

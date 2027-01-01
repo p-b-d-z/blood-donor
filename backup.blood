@@ -42,7 +42,7 @@ priv fn queue_snapshot_entry(
     pending.push(move e)
     if pending.len() >= SNAPSHOT_SEGMENT_ENTRIES {
         let batch = std.mem.take(mut pending)
-        let seg = donor.manifest.put_snapshot_segment("", machine_id.clone(), batch)?
+        let seg = donor.manifest.put_snapshot_segment("", machine_id, batch)?
         segments.push(seg)
     }
 }
@@ -149,7 +149,6 @@ pub fn run_backup_with_progress(
     let pending_entries: Vec<donor.model.Entry> = Vec.with_capacity(SNAPSHOT_SEGMENT_ENTRIES)
     let segments: Vec<donor.model.SnapshotSegment> = []
     let new_cache: Vec<donor.state.CachedFile> = Vec.with_capacity(scan.files.len())
-    let spans: Vec<donor.chunker.Span> = []
     let stored: Vec<u8> = []
     let empty_hash = donor.chunker.hash_hex(b"")
 
@@ -162,7 +161,7 @@ pub fn run_backup_with_progress(
         }
         match f.kind {
             .Dir => {
-                queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id.clone(), move donor.model.Entry {
+                queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id, move donor.model.Entry {
                     root: f.root.clone()
                     path: f.path.clone()
                     kind: .Dir
@@ -173,7 +172,7 @@ pub fn run_backup_with_progress(
                 report.dirs += 1
             }
             .Symlink => {
-                queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id.clone(), move donor.model.Entry {
+                queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id, move donor.model.Entry {
                     root: f.root.clone()
                     path: f.path.clone()
                     kind: .Symlink
@@ -187,7 +186,7 @@ pub fn run_backup_with_progress(
             .File => {
                 // Empty files need neither a read nor a chunk.
                 if f.size == 0 {
-                    queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id.clone(), move donor.model.Entry {
+                    queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id, move donor.model.Entry {
                         root: f.root.clone()
                         path: f.path.clone()
                         kind: .File
@@ -201,6 +200,7 @@ pub fn run_backup_with_progress(
                         path: f.path.clone()
                         size: 0
                         mtime_ns: f.mtime_ns
+                        mode: donor.model.effective_mode(f.mode)
                         hash: empty_hash.clone()
                     })
                     report.files += 1
@@ -209,10 +209,10 @@ pub fn run_backup_with_progress(
                     continue
                 }
                 // Unchanged since the last backup? Reuse its chunk list without reading the file.
-                if cache_index.lookup("${f.root}/${f.path}") is .Some(ci) {
+                if cache_index.lookup(donor.scan.key_of(f)) is .Some(ci) {
                     let c = st.files[ci]
                     if c.size == f.size && c.mtime_ns == f.mtime_ns && !c.hash.is_empty() {
-                        queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id.clone(), move donor.model.Entry {
+                        queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id, move donor.model.Entry {
                             root: f.root.clone()
                             path: f.path.clone()
                             kind: .File
@@ -227,6 +227,7 @@ pub fn run_backup_with_progress(
                             path: f.path.clone()
                             size: c.size
                             mtime_ns: f.mtime_ns
+                            mode: donor.model.effective_mode(f.mode)
                             hash: c.hash.clone()
                             chunks: c.chunks.clone()
                         })
@@ -309,7 +310,7 @@ pub fn run_backup_with_progress(
                 files_done += 1
                 progress_processed(progress, processed_bytes, files_done)
                 let fhash = donor.chunker.file_hash_from_chunks(refs)
-                queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id.clone(), move donor.model.Entry {
+                queue_snapshot_entry(mut pending_entries, mut segments, cfg.machine_id, move donor.model.Entry {
                     root: f.root.clone()
                     path: f.path.clone()
                     kind: .File
@@ -324,6 +325,7 @@ pub fn run_backup_with_progress(
                     path: f.path.clone()
                     size: file_bytes
                     mtime_ns: f.mtime_ns
+                    mode: donor.model.effective_mode(f.mode)
                     hash: fhash.clone()
                     chunks: refs.clone()
                 })
@@ -335,7 +337,7 @@ pub fn run_backup_with_progress(
     }
     if pending_entries.len() > 0u64 {
         let tail = std.mem.take(mut pending_entries)
-        let seg = donor.manifest.put_snapshot_segment("", cfg.machine_id.clone(), tail)?
+        let seg = donor.manifest.put_snapshot_segment("", cfg.machine_id, tail)?
         segments.push(seg)
     }
     progress_wait_if_paused(progress)
@@ -396,7 +398,7 @@ pub fn run_backup_with_progress(
     let next_seq = if body.seq > st.seq { body.seq } else { st.seq }
     body.seq = next_seq + 1
     body.updated_at = now
-    donor.manifest.record_snapshot(mut body, info.clone())
+    donor.manifest.record_snapshot(mut body, info)
     let signed = donor.manifest.sign_manifest(ident, move body)?
     donor.manifest.put_manifest("", signed)?
     donor.manifest.save_local_manifest(dir, signed)
@@ -412,33 +414,6 @@ pub fn run_backup_with_progress(
     report
 }
 
-/// Runs a full backup. Reads state through `dir`, uploads through the provided `BlobStore`.
-pub fn run_backup(
-    dir: str,
-    cfg: donor.model.MachineConfig,
-    ident: donor.model.Identity,
-    reason: str,
-) -> BackupReport needs { donor.store.BlobStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { donor.store.StoreError, donor.identity.IdentityError } {
-    let progress = std.sync.Shared.new<BackupProgress>(BackupProgress {})
-    defer std.sync.Shared.release(move progress)
-    run_backup_with_progress(dir, cfg, ident, reason, progress)?
-}
-
-/// Raw bytes in the configured local data that are new or changed since the last backup's scan
-/// cache (what a backup run would still have to read and account for). Never-backed-up files
-/// count in full.
-pub fn pending_bytes(cfg: donor.model.MachineConfig, dir: str) -> u64 needs { std.sys.Fs } {
-    let scan = donor.scan.scan(cfg, dir, 0)
-    pending_bytes_for_scan(cfg, dir, scan.files.view_of())
-}
-
-/// `pending_bytes` using an already-computed scan (lets the UI share one tree walk between
-/// the Backup totals and the Sync suggestion list).
-pub fn pending_bytes_for_scan(cfg: donor.model.MachineConfig, dir: str, files: [donor.scan.ScannedFile]) -> u64 needs { std.sys.Fs } {
-    let st = donor.state.load(dir, cfg.machine_id)
-    pending_bytes_for_state(st, files)
-}
-
 /// `pending_bytes` with an already-loaded state and scan, for callers that need both anyway.
 pub fn pending_bytes_for_state(st: donor.state.MachineState, files: [donor.scan.ScannedFile]) -> u64 {
     let cache_index = donor.state.file_index_map(st)
@@ -448,7 +423,7 @@ pub fn pending_bytes_for_state(st: donor.state.MachineState, files: [donor.scan.
             continue
         }
         let unchanged = false
-        if cache_index.lookup("${f.root}/${f.path}") is .Some(ci) {
+        if cache_index.lookup(donor.scan.key_of(f)) is .Some(ci) {
             let c = st.files[ci]
             if c.size == f.size && c.mtime_ns == f.mtime_ns && !c.hash.is_empty() {
                 unchanged = true

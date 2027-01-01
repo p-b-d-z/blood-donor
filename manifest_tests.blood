@@ -66,9 +66,9 @@ test "manifest signed with an older schema still verifies" {
         }
         let sig = donor.identity.sign(ident, std.json.encode(old_body))?
         let signed = OldSignedManifest { body: old_body, signature: sig }
-        write_doc(std.path.join(bucket.clone(), donor.manifest.manifest_key("", ident.machine_id.clone())), std.json.encode(signed))?
+        write_doc(std.path.join(bucket.clone(), donor.manifest.manifest_key("", ident.machine_id)), std.json.encode(signed))?
         provide { donor.store.Dir(bucket.clone()) } {
-            let loaded = donor.manifest.get_manifest("", ident.machine_id.clone())?
+            let loaded = donor.manifest.get_manifest("", ident.machine_id)?
             assert donor.manifest.manifest_signature_ok(loaded)
             assert donor.manifest.manifest_trusted(loaded, ident.machine_id, ident.ed25519_pub, [])
             assert loaded.body.sync.len() == 1u64 && loaded.body.sync[0u64].path == "doc.txt"
@@ -78,7 +78,7 @@ test "manifest signed with an older schema still verifies" {
             assert !donor.manifest.manifest_signature_ok(bad)
             // Re-saving a loaded manifest must not persist the cached raw body.
             donor.manifest.put_manifest("", loaded)?
-            let raw = std.sys.Fs.read_text(std.path.join(bucket.clone(), donor.manifest.manifest_key("", ident.machine_id.clone())))?
+            let raw = std.sys.Fs.read_text(std.path.join(bucket.clone(), donor.manifest.manifest_key("", ident.machine_id)))?
             assert !raw.contains("raw_body")
         }
     }

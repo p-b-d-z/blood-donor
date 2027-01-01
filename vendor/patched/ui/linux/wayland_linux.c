@@ -1075,9 +1075,12 @@ static uint32_t wayland_points(const LinuxShell *s, uint32_t size) {
 static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     LinuxShell *s = d;
     xdg_surface_ack_configure(xs, ser);
-    // Only a change is news: a configure sent before a fullscreen request repeats the old state.
+    // Only a change is news: a configure sent before a fullscreen or maximize request repeats
+    // the old state.
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
-    s->maximized = s->pending_maximized;
+    if (s->acked_maximized != s->pending_maximized) {
+        s->maximized = s->acked_maximized = s->pending_maximized;
+    }
     s->configured = true;
     if (s->pending_w > 0 && s->pending_h > 0) {
         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
@@ -1202,10 +1205,13 @@ static const struct zwp_text_input_v3_listener ti_l = {
 };
 #endif
 
+// The compositor may choose server-side decorations or refuse them; the app draws its own
+// titlebar only when no server frame is provided.
 static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) {
     (void)deco;
     LinuxShell *s = d;
     s->server_decorated = (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    s->deco_configured = true;
 }
 static const struct zxdg_toplevel_decoration_v1_listener deco_l = { .configure = deco_configure };
 
@@ -1417,8 +1423,9 @@ static void destroy_toplevel(LinuxShell *s) {
     s->pending_full = false;
     s->acked_full = false;
     s->pending_maximized = false;
-    s->maximized = false;
+    s->acked_maximized = false;
     s->ptr_press_serial_valid = false;
+    s->deco_configured = false;
     s->server_decorated = false;
 }
 
@@ -1434,11 +1441,14 @@ static bool create_toplevel(LinuxShell *s, const char *app_id) {
     xdg_toplevel_set_app_id(s->xdg_top, app_id);
     toplevel_min_size(s);
     if (s->fullscreen) xdg_toplevel_set_fullscreen(s->xdg_top, NULL);
+    if (s->maximized) xdg_toplevel_set_maximized(s->xdg_top);
     if (s->deco_mgr) {
         s->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(s->deco_mgr, s->xdg_top);
         if (s->deco) {
             zxdg_toplevel_decoration_v1_add_listener(s->deco, &deco_l, s);
-            uint32_t mode = ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+            uint32_t mode = s->is_panel
+                ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+                : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
             zxdg_toplevel_decoration_v1_set_mode(s->deco, mode);
         }
     }
@@ -1540,7 +1550,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
 #endif
     apply_empty_input_region(s);
     wl_surface_commit(s->wl_surf);
-    for (int i = 0; i < 50 && !s->configured; i++) {
+    for (int i = 0; i < 50 && (!s->configured || (s->deco && !s->deco_configured)); i++) {
         if (wl_display_roundtrip(s->wl_dpy) < 0 || reg->closed) goto fail;
     }
     if (!s->configured) goto fail;
@@ -1565,6 +1575,7 @@ fail:
     s->w_pt = init_w;
     s->h_pt = init_h;
     s->fullscreen = false;
+    s->maximized = false;
     s->focused = false;
     s->rep_rate = init_rate;
     s->rep_delay_ms = init_delay;
@@ -1716,7 +1727,7 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
         }
         apply_empty_input_region(s);
         wl_surface_commit(s->wl_surf);
-        for (int i = 0; i < 50 && !s->configured; i++) {
+        for (int i = 0; i < 50 && (!s->configured || (s->deco && !s->deco_configured)); i++) {
             if (wl_display_roundtrip(s->wl_dpy) < 0 ||
                 !wl_clip_dispatch_src_pending(s) || s->dead) { shell_die(s); goto fail; }
             if (reg->manager && reg->closed) goto fail;
@@ -1765,25 +1776,6 @@ UI_LINUX_INTERNAL uint64_t wayland_window_begin_move(LinuxShell *s) {
     return 1;
 }
 
-UI_LINUX_INTERNAL uint64_t wayland_window_begin_resize(LinuxShell *s, uint32_t edge) {
-    if (!s || s->dead || !s->xdg_top || !s->wl_seat || !s->ptr_press_serial_valid) return 0;
-    uint32_t xedge = 0u;
-    switch (edge) {
-        case 1u: xedge = XDG_TOPLEVEL_RESIZE_EDGE_LEFT; break;
-        case 2u: xedge = XDG_TOPLEVEL_RESIZE_EDGE_RIGHT; break;
-        case 3u: xedge = XDG_TOPLEVEL_RESIZE_EDGE_TOP; break;
-        case 4u: xedge = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM; break;
-        case 5u: xedge = XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT; break;
-        case 6u: xedge = XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT; break;
-        case 7u: xedge = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT; break;
-        case 8u: xedge = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT; break;
-        default: return 0;
-    }
-    xdg_toplevel_resize(s->xdg_top, s->wl_seat, s->ptr_press_serial, xedge);
-    if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
-    return 1;
-}
-
 UI_LINUX_INTERNAL uint64_t wayland_window_minimize(LinuxShell *s) {
     if (!s || s->dead || !s->xdg_top) return 0;
     xdg_toplevel_set_minimized(s->xdg_top);
@@ -1792,10 +1784,11 @@ UI_LINUX_INTERNAL uint64_t wayland_window_minimize(LinuxShell *s) {
 }
 
 UI_LINUX_INTERNAL uint64_t wayland_window_set_maximized(LinuxShell *s, bool on) {
-    if (!s || s->dead || !s->xdg_top) return 0;
+    if (!s || s->dead) return 0;
+    s->maximized = on;
+    if (!s->xdg_top) return 1;
     if (on) xdg_toplevel_set_maximized(s->xdg_top);
     else xdg_toplevel_unset_maximized(s->xdg_top);
-    s->maximized = on;
     if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
     return 1;
 }

@@ -2061,14 +2061,6 @@ uint64_t blood_linux_window_begin_move(uint64_t host) {
     return 0;
 }
 
-uint64_t blood_linux_window_begin_resize(uint64_t host, uint32_t edge) {
-    BORROW_SHELL(s, host);
-    if (!s || s->dead) return 0;
-    if (s->kind == UI_SURFACE_WAYLAND) return wayland_window_begin_resize(s, edge);
-    if (s->kind == UI_SURFACE_XCB) return x11_window_begin_resize(s, edge);
-    return 0;
-}
-
 uint64_t blood_linux_window_minimize(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0;
@@ -2876,12 +2868,30 @@ uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
     return 0;
 }
 
-uint64_t blood_linux_window_has_csd(uint64_t host) { (void)host; return 0; }
-uint64_t blood_linux_window_begin_move(uint64_t host) { (void)host; errno = ENOSYS; return 0; }
-uint64_t blood_linux_window_begin_resize(uint64_t host, uint32_t edge) { (void)host; (void)edge; errno = ENOSYS; return 0; }
-uint64_t blood_linux_window_minimize(uint64_t host) { (void)host; errno = ENOSYS; return 0; }
-uint64_t blood_linux_window_set_maximized(uint64_t host, uint64_t maximized) { (void)host; (void)maximized; errno = ENOSYS; return 0; }
-uint64_t blood_linux_window_is_maximized(uint64_t host) { (void)host; errno = ENOSYS; return 0; }
+uint64_t blood_linux_window_has_csd(uint64_t host) {
+    (void)host;
+    return 0;
+}
+uint64_t blood_linux_window_begin_move(uint64_t host) {
+    (void)host;
+    errno = ENOSYS;
+    return 0;
+}
+uint64_t blood_linux_window_minimize(uint64_t host) {
+    (void)host;
+    errno = ENOSYS;
+    return 0;
+}
+uint64_t blood_linux_window_set_maximized(uint64_t host, uint64_t maximized) {
+    (void)host; (void)maximized;
+    errno = ENOSYS;
+    return 0;
+}
+uint64_t blood_linux_window_is_maximized(uint64_t host) {
+    (void)host;
+    errno = ENOSYS;
+    return 0;
+}
 
 uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
     (void)host; (void)face; (void)spec; (void)spec_len; (void)weight;

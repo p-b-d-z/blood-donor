@@ -19,7 +19,6 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 extern uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible);
 extern uint64_t blood_linux_window_has_csd(uint64_t host);
 extern uint64_t blood_linux_window_begin_move(uint64_t host);
-extern uint64_t blood_linux_window_begin_resize(uint64_t host, uint32_t edge);
 extern uint64_t blood_linux_window_minimize(uint64_t host);
 extern uint64_t blood_linux_window_set_maximized(uint64_t host, uint64_t maximized);
 extern uint64_t blood_linux_window_is_maximized(uint64_t host);
@@ -1056,11 +1055,6 @@ uint64_t donor_host_icons_has_csd(void) {
 
 uint64_t donor_host_icons_begin_move(void) {
     return g_icons.host ? blood_linux_window_begin_move(g_icons.host) : 0u;
-}
-
-uint64_t donor_host_icons_begin_resize(uint64_t edge) {
-    if (!g_icons.host || edge < 1u || edge > 8u) return 0u;
-    return blood_linux_window_begin_resize(g_icons.host, (uint32_t)edge);
 }
 
 uint64_t donor_host_icons_minimize(void) {

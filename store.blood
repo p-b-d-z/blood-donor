@@ -103,7 +103,7 @@ priv fn walk_dir(root: str, rel: str, prefix: str, mut out: Vec<ObjectInfo>) nee
         let full = std.path.join(root, child)
         let st = std.sys.Fs.stat(full)?
         match st.kind {
-            .Dir => walk_dir(root, child.clone(), prefix, mut out)?,
+            .Dir => walk_dir(root, child, prefix, mut out)?,
             .File => {
                 if child.starts_with(prefix) {
                     out.push(ObjectInfo { key: child.clone(), size: st.len })
@@ -192,19 +192,5 @@ pub layer Dir(root: str): BlobStore needs { std.sys.Fs } {
         std.sys.Fs.write_all(fd, bytes) catch { std.sys.IoError { .. } => fail .Io }
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch { std.sys.IoError { .. } => fail .Io }
         true
-    }
-}
-
-/// Records that a code path is intentionally unreachable in tests.
-pub fn store_error_label(e: StoreError) -> str {
-    match e {
-        .NotFound => "not found",
-        .Denied => "access denied",
-        .Network => "network error",
-        .Server => "server error",
-        .BadResponse => "bad response",
-        .Io => "I/O error",
-        .Config => "configuration error",
-        .Unsupported => "unsupported",
     }
 }

@@ -6,11 +6,11 @@ A Blood-native Linux app for backing up a home directory, syncing chosen folders
 between your machines, and restoring signed snapshots from any trusted machine — all through a
 bucket (S3-compatible, Cloudflare R2, AWS S3 IAM or assumed role), a local folder, or both.
 
-Built with [Blood](https://github.com/anomalyco/blood) 0.0.28. The desktop UI uses Blood's native
+Built with [Blood](https://github.com/anomalyco/blood) 0.0.30. The desktop UI uses Blood's native
 GPU UI (`pkg/ui`), [Blood Mono](https://bloodcode.dev/mono/) for all text, and 34 icon images rendered
 from the [Blood Icons](https://bloodcode.dev/icons/) set. The same engines power a headless CLI.
 
-> **Blood 0.0.28 is early pre-alpha.** Blood's `std.crypto`, BLAKE3 binding and TLS are labelled
+> **Blood 0.0.30 is early pre-alpha.** Blood's `std.crypto`, BLAKE3 binding and TLS are labelled
 > unaudited, and the `ml_kem` package is unaudited too. Don't rely on this as the only copy of
 > data you cannot lose yet. See [Security notes](#security-notes).
 
@@ -39,9 +39,14 @@ from the [Blood Icons](https://bloodcode.dev/icons/) set. The same engines power
   batched uploads. Defaults were chosen from benchmarks (see [docs/benchmarks.md](docs/benchmarks.md)).
 - **Signed manifests and snapshots** (Ed25519), a machine ID generated at first run, and pinned
   peer keys. Any machine with Remote Data access and a pinned key can restore any snapshot.
-- **Path-scoped, three-way sync** for one or more machines: enable sync per folder or per file.
-  Concurrent edits never overwrite each other — the local file stays and the remote version is
-  saved as `<name>.conflict-<machine>-<hash>`. Deletions move to Donor's trash.
+- **Per-path sync modes** for one or more machines: each folder or file is **Not synced**,
+  **Receive only**, **Send only** or **Bidirectional sync**. Concurrent edits never overwrite
+  each other — the local file stays and the remote version is saved as
+  `<name>.conflict-<machine>-<hash>`. Deletions move to Donor's trash.
+- **Manifest-based receiver approvals**: sync-only/restore machines browse the primary
+  publisher's signed file manifest and choose **Sync all new files/folders immediately** or
+  **Require file/folder approval**. Approving a folder also accepts future descendants; items can
+  be ignored and restored later.
 - **Rolling sync history** on the Sync page: paginated newest-first list of files that were added
   or changed by sync, with the file name, pushed/pulled/conflict action, timestamp and size
   (latest 100 changes kept in `sync-history.json`).
@@ -50,9 +55,9 @@ from the [Blood Icons](https://bloodcode.dev/icons/) set. The same engines power
   its pid and start time. The Sync and Automation pages show a progress banner and disable
   conflicting actions; refused runs name the active operation and elapsed time instead of a raw
   lock error.
-- **"Make active"** (`promote`): publish the current local content of a folder or file
-  as the dataset every other machine adopts on its next sync, keeping any differing local work
-  as a conflict copy.
+- **Path options** (cog on a row): one-time **Use this version everywhere** (`promote`) publishes
+  the current local content as the dataset every other machine adopts on its next sync, keeping
+  any differing local work as a conflict copy; **Withdraw published version** removes it.
 - **Three machine modes**: Backup, Sync (with an optional "also publish backups" switch) and
   Restore (receive-only: pulls synced data and restores, never uploads or publishes).
 - **Hands-off daemon**: a `systemd --user` service (`donor.service`) runs scheduled backups
@@ -77,7 +82,7 @@ from the [Blood Icons](https://bloodcode.dev/icons/) set. The same engines power
 
 The development and test environment is Ubuntu 24.04 (x86-64) with:
 
-- Blood 0.0.28 (pinned)
+- Blood 0.0.30 (pinned)
 - Clang/LLVM 21.1.8 (Clang 16+ is required; LLVM 21 is what the workstation uses)
 - `wgpu-native` v29.0.1.1 (the Blood UI GPU backend)
 - FFmpeg 8.1 shared build (optional; `ffmpeg` on `PATH` is used for camera QR scanning)
@@ -85,18 +90,19 @@ The development and test environment is Ubuntu 24.04 (x86-64) with:
   ICU, libexif, GLU, D-Bus, FFmpeg and Vulkan runtime/development packages (see Blood's
   `pkg/ui/README.md`)
 
-The repository wrappers locate the toolchain automatically: `scripts/blood.sh` uses
-`~/.blood/bin/blood` (or `$BLOOD`) and `scripts/blood-clang` (or `$BLOOD_CC`).
-`scripts/blood-clang` prefers a local sysroot at `/tmp/opencode/sysroot`, then `clang` on
-`PATH`, then `~/.local/llvm-18`. It passes `/tmp/opencode/include` to the native icon/tray
-build when present.
+The repository wrappers locate the toolchain automatically: `scripts/blood.sh` resolves
+Blood from `$BLOOD`, `PATH`, `~/.blood/bin/blood`, then `~/.blood/default/blood` (a symlink
+to the active toolchain), and resolves `BLOOD_CC` from `$BLOOD_CC`, `scripts/blood-clang`,
+`clang` on `PATH`, then `~/.local/llvm-18`. `scripts/blood-clang` prefers a local sysroot at
+`/tmp/opencode/sysroot`, then `clang` on `PATH`, then `~/.local/llvm-18`. It passes
+`/tmp/opencode/include` to the native icon/tray build when present.
 
-1. Install Blood 0.0.28:
+1. Install Blood 0.0.30:
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
-blood --version            # blood 0.0.28 ...
+blood --version            # blood 0.0.30 ...
 ```
 
 2. Install the Ubuntu 24.04 native packages:
@@ -172,8 +178,28 @@ scripts/install-desktop.sh  # optional: install icon theme, launcher and binary 
 scripts/e2e-mock-s3.sh dist/donor-cli   # optional: S3/R2/IAM/AssumeRole against the SigV4-checking mock
 ```
 
-`scripts/build.sh` uses `/tmp/opencode/bin/blood-clang` when present, otherwise the `$BLOOD_CC` /
-`scripts/blood-clang` fallback. Set `BLOOD` or `BLOOD_CC` to override the toolchain or C compiler.
+`scripts/build.sh` builds through `scripts/blood.sh`. When the prepared full-UI wrapper at
+`/tmp/opencode/bin/blood-clang` is present it uses that; otherwise Clang is resolved by
+`scripts/blood.sh` (`$BLOOD_CC`, `scripts/blood-clang`, `PATH`, then `~/.local/llvm-18`). Set
+`BLOOD` or `BLOOD_CC` to override the toolchain or C compiler.
+
+Blood version references are managed from the `workspace.blood` `toolchain` pin:
+`./scripts/blood-version.sh show|check|sync` (and `set X.Y.Z` to bump the pin). `sync`
+refreshes `package.lock` with official `blood pkg update`; `./scripts/verify.sh` runs the
+version check, its script tests, vendor integrity checks and tests, `blood check` and `blood test`.
+Lint uses `node tools/blood-lint/cli.mjs` (`tools/blood-lint/policy.json` and `debt.json`):
+blocking correctness, dead code and custom anti-slop findings fail the gate, and style/API-shape
+rules report in the advisory lane. Lint debt is at zero (0 blocking, 0 waived, 0 advisory, no
+waivers and `blood-lint.json` `allow: []`), while the debt ratchet remains active: any new
+blocking, waived or advisory finding fails `bash scripts/lint-debt.sh` until fixed or explicitly
+reviewed into the baseline (`--update-debt`). Any future tolerated debt would need a justified
+waiver with `max_count` and review metadata. Review policy and waiver entries on every Blood
+toolchain upgrade; see [`tools/blood-lint/README.md`](tools/blood-lint/README.md) and
+[`docs/LINT_DEBT.md`](docs/LINT_DEBT.md) for the policy model and scheduled debt pass.
+Vendored packages are documented in [`vendor/VENDOR.md`](vendor/VENDOR.md) and
+[`vendor/manifest.json`](vendor/manifest.json); `./scripts/refresh-vendor.sh --check` verifies
+`vendor/patched/` against pinned Blood v0.0.28 source + explicit `vendor/patches/` and checks
+third-party packages against `vendor/third-party.sha256`.
 
 The app looks for Blood Mono in `$DONOR_FONT`, `<data_dir>/assets/BloodMono.ttf`, or copies it
 from `assets/BloodMono.ttf` relative to the working directory on first run. The icon and font
@@ -216,13 +242,14 @@ identity, seals credentials in the vault and opens the main window with up to fo
 - **Backup** (only for machines that publish backups) — run a backup now (closing the app leaves it running and
   reopens back into it, or auto-resumes an interrupted run), see the most recent report, cached
   protected/pending data sizes and snapshot history.
-- **Sync** — publishing machines browse their Local Data folders to enable sync per folder or file;
-  sync-only clients see the catalog advertised by the primary publisher and click **Enable sync** on
-  each advertised path they want. Run a sync, see the report, and use **Make active** /
-  **Clear active** per path on publishing machines.
+- **Sync** — publishing machines browse their Local Data folders and choose a mode per folder or
+  file (`Not synced`, `Receive only`, `Send only`, `Bidirectional sync`). The cog on a send-capable
+  row opens path options for one-time publish-as-current actions. Sync-only clients see the file
+  manifest shared by the primary publisher and either sync new files/folders immediately or
+  approve/ignore them; approving a folder covers future descendants.
 - **Restore** — pick a machine (pin an untrusted key after comparing its fingerprint), pick a
   snapshot, browse to a target folder, choose options, and restore.
-- **Settings** — machine mode and sync direction/placement/retention/primary publisher
+- **Settings** — machine mode and incoming-sync placement/retention/primary publisher
   controls, automation card for the daemon (service status/install/start/stop, backup schedule,
   sync frequency/timing, last/next run), Local Data, exclusions, Remote Data editor with
   *Save Remote Data* / *Test connection*, recovery passphrase (set/clear), **Export recovery
@@ -244,9 +271,11 @@ donor-cli restore <snapshot-id> --target /tmp/restore [--machine <id>] [--only D
 donor-cli machines
 donor-cli trust <machine-id> <ed25519-public-hex>
 donor-cli sync
-donor-cli sync-enable home/Documents      # folder (covers its subtree) or a single file
+donor-cli sync-enable home/Documents                      # Bidirectional by default; folder covers subtree
+donor-cli sync-enable home/Documents send                 # receive | send | bidirectional
+donor-cli sync-enable home/Documents receive
 donor-cli sync-disable home/Documents
-donor-cli promote home/Documents          # make local content the active set everywhere
+donor-cli promote home/Documents          # use this version everywhere (publish as current)
 donor-cli unpromote home/Documents
 donor-cli passphrase set --passphrase '...'
 donor-cli kit export kit.pdf --passphrase '...'
@@ -314,7 +343,8 @@ Logs go to journald (`journalctl --user -u donor.service`).
   (every 60 minutes), or `Nightly` at local `HH:MM`. A machine that never backed up is due
   immediately; a missed interval/nightly slot is caught up with one run, then normal cadence
   resumes. Scheduled snapshots carry reason `scheduled`.
-- **Sync** is driven by `cfg.schedule.sync` when at least one path is sync-enabled:
+- **Sync** is driven by `cfg.schedule.sync` when at least one path has a sync policy (or a
+  receive-only machine has automatic or approved paths):
   `Manual` (off), `Immediate` (check for local changes and pull remote changes every
   `poll_secs`, default 5s; a change syncs after one poll interval of stability), or `Delayed`
   (check every `poll_secs`, wait `delay_secs` of stability before syncing — default 30s — and
@@ -340,32 +370,51 @@ Logs go to journald (`journalctl --user -u donor.service`).
 
 ## How sync behaves
 
-- Sync is **off by default**. Only paths you enable (`root_label/path`, or `root_label/.` for all
-  Local Data under a label) participate; backups still cover everything not excluded.
-- **Sync direction is machine-wide**: `TwoWay` publishes and pulls, `SendOnly` publishes only, and
-  `ReceiveOnly` applies only from the primary publisher. Sync-only clients and Restore mode are
-  always `ReceiveOnly`, so adding the app to an old machine cannot publish old data first.
-- A publishing machine publishes a signed catalog of its enabled sync paths and Local Data
-  mappings in its manifest. Sync-only clients list that advertised catalog and must click **Enable sync** per path
-  to subscribe. Incoming data uses **original paths** by default or an **alternate folder**
-  (`<alternate>/<root>/<path>`).
+- Sync is **off by default**. Each folder or file policy (`root_label/path`, or `root_label/.`
+  for all Local Data under a label) chooses **Receive only**, **Send only** or
+  **Bidirectional sync**; paths without a policy are **Not synced**. Backup is the shared
+  repository, so sync only ever covers paths inside your Local Data.
+- **Receive only** pulls updates from the primary publisher authoritatively and never publishes
+  local changes. **Send only** publishes local changes and never pulls. **Bidirectional sync**
+  publishes and pulls with conflict copies. Policies apply per path, so one machine can use
+  different modes for different folders.
+- A publishing machine advertises only Send-only and Bidirectional policies in its signed
+  manifest, with the file tree receivers can browse. `Not synced` and Receive-only content is
+  never offered. Sync-only clients see that manifest and choose either **Sync all new
+  files/folders immediately** or **Require file/folder approval**. Approving a folder accepts its
+  current and future descendants; ignoring overrides approval, and ignored items can be restored.
+  Approvals are scoped to the current primary publisher. Incoming data uses **original paths** by
+  default or an **alternate folder** (`<alternate>/<root>/<path>`).
+- Sync-only and Restore machines never publish local data. Legacy configs with binary
+  `sync.enabled` and a machine-wide `sync.direction` are migrated on load: publisher keys become
+  per-path policies, receiver subscriptions become approvals, and the direction field is retired.
 - Receive-only replication is authoritative: replaced or deleted local files are moved under
   `<data_dir>/trash/<timestamp>/...` first, and trash older than the configurable retention window
   is purged (`0` keeps it forever).
 - Each publishing machine publishes a signed manifest with its latest revision per synced path.
   Chunks are content-addressed and shared with backups.
-- A machine in **Restore** mode (or any machine with "receive only") never uploads chunks or
-  publishes a manifest; it only pulls and restores.
-- One-sided changes fast-forward. If both sides changed away from their shared baseline (TwoWay),
+- A machine in **Restore** mode or a sync-only client never uploads chunks or publishes a
+  manifest; it only pulls and restores. A per-path **Receive only** policy on a publisher pulls
+  authoritatively from the primary publisher without publishing that path.
+- One-sided changes fast-forward. If both sides changed away from their shared baseline (Bidirectional),
   the local file stays and the remote version is saved as `<name>.conflict-<machine6>-<hash8>` next
   to it; the path is marked conflicted until it converges or is promoted. A remote deletion
   against a locally edited file keeps the local file. A local deletion against a remote edit
   resurrects the edited file and reports a conflict.
-- **Make active** signs the current local content into the bucket's
-  `sync/active.json`. Machines whose baseline predates that promotion adopt it on their next
-  sync, saving any differing local files as conflict copies first. Subsequent edits flow normally.
+- **Use this version everywhere** (path options → promote; CLI `promote`) signs the current local
+  content into the bucket's `sync/active.json`. Machines whose baseline predates that promotion
+  adopt it on their next sync, saving any differing local files as conflict copies first.
+  Subsequent edits flow normally. **Withdraw published version** removes that record; the path
+  keeps syncing.
 - Deletions propagate as tombstones; the peer moves its file to `<data_dir>/trash/<stamp>/...`
   rather than erasing it.
+- **Permissions** are preserved by default on restore and sync: POSIX rwx bits for files and
+  directories travel in signed entries, chmod-only changes propagate (with mode-only divergence
+  recorded as a conflict without a duplicate copy), and directory modes are applied deepest-first
+  after children are written. setuid/setgid/sticky are stripped, symlinks are never chmodded,
+  and ownership, ACLs and xattrs are not transported (restored/synced objects belong to the local
+  user). Opt out per machine with `"apply_permissions": false` in `config.json`, or per restore
+  with `donor-cli restore --no-permissions` / `RestoreOptions.permissions`. Mtime is not restored.
 
 Details and edge cases are in [docs/architecture.md](docs/architecture.md).
 
@@ -395,6 +444,10 @@ Default: FastCDC 256 KiB / 1 MiB / 4 MiB, BLAKE3 ids, zstd.
   recovery kits are written with 0600 permissions (loose permissions on older files are repaired
   on read/unlock). They are not hardware-backed (no TPM/keyring integration). Losing both
   `device.key` and the passphrase makes the credentials unrecoverable.
+- **Restored/synced permissions:** preserving `0600` on synced or restored files protects the
+  local copies on disk. It does not encrypt backed-up/synced chunks in the bucket (they are
+  compressed, not client-side encrypted), so bucket credentials and access control remain the
+  confidentiality boundary for stored data such as `.ssh` keys.
 - **Signing**: machine identity is Ed25519; manifests, snapshots and promoted datasets are signed
   and verified. Peers are only accepted once their key is pinned (recovery kit import, CLI
   `trust`, or the UI's explicit **Trust key** button showing a fingerprint).
@@ -419,10 +472,10 @@ Default: FastCDC 256 KiB / 1 MiB / 4 MiB, BLAKE3 ids, zstd.
   very large sync trees still make the reconcile scan expensive. Backups read live files rather
   than filesystem snapshots (no VSS-style app-consistency layer yet; see the Linux
   snapshot/fsfreeze discussion in `docs/architecture.md`).
-- Restore does not apply stored mtime or permission bits (they are recorded in manifests);
-  files are written atomically with default permissions.
-- Sync conflict resolution is manual (edit, or promote one side); conflict copies are ordinary
-  files and are synced like any other file.
+- Restore does not apply stored mtime (permission bits are preserved by default; see the
+  permission-preservation notes above).
+- Sync conflict resolution is manual (edit, or use **Use this version everywhere** on one side);
+  conflict copies are ordinary files and are synced like any other file.
 - Uploads are batched in flushes of up to 32 MiB, sent in waves of up to 16 concurrent PUTs,
   with retries on transient network and server errors; there is no multipart upload and no
   parallel compression yet. FastCDC+zstd is single-threaded (~420–520 MB/s here).
@@ -448,13 +501,18 @@ cli.blood         donor-cli implementation
 benchmarks.blood  blood bench cases; benchrun.blood: donor-cli bench
 model / config / identity / vault / kitpdf / exclude / scan / chunker / upload / store / s3 /
 manifest / backup / restore / sync / state / schedule / watcher / daemon / service / icons
-secure.blood      Owner-only (0600) permissions for device.key, machine.json, vault and kits
+secure.blood      Owner-only secret permissions plus shared POSIX mode helpers (fchmod)
 *_tests.blood     Unit and integration tests
 assets/           Blood Mono, Blood Icons licences and generated icons/hicolor app icons
 docs/             architecture.md, benchmarks.md, raw benchmark outputs
-scripts/          build.sh, install.sh, install-desktop.sh, mock_s3.py, e2e-mock-s3.sh
-vendor/           bloodpdf (PDF), bqr (QR encode), barcode (QR decode) — MIT, vendored/patched for Blood 0.0.28
-vendor/patched/   Blood pkg/ui workspace members (ui, ui.app, ui.tokens, …) — MIT, patched from Blood 0.0.28
+scripts/          build.sh, install.sh, install-desktop.sh, mock_s3.py, e2e-mock-s3.sh,
+                  blood-version.sh, refresh-vendor.sh, test-vendor.sh
+vendor/           bloodpdf (PDF), bqr (QR encode), barcode (QR decode) — MIT, pinned by third-party.sha256
+vendor/patched/   Blood pkg/ui workspace members (ui, ui.app, ui.tokens, …) — MIT, based on Blood v0.0.28 + patches
+vendor/VENDOR.md  vendored package inventory, patch layout, refresh workflow and upstream pin caveats
+vendor/manifest.json  machine-readable package manifest (origin, pin, license, patches, usage)
+vendor/patches/   explicit local patches (blood-ui/*.patch, blood-ui.render_plan/*.patch)
+vendor/third-party.sha256  SHA-256 inventory for bloodpdf, bqr, barcode and their licenses/notices
 screenshots/      Captured from the native app under Xephyr
 ```
 
@@ -462,7 +520,7 @@ screenshots/      Captured from the native app under Xephyr
 
 The app was driven through a real Cloudflare R2 bucket in Xephyr: wizard + *Test connection*,
 first backup (5 new chunks, 3.2 s), incremental backup (0 new chunks, 0.7 s), sync (0 chunks
-re-uploaded), *Make active everywhere*, restore (5/5 checksums match) and CLI checks. The full
+re-uploaded), *Use this version everywhere* (`promote`), restore (5/5 checksums match) and CLI checks. The full
 log, object listing and screenshots are in [docs/r2-live-test.md](docs/r2-live-test.md) and
 `screenshots/r2/`. That test also found and led to the fix of secret-file permissions.
 
@@ -481,7 +539,15 @@ restore for S3-compatible, Cloudflare R2, AWS IAM and AWS assumed-role (STS) Rem
   (`assets/LICENSE-Blood-Icons.txt`, `assets/NOTICE-Blood-Icons.txt`).
 - `ml_kem` (wavey-ai/ml-kem-blood v0.2.0) — MIT.
 - `aws` (adonm/blood-aws v0.2.3) — Apache-2.0.
-- Blood `pkg/ui` (v0.0.28, commit `c3b7430`) — MIT, patched copies in `vendor/patched/`.
-- [bloodpdf](https://github.com/ilyasakin/bloodpdf) — MIT (`vendor/bloodpdf/LICENSE`).
-- [bqr](https://github.com/B-Kingston/bqr) — MIT (`vendor/bqr/LICENSE`, `vendor/bqr/THIRD_PARTY_NOTICES`).
-- [barcode-detector](https://github.com/jacksierkstra/barcode-detector) — MIT (`vendor/barcode/LICENSE`).
+- Blood `pkg/ui` (v0.0.28, commit `c3b7430d145ebedb7248e0b92a86780d14c8c211`) — MIT, patched
+  copies in `vendor/patched/`; this snapshot is intentionally on the v0.0.28 source base while the
+  workspace toolchain pin is 0.0.30. See [`vendor/VENDOR.md`](vendor/VENDOR.md).
+- [bloodpdf](https://github.com/ilyasakin/bloodpdf) — MIT (`vendor/bloodpdf/LICENSE`), package
+  version 1.4.0; vendored snapshot matched observed upstream commit `62e4d33` with local
+  compatibility patches in `src/css.blood` and `src/layout.blood`.
+- [bqr](https://github.com/B-Kingston/bqr) tag `v0.2.1` (`1480a81`) — MIT (`vendor/bqr/LICENSE`,
+  `vendor/bqr/THIRD_PARTY_NOTICES`).
+- [barcode-detector](https://github.com/jacksierkstra/barcode-detector) tag `v0.2.2` (`70a5622`) —
+  MIT (`vendor/barcode/LICENSE`), trimmed to a QR-only core.
+- Vendor hashes and exact local changes are in [`vendor/third-party.sha256`](vendor/third-party.sha256)
+  and [`vendor/manifest.json`](vendor/manifest.json).

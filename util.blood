@@ -2,8 +2,6 @@
 namespace donor.util
 
 pub const APP_NAME: str = "blood-donor"
-pub const APP_VERSION: str = "0.1.0"
-pub const MANIFEST_VERSION: u64 = 1
 
 /// The user's home directory, or `"/"` when the environment does not name one.
 pub fn home_dir() -> str needs { std.sys.Env } {
@@ -13,9 +11,8 @@ pub fn home_dir() -> str needs { std.sys.Env } {
 /// The machine's hostname, falling back to `HOSTNAME` and then `"machine"`.
 pub fn host_name() -> str needs { std.sys.Env, std.sys.Fs } {
     for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
-        let have = std.sys.Fs.exists(path) catch { _ => false }
-        if have {
-            let raw = std.sys.Fs.read_text(path) catch { _ => "" }
+        if exists_quiet(path) {
+            let .Some(raw) = read_text_opt(path) else { continue }
             let name = raw.trim()
             if !name.is_empty() {
                 return name.clone()
@@ -93,23 +90,76 @@ pub fn is_under(path: str, prefix: str) -> bool {
     false
 }
 
-/// Removes redundant separators, `.` and trailing `/` from a relative path, keeping `..` only at
-/// the front. An empty result becomes `"."`.
-pub fn clean_rel(path: str) -> str {
-    let n = std.path.normalize(path.replace("\\", "/"))
-    if n == "/" || n.is_empty() {
-        return "."
-    }
-    let stripped = n.trim()
-    let start = 0
-    while start < stripped.len() && stripped.byte(start) == '/' {
-        start += 1
-    }
-    if start == 0 {
-        return n
-    }
-    let out: view str = n[start..]
-    out.to_owned()
+/// Best-effort filesystem helpers. They narrow failure handling to the expected I/O/format
+/// errors and return `false`/`None` when the operation cannot complete.
+pub fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// Reads text or returns `None` on the expected missing/unreadable/malformed failures.
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}
+
+/// Reads bytes or returns `None` on the expected I/O failures.
+pub fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    bytes
+}
+
+/// Reads a symlink target or returns `None` on the expected I/O failures.
+pub fn read_link_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let target: Option<str> = try std.sys.Fs.read_link(path)
+    target
+}
+
+/// Stats a path or returns `None` on the expected I/O failures.
+pub fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    st
+}
+
+/// Specifies a directory listing or returns `None` on the expected I/O failures.
+pub fn list_opt(path: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    entries
+}
+
+/// Stats a path without following symlinks, or returns `None` on the expected I/O failures.
+pub fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    st
+}
+
+/// Creates a directory tree, returning false on the expected I/O failure.
+pub fn make_dir_all_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes a file, returning false on the expected I/O failure.
+pub fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes a directory tree, returning false on the expected I/O failure.
+pub fn remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Writes a file, returning false on the expected I/O failure.
+pub fn write_quiet(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Writes a file atomically, returning false on the expected I/O failure.
+pub fn write_atomic_quiet(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Creates a symlink, returning false on the expected I/O failure.
+pub fn symlink_quiet(target: str, link: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.symlink(target, link)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 /// Human byte count with one decimal place (`1536` -> `"1.5 KB"`).
@@ -143,6 +193,28 @@ pub fn format_count(n: u64) -> str {
         i += 1
     }
     out
+}
+
+/// Parenthesized net count change (`""` when unchanged, e.g. `" (+1)"`, `" (-3)"`).
+pub fn format_delta_count(current: u64, previous: u64) -> str {
+    if current == previous {
+        return ""
+    }
+    if current > previous {
+        return " (+${format_count(current - previous)})"
+    }
+    " (-${format_count(previous - current)})"
+}
+
+/// Parenthesized net byte change (`""` when unchanged, e.g. `" (+100.0 MB)"`).
+pub fn format_delta_bytes(current: u64, previous: u64) -> str {
+    if current == previous {
+        return ""
+    }
+    if current > previous {
+        return " (+${format_bytes(current - previous)})"
+    }
+    " (-${format_bytes(previous - current)})"
 }
 
 /// Human duration with up to two units (`3900` -> `"1h 5m"`).
@@ -226,16 +298,6 @@ pub fn file_stamp(ts: std.time.Timestamp) -> str {
     out
 }
 
-/// Wall-clock time now.
-pub fn now() -> std.time.Timestamp needs { std.sys.Clock } {
-    std.sys.Clock.wall()
-}
-
-/// Elapsed monotonic nanoseconds since `start`.
-pub fn elapsed_ms(start_ns: u64) -> f64 needs { std.sys.Clock } {
-    (std.sys.Clock.now() - start_ns).to_f64() / 1_000_000.0
-}
-
 /// Lowercase SHA-256 hex digest.
 pub fn sha256_hex(data: [u8]) -> str {
     std.enc.hex_32(std.crypto.sha256(data))
@@ -244,14 +306,6 @@ pub fn sha256_hex(data: [u8]) -> str {
 /// `n` random bytes encoded as lowercase hex.
 pub fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
     std.enc.hex_str(std.sys.Random.bytes(n)?)
-}
-
-/// Compares two byte slices without an early exit.
-pub fn ct_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    std.crypto.ct_eq_fixed(a, b)
 }
 
 /// Parses a non-negative decimal integer, returning `None` on anything malformed.

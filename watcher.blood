@@ -23,6 +23,11 @@ const EVENT_BITS: u32 = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM |
 const DIR_EVENT_BITS: u32 = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF
 const WATCH_MASK: u32 = EVENT_BITS | IN_ONLYDIR | IN_EXCL_UNLINK
 
+const OPEN_ATTEMPTS: u64 = 6u64
+const OPEN_RETRY_STEP_MS: i64 = 25i64
+const INSTANCE_LIMIT_GUIDANCE: str = "inotify instance limit reached: close other inotify watchers or raise fs.inotify.max_user_instances"
+const WATCH_LIMIT_GUIDANCE: str = "inotify watch limit reached: raise fs.inotify.max_user_watches or reduce synced directories"
+
 /// Borrowed kernel watcher state. `fd` is the inotify descriptor, `ep` its readiness epoll fd.
 /// Create via `ensure`; always release with `close` on shutdown.
 pub struct Watcher {
@@ -33,14 +38,17 @@ pub struct Watcher {
     pub needs_rearm: bool = false
     pub signature: str = ""
     pub tried: bool = false
+    pub unavailable_reason: str = ""
+    pub resource_limited: bool = false
+    pub retry_after_ns: u64 = 0
 }
 
 fn signature(cfg: donor.model.MachineConfig, internal_dir: str) -> str {
-    let raw = "${std.json.encode(cfg.local_data)}|${std.json.encode(cfg.sync.enabled)}|${std.json.encode(cfg.exclusions)}|$internal_dir"
+    let raw = "${std.json.encode(cfg.local_data)}|${std.json.encode(cfg.sync.policies)}|${std.json.encode(cfg.exclusions)}|$internal_dir"
     donor.util.sha256_hex(std.bytes.of_str(raw))
 }
 
-fn release_fds(mut w: Watcher) needs { std.sys.Fs } {
+fn release_fds(mut w: Watcher) needs { std.sys.Fs, std.os.Libc } {
     if w.fd >= 0i32 || w.ep >= 0i32 {
         std.sys.pal_watch_linux_close(w.fd, w.ep)
     }
@@ -51,43 +59,102 @@ fn release_fds(mut w: Watcher) needs { std.sys.Fs } {
 }
 
 /// Releases the kernel descriptors and clears all watcher state.
-pub fn close(mut w: Watcher) needs { std.sys.Fs } {
+pub fn close(mut w: Watcher) needs { std.sys.Fs, std.os.Libc } {
     release_fds(mut w)
     w.signature = ""
     w.needs_rearm = false
     w.tried = false
+    w.unavailable_reason = ""
+    w.resource_limited = false
+    w.retry_after_ns = 0
 }
 
-fn open_watches(mut w: Watcher, cfg: donor.model.MachineConfig, internal_dir: str) needs { std.sys.Fs } {
-    let handles = std.sys.pal_watch_linux_open() catch {
-        _ => {
-            w.active = false
-            return
+fn is_instance_limit(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } if code == std.os.ENOSPC || code == std.os.EMFILE || code == std.os.ENFILE => true,
+        _ => false,
+    }
+}
+
+fn try_open(mut w: Watcher) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let handles_opt: Option<std.sys.LinuxWatchHandles> = try {
+        .Some(std.sys.pal_watch_linux_open()?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_instance_limit(kind) {
+                w.resource_limited = true
+                w.unavailable_reason = INSTANCE_LIMIT_GUIDANCE
+            } else {
+                w.resource_limited = false
+                w.unavailable_reason = "inotify could not be opened: $kind"
+            }
+            .None
         }
+    }
+    let .Some(handles) = handles_opt else {
+        return false
     }
     w.fd = handles.ifd
     w.ep = handles.ep
+    true
+}
+
+fn open_watches(
+    mut w: Watcher,
+    cfg: donor.model.MachineConfig,
+    internal_dir: str,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
     let dirs = donor.scan.sync_dirs(cfg, internal_dir)
-    for dir in dirs {
-        let bytes = std.bytes.of_str(dir)
-        let wd = std.sys.pal_watch_linux_add_watch(w.fd, bytes.view_of(), WATCH_MASK)
-        if wd >= 0i32 {
-            w.watch_count += 1
-        }
-    }
-    if w.watch_count == 0 {
-        release_fds(mut w)
+    if dirs.len() == 0u64 {
         w.active = false
-    } else {
-        w.active = true
-        w.needs_rearm = false
+        return
     }
+    let attempt = 0u64
+    while attempt < OPEN_ATTEMPTS {
+        if attempt > 0u64 {
+            std.time.sleep(std.time.millis(OPEN_RETRY_STEP_MS * attempt.to_i64()))
+        }
+        if try_open(mut w) {
+            let failed_adds = 0u64
+            for dir in dirs {
+                let bytes = std.bytes.of_str(dir)
+                let wd = std.sys.pal_watch_linux_add_watch(w.fd, bytes.view_of(), WATCH_MASK)
+                if wd >= 0i32 {
+                    w.watch_count += 1
+                } else {
+                    failed_adds += 1
+                }
+            }
+            if w.watch_count > 0 {
+                w.active = true
+                w.needs_rearm = failed_adds > 0
+                w.retry_after_ns = 0
+                if failed_adds > 0 {
+                    w.resource_limited = true
+                    w.unavailable_reason = WATCH_LIMIT_GUIDANCE
+                }
+                return
+            }
+            release_fds(mut w)
+            w.active = false
+            w.resource_limited = true
+            w.unavailable_reason = WATCH_LIMIT_GUIDANCE
+        }
+        attempt += 1
+    }
+    w.active = false
+    w.retry_after_ns = std.sys.Clock.now() + 5_000_000_000u64
 }
 
 /// Ensures watches match the current sync configuration. Cheap when unchanged (signature match
 /// and no directory/overflow rearm requested). Falls back to `active = false` when inotify cannot
-/// be opened, watched, or is unavailable on this host.
-pub fn ensure(mut w: Watcher, cfg: donor.model.MachineConfig, internal_dir: str) needs { std.sys.Fs } {
+/// be opened, watched, or is unavailable on this host; `unavailable_reason` records whether a
+/// kernel watch limit caused the fallback.
+pub fn ensure(
+    mut w: Watcher,
+    cfg: donor.model.MachineConfig,
+    internal_dir: str,
+) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
     let sig = signature(cfg, internal_dir)
     if w.active {
         if sig == w.signature && !w.needs_rearm {
@@ -95,10 +162,14 @@ pub fn ensure(mut w: Watcher, cfg: donor.model.MachineConfig, internal_dir: str)
         }
         release_fds(mut w)
     } else if w.tried && sig == w.signature {
-        return
+        if !w.resource_limited || std.sys.Clock.now() < w.retry_after_ns {
+            return
+        }
     }
     w.signature = sig
     w.tried = true
+    w.unavailable_reason = ""
+    w.resource_limited = false
     open_watches(mut w, cfg, internal_dir)
 }
 
@@ -112,7 +183,7 @@ fn u32_le(buf: [u8], off: u64) -> u32 {
 /// Drains all queued inotify events non-blocking. Returns true when a sync-relevant filesystem
 /// event was seen. Directory create/delete/move events and queue overflow request a rearm so new
 /// subtrees get watched on the next `ensure`.
-pub fn drain(mut w: Watcher) -> bool needs { std.sys.Fs } {
+pub fn drain(mut w: Watcher) -> bool needs { std.sys.Fs, std.os.Libc } {
     if !w.active || w.fd < 0i32 {
         return false
     }
@@ -149,8 +220,4 @@ pub fn drain(mut w: Watcher) -> bool needs { std.sys.Fs } {
         }
     }
     saw
-}
-
-pub fn label(w: Watcher) -> str {
-    if w.active { "inotify".clone() } else { "polling".clone() }
 }

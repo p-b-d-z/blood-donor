@@ -7,5 +7,15 @@
 *.o
 *.obj
 /donor
+/donor-cli
 
+# scripts/build.sh outputs dist/donor and dist/donor-cli; tracked host/icon sources stay in git
 /dist/
+
+# scratch/test files that Blood package discovery would compile
+*_tmp.blood
+*.tmp.blood
+*.orig.blood
+*.bak.blood
+*_scratch.blood
+*.tmp

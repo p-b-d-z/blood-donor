@@ -128,6 +128,7 @@ pub fn chunk_fixed(data: [u8], size: u64, mut out: Vec<Span>) {
 
 /// FastCDC-style content-defined spans. Cuts happen at gear-hash bits: a stricter mask before
 /// `avg` and an easier one after it, clamped to `[min, max]`.
+// Reason: FastCDC gear-hash arithmetic is specified to wrap at 64 bits.
 @overflow(wrap)
 pub fn chunk_fastcdc(data: [u8], min: u64, avg: u64, max: u64, mut out: Vec<Span>) {
     out.clear()
@@ -251,6 +252,7 @@ priv fn stream_emit_prefix(mut s: StreamChunker, n: u64, mut out: Vec<Vec<u8>>) 
 
 /// Feeds `data` into the chunker and appends every completed chunk to `out`. Pass `eof = true`
 /// on the final block to flush a partial tail chunk.
+// Reason: streaming chunker state arithmetic wraps as part of the rolling hash.
 @overflow(wrap)
 pub fn StreamChunker.feed(mut s: StreamChunker, data: [u8], eof: bool, mut out: Vec<Vec<u8>>) {
     if data.len > 0u64 {
@@ -308,12 +310,6 @@ pub fn hash_chunk(data: [u8]) -> [u8; 32] {
 /// Hex BLAKE3 chunk id.
 pub fn hash_hex(data: [u8]) -> str {
     std.enc.hex_32(std.hash.blake3(data))
-}
-
-/// Fast non-cryptographic 64-bit hash as decimal text (never used as a content id; benchmarked
-/// only).
-pub fn xxh64_id(data: [u8]) -> str {
-    "${std.hash.xxh64(data, 0)}"
 }
 
 /// File content id: BLAKE3 over the concatenated raw 32-byte chunk ids, in order.
